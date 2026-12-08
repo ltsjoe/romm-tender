@@ -291,6 +291,10 @@ class DownloadFileAdapter:
         """Create *path* and any missing parents. Idempotent."""
         os.makedirs(path, exist_ok=True)
 
+    def remove_empty_dir(self, path: str) -> None:
+        """Remove the directory *path* with ``os.rmdir``, which refuses one that is not empty."""
+        os.rmdir(path)
+
     def rename(self, src: str, dst: str) -> None:
         """Atomically rename *src* to *dst*, replacing any existing file at *dst*."""
         os.replace(src, dst)
@@ -448,6 +452,11 @@ class DownloadFileAdapter:
         for root, _dirs, files in os.walk(directory):
             out.extend(os.path.join(root, f) for f in files)
         return out
+
+    def read_lines(self, path: str) -> list[str]:
+        """Read *path* as UTF-8 text, a byte that is no UTF-8 replaced, split into its lines."""
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read().splitlines()
 
     def write_text_atomic(self, path: str, content: str) -> None:
         """Atomically write *content* to *path* as UTF-8 text.

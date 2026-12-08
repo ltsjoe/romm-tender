@@ -11,6 +11,7 @@ import * as cachedStore from "../utils/cachedGameDetailStore";
 import type { CoreInfo } from "../types";
 import { wirePanelEvents, type PanelEventContext } from "./panelEvents";
 import { loadData, type PanelState } from "./panelState";
+import { coreInfo } from "../test-utils/coreFixtures";
 
 vi.mock("../utils/cachedGameDetailStore", () => ({
   getCachedGameDetail: vi.fn(),
@@ -30,7 +31,7 @@ function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
 }
 
 function coreInfoNamed(label: string): CoreInfo {
-  return {
+  return coreInfo({
     active_core: `${label}.so`,
     active_core_label: label,
     platform_core_label: null,
@@ -40,7 +41,7 @@ function coreInfoNamed(label: string): CoreInfo {
     emulator_source: { kind: "retrodeck", starts_games: true },
     platform_system: null,
     emulators: [],
-  };
+  });
 }
 
 function basePanelState(romId: number): PanelState {
@@ -58,6 +59,8 @@ function basePanelState(romId: number): PanelState {
     biosReadFailed: false,
     coreInfo: null,
     saveSyncEnabled: false,
+    saveSyncAnswer: null,
+    localSaves: null,
     saveStatus: null,
     conflicts: [],
     error: false,
@@ -82,8 +85,9 @@ function panelFor(romId: number, coreInfo: CoreInfo | null) {
     cancelled: () => false,
     romIdRef: { current: romId },
     platformSlugRef: { current: "snes" },
+    platformFolderRef: { current: "snes" },
     slotsLoadedRef: { current: false },
-    readSeqs: { current: { detail: 0, saveStatus: 0, slots: 0, slotTracking: 0, bios: 0 } },
+    readSeqs: { current: { detail: 0, saveStatus: 0, slots: 0, slotTracking: 0, saveSync: 0, localSaves: 0, bios: 0 } },
     setState: (update: SetStateAction<PanelState>) => {
       state = typeof update === "function" ? update(state) : update;
     },
@@ -131,9 +135,8 @@ describe("the panel's core info", () => {
     await loadData(
       APP_ID,
       () => false,
-      { current: null },
-      { current: "" },
-      { current: { detail: 0, saveStatus: 0, slots: 0, slotTracking: 0, bios: 0 } },
+      { romId: { current: null }, platformSlug: { current: "" }, platformFolder: { current: "" } },
+      { current: { detail: 0, saveStatus: 0, slots: 0, slotTracking: 0, saveSync: 0, localSaves: 0, bios: 0 } },
       (update) => {
         state = typeof update === "function" ? update(state) : update;
       },
@@ -150,7 +153,7 @@ describe("the panel's core info", () => {
     vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue(detailFor(1));
     vi.mocked(backend.getPlatformCoreInfo).mockResolvedValue(coreInfoNamed("bsnes"));
 
-    await dataChanged({ type: "core_changed", platform_slug: "snes" });
+    await dataChanged({ type: "core_changed", platform_fs_slug: "snes" });
 
     expect(panel.coreInfo?.active_core_label).toBe("bsnes");
     panel.unwire();
@@ -203,7 +206,7 @@ describe("the panel's core info", () => {
     const panel = panelFor(1, null);
     // A core change for the first version, its core read held open.
     vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue(detailFor(1));
-    await dataChanged({ type: "core_changed", platform_slug: "snes" });
+    await dataChanged({ type: "core_changed", platform_fs_slug: "snes" });
 
     await switchTo(2);
     expect(panel.coreInfo?.active_core_label).toBe("bsnes");

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING
 from unittest.mock import MagicMock
 
@@ -14,12 +15,15 @@ from lib.errors import (
     PairingCodeRateLimitedError,
     PairingCodeTokenGoneError,
     RommApiError,
+    RommConnectionError,
     RommForbiddenError,
     RommNotFoundError,
+    RommPlatformListingUnreadable,
     RommServerError,
     RommSyncDisabledError,
     RommUnprocessableEntityError,
     classify_error,
+    romm_error_log_level,
 )
 
 if TYPE_CHECKING:
@@ -70,16 +74,70 @@ class TestListPlatforms:
         assert result == [{"id": 1, "slug": "snes"}]
 
     def test_non_list_raises(self):
-        """A non-list answer is a failed listing, never an empty one, and never a 404 verdict."""
+        """A non-list answer is a failed listing: never empty, never a 404 verdict, never RomM unreachable."""
         api, client = _make_api()
         client.request.return_value = {"error": "bad"}
-        with pytest.raises(RommApiError) as exc_info:
+        with pytest.raises(RommPlatformListingUnreadable) as exc_info:
             api.list_platforms()
         assert not isinstance(exc_info.value, RommNotFoundError)
         assert classify_error(exc_info.value) == (
-            "server_unreachable",
-            "Unexpected response from /api/platforms: dict",
+            "platform_listing_unreadable",
+            "RomM's platform list could not be read (/api/platforms): RomM answered with a dict, not a list",
         )
+
+    @pytest.mark.parametrize("item", ["n64", None, 7], ids=["text", "null", "number"])
+    def test_an_item_that_is_no_object_fails_the_listing(self, item):
+        """#2761 D8: refused here rather than raising unclassified in the first reader."""
+        api, client = _make_api()
+        client.request.return_value = [{"id": 1, "slug": "snes", "fs_slug": "snes"}, item]
+        with pytest.raises(RommPlatformListingUnreadable) as exc_info:
+            api.list_platforms()
+        assert classify_error(exc_info.value) == (
+            "platform_listing_unreadable",
+            "RomM's platform list could not be read (/api/platforms): "
+            f"an item is a {type(item).__name__}, not an object",
+        )
+
+    @pytest.mark.parametrize("platform_id", [None, True, "abc", 1.5], ids=["null", "boolean", "text", "fraction"])
+    def test_a_platform_with_a_folder_but_no_usable_id_fails_the_listing(self, platform_id):
+        """#2761 D4, D8: the whole listing is unreadable, with a reason of its own."""
+        api, client = _make_api()
+        client.request.return_value = [
+            {"id": 1, "slug": "snes", "fs_slug": "snes"},
+            {"id": platform_id, "slug": "n64", "fs_slug": "n64"},
+        ]
+        with pytest.raises(RommPlatformListingUnreadable) as exc_info:
+            api.list_platforms()
+        assert not isinstance(exc_info.value, RommNotFoundError)
+        assert classify_error(exc_info.value) == (
+            "platform_listing_unreadable",
+            "RomM's platform list could not be read (/api/platforms): platform n64 has no usable id",
+        )
+
+    def test_a_platform_missing_its_id_fails_the_listing(self):
+        api, client = _make_api()
+        client.request.return_value = [{"slug": "n64", "fs_slug": "n64"}]
+        with pytest.raises(RommPlatformListingUnreadable, match=r"platform n64 has no usable id$"):
+            api.list_platforms()
+
+    def test_an_unreadable_listing_is_logged_as_a_warning(self):
+        """#2761 D8: RomM answered, so it is no offline handheld's info line."""
+        api, client = _make_api()
+        client.request.return_value = {"error": "bad"}
+        with pytest.raises(RommPlatformListingUnreadable) as exc_info:
+            api.list_platforms()
+        assert romm_error_log_level(exc_info.value) == logging.WARNING
+
+    def test_a_platform_without_a_folder_needs_no_id(self):
+        api, client = _make_api()
+        listing = [{"id": 1, "slug": "snes", "fs_slug": "snes"}, {"slug": "arcade", "fs_slug": "  "}, {"slug": "x"}]
+        client.request.return_value = listing
+        assert api.list_platforms() == listing
+
+    def test_an_id_sent_as_a_string_of_digits_is_usable(self):
+        api, client = _make_api()
+        client.request.return_value = [{"id": "1", "slug": "snes", "fs_slug": "snes"}]
+        assert api.list_platforms() == [{"id": "1", "slug": "snes", "fs_slug": "snes"}]
 
 
 class TestGetRom:
@@ -142,19 +200,6 @@ class TestListRoms:
         assert "with_rom_id_index" not in client.request.call_args[0][0]
 
 
-class TestDownloadSave:
-    def test_uses_content_endpoint(self):
-        api, client = _make_api()
-        api.download_save(99, "/tmp/save.srm")
-        client.download.assert_called_once_with("/api/saves/99/content", "/tmp/save.srm")
-
-    def test_no_metadata_round_trip(self):
-        """download_save should NOT call request() to fetch metadata first."""
-        api, client = _make_api()
-        api.download_save(5, "/tmp/save.srm")
-        client.request.assert_not_called()
-
-
 class TestUploadSave:
     def test_post_new_save(self):
         api, client = _make_api()
@@ -175,6 +220,15 @@ class TestUploadSave:
             "/api/saves/5?rom_id=42&emulator=retroarch-mgba",
             "/tmp/save.srm",
             method="PUT",
+        )
+
+    @pytest.mark.parametrize(("save_id", "url", "method"), [(None, "/api/saves?", "POST"), (5, "/api/saves/5?", "PUT")])
+    def test_the_content_hash_is_sent_on_a_post_and_a_put(self, save_id, url, method):
+        api, client = _make_api()
+        client.upload_multipart.return_value = {"id": 1}
+        api.upload_save(42, "/tmp/save.srm", "retroarch-mgba", save_id, content_hash="0123abcd")
+        client.upload_multipart.assert_called_once_with(
+            f"{url}rom_id=42&emulator=retroarch-mgba&content_hash=0123abcd", "/tmp/save.srm", method=method
         )
 
     def test_with_device_id(self):
@@ -295,6 +349,12 @@ class TestDownloadSaveContent:
         api, client = _make_api()
         api.download_save_content(99, "/tmp/save.srm")
         client.download.assert_called_once_with("/api/saves/99/content", "/tmp/save.srm")
+
+    def test_no_metadata_round_trip(self):
+        """download_save_content should NOT call request() to fetch metadata first."""
+        api, client = _make_api()
+        api.download_save_content(5, "/tmp/save.srm")
+        client.request.assert_not_called()
 
     def test_with_device_id_optimistic_true(self):
         api, client = _make_api()
@@ -597,6 +657,52 @@ class TestListRomsNewestFirst:
         assert api.list_roms_newest_first(5) == answer
 
 
+class TestListHiddenRoms:
+    """The one request a sync asks for every ROM the user hid (#2502 D2)."""
+
+    def test_query_string_is_pinned(self):
+        api, client = _make_api()
+        client.request.return_value = {"items": [], "total": 0, "rom_id_index": []}
+        api.list_hidden_roms()
+        client.request.assert_called_once_with(
+            "/api/roms?statuses=hidden&limit=1&with_char_index=false&with_filter_values=false"
+        )
+
+    def test_returns_romm_s_answer_unchanged(self):
+        api, client = _make_api()
+        answer = {"items": [{"id": 3}], "total": 2, "rom_id_index": [3, 4]}
+        client.request.return_value = answer
+        assert api.list_hidden_roms() == answer
+
+
+class TestReadHiddenRomIds:
+    """The one home of asking RomM which ROMs the user hid, reading the answer, and saying when it cannot (#2502 D2)."""
+
+    def test_answers_every_id_the_index_names(self):
+        api, client = _make_api()
+        client.request.return_value = {"items": [{"id": 3, "rom_user": {"hidden": True}}], "rom_id_index": [3, 4]}
+        assert api.read_hidden_rom_ids() == frozenset({3, 4})
+
+    @pytest.mark.parametrize(
+        "failure",
+        [RommConnectionError("down"), RommServerError("HTTP 500"), ValueError("no JSON")],
+        ids=["unreachable", "server-error", "not-json"],
+    )
+    def test_a_request_that_raises_answers_none_and_says_so(self, caplog, failure):
+        api, client = _make_api()
+        client.request.side_effect = failure
+        with caplog.at_level(logging.WARNING, logger="adapters.romm.romm_api"):
+            assert api.read_hidden_rom_ids() is None
+        assert "hidden in RomM could not be read" in caplog.text
+
+    def test_an_answer_it_cannot_read_answers_none_and_says_so(self, caplog):
+        api, client = _make_api()
+        client.request.return_value = {"items": [{"id": 3}], "rom_id_index": [3, 4]}
+        with caplog.at_level(logging.WARNING, logger="adapters.romm.romm_api"):
+            assert api.read_hidden_rom_ids() is None
+        assert "hidden in RomM was not readable" in caplog.text
+
+
 class TestListCollectionRomsUpdatedAfter:
     def test_user_collection_uses_collection_id_param(self):
         api, client = _make_api()
@@ -719,6 +825,29 @@ class TestDownloadRomContent:
             resume=True,
             on_meta=meta,
         )
+
+    def test_file_ids_ask_for_exactly_those_files(self):
+        api, client = _make_api()
+        api.download_rom_content(42, "Game", "/tmp/game.zip.tmp", file_ids=(7, 9))
+        assert client.download.call_args[0][0] == "/api/roms/42/content/Game?file_ids=7,9"
+
+
+class TestRomContentUrl:
+    def test_it_is_the_url_the_download_requests(self):
+        api, client = _make_api()
+        client.url_for = lambda path: "https://romm.example" + path
+
+        url = api.rom_content_url(42, "My Game", (3, 4))
+
+        assert url == "https://romm.example/api/roms/42/content/My%20Game?file_ids=3,4"
+        api.download_rom_content(42, "My Game", "/tmp/x", file_ids=(3, 4))
+        assert "https://romm.example" + client.download.call_args[0][0] == url
+
+    def test_without_file_ids_it_asks_for_the_whole_game(self):
+        api, client = _make_api()
+        client.url_for = lambda path: "https://romm.example" + path
+
+        assert api.rom_content_url(42, "Game") == "https://romm.example/api/roms/42/content/Game"
 
 
 class TestDownloadCover:
@@ -894,6 +1023,14 @@ class TestConfirmDownload:
             {"device_id": "device-abc"},
         )
         assert result == {"ok": True}
+
+    def test_posts_the_content_hash_beside_the_device_id(self):
+        api, client = _make_api()
+        client.post_json.return_value = {"id": 99}
+        api.confirm_download(99, "device-abc", content_hash="0123abcd")
+        client.post_json.assert_called_once_with(
+            "/api/saves/99/downloaded", {"device_id": "device-abc", "content_hash": "0123abcd"}
+        )
 
     def test_propagates_http_error(self):
         """5xx from server propagates as RommServerError."""

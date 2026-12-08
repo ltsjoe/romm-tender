@@ -40,29 +40,6 @@ class TestSynced:
         assert rom.sgdb_id is None
         assert rom.ra_id is None
 
-    def test_carries_fs_size_bytes(self):
-        rom = Rom.synced(
-            rom_id=42,
-            platform_slug="snes",
-            name="Super Metroid",
-            fs_name="Super Metroid.sfc",
-            shortcut_app_id=123456789,
-            synced_at="2026-05-28T10:00:00",
-            fs_size_bytes=3_145_728,
-        )
-        assert rom.fs_size_bytes == 3_145_728
-
-    def test_fs_size_bytes_defaults_to_none_when_omitted(self):
-        rom = Rom.synced(
-            rom_id=7,
-            platform_slug="gba",
-            name="Metroid Fusion",
-            fs_name="Metroid Fusion.gba",
-            shortcut_app_id=987654321,
-            synced_at="2026-05-28T11:00:00",
-        )
-        assert rom.fs_size_bytes is None
-
     def test_non_positive_rom_id_raises(self):
         with pytest.raises(ValueError, match="rom_id must be positive"):
             Rom.synced(
@@ -218,6 +195,34 @@ class TestChooseSgdbGame:
         assert (rom.sgdb_id, rom.chosen_sgdb_id) == (7, 9)
 
 
+class TestSupersedeChosenSgdbGame:
+    def test_drops_the_choice_and_keeps_romms_id(self):
+        rom = _make_rom()
+        rom.choose_sgdb_game(9)
+        rom.assign_sgdb_id(7)
+
+        rom.supersede_chosen_sgdb_game()
+
+        assert (rom.sgdb_id, rom.chosen_sgdb_id) == (7, None)
+
+
+class TestFollowGroup:
+    def test_takes_the_key_of_the_group_it_follows(self):
+        rom = _make_rom()
+
+        rom.follow_group("ss:5:57")
+
+        assert rom.sibling_group_key == "ss:5:57"
+
+    def test_an_empty_key_is_refused(self):
+        rom = _make_rom()
+        rom.follow_group("igdb:1:57")
+
+        with pytest.raises(ValueError, match="sibling_group_key must not be empty"):
+            rom.follow_group("")
+        assert rom.sibling_group_key == "igdb:1:57"
+
+
 class TestArtworkCheck:
     def test_a_check_records_when_it_started(self):
         rom = _make_rom()
@@ -254,31 +259,42 @@ class TestAssignRaId:
 class TestPinEmulatorOverride:
     def test_sets_label(self):
         rom = _make_rom()
-        rom.pin_emulator_override("PCSX ReARMed")
+        rom.pin_emulator_override("PCSX ReARMed", source="retrodeck")
         assert rom.emulator_override == "PCSX ReARMed"
 
     def test_strips_surrounding_whitespace(self):
         rom = _make_rom()
-        rom.pin_emulator_override("  PCSX ReARMed  ")
+        rom.pin_emulator_override("  PCSX ReARMed  ", source="retrodeck")
         assert rom.emulator_override == "PCSX ReARMed"
 
     def test_empty_label_raises(self):
         rom = _make_rom()
         with pytest.raises(ValueError, match="emulator_override label must not be empty"):
-            rom.pin_emulator_override("")
+            rom.pin_emulator_override("", source="retrodeck")
         assert rom.emulator_override is None
 
     def test_whitespace_only_label_raises(self):
         rom = _make_rom()
         with pytest.raises(ValueError, match="emulator_override label must not be empty"):
-            rom.pin_emulator_override("   ")
+            rom.pin_emulator_override("   ", source="retrodeck")
         assert rom.emulator_override is None
+
+
+class TestThePickRecordsItsSource:
+    """A per-game pick carries the emulator source it was chosen from (#2195 D20)."""
+
+    def test_a_pin_records_its_source_and_a_clear_drops_it(self):
+        rom = _make_rom()
+        rom.pin_emulator_override("PCSX ReARMed", source="emudeck")
+        assert (rom.emulator_override, rom.emulator_override_source) == ("PCSX ReARMed", "emudeck")
+        rom.clear_emulator_override()
+        assert (rom.emulator_override, rom.emulator_override_source) == (None, None)
 
 
 class TestClearEmulatorOverride:
     def test_clear_after_pin_sets_none(self):
         rom = _make_rom()
-        rom.pin_emulator_override("PCSX ReARMed")
+        rom.pin_emulator_override("PCSX ReARMed", source="retrodeck")
         rom.clear_emulator_override()
         assert rom.emulator_override is None
 
@@ -354,3 +370,19 @@ class TestGoneFromRomm:
         assert rom.gone_from_romm == evidence
         rom.clear_gone_from_romm()
         assert rom.gone_from_romm is None
+
+
+class TestRecordPlatformFolder:
+    @staticmethod
+    def _rom() -> Rom:
+        return Rom.synced(rom_id=1, platform_slug="ngc", name="G", fs_name="g.iso", shortcut_app_id=None, synced_at="t")
+
+    def test_it_records_the_folder_romm_answered_with(self):
+        rom = self._rom()
+        rom.record_platform_folder("gc")
+        assert rom.platform_fs_slug == "gc"
+
+    def test_an_empty_folder_names_none_and_is_refused(self):
+        rom = self._rom()
+        with pytest.raises(ValueError, match="platform_folder must not be empty"):
+            rom.record_platform_folder("")

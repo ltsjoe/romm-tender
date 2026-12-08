@@ -139,13 +139,33 @@
               {
                 "subdir": null,
                 "files": [
-                  "<rom_stem>.srm",
+                  "<rom_stem>.srm"
+                ],
+                "granularity": "per-game-file",
+                "role": "battery",
+                "written_by_frontend": {
+                  "memory": "save_ram",
+                  "size": {
+                    "fixed": true,
+                    "citation": "[V] libretro/libretro.cpp:1082-1086 and src/cartridge.cpp:290-316 at libretro/bsnes-jg 6400024 — SAVE_RAM answers the cartridge RAM the game's board declares, a size fixed per game."
+                  }
+                }
+              },
+              {
+                "subdir": null,
+                "files": [
                   "<rom_stem>.rtc"
                 ],
-                "granularity": "per-game-files",
+                "granularity": "per-game-file",
                 "role": "battery"
               }
             ]
+          }
+        },
+        "sizes": {
+          "<rom_stem>.rtc": {
+            "fixed": true,
+            "citation": "[V] src/cartridge.cpp:1295-1318 and libretro/libretro.cpp:528-544 at libretro/bsnes-jg 6400024 — both clock chips save 16 bytes, and the port writes them into a file opened for writing anew."
           }
         },
         "anchors": {
@@ -309,7 +329,7 @@
         }
       },
       "provenance": {
-        "source": "DeSmuME source at 7f05a8d, the revision the shipped binary names in its library_version ('git 7f05a8d'). retro_get_memory answers only system RAM (frontend/libretro/libretro.cpp:2473-2488), so RetroArch writes no save file. The core's backup device builds one itself: the battery path defaults to the module path (path.cpp:265-277, :246-262), which the libretro build fills with the frontend's save directory — falling back to the system directory and then the content's own when no save directory is named (LoadModulePath, path.cpp:196-222) — and the file is that path joined with the content's stem and '.dsv' (mc.cpp:232-235, the stem via getpathnoext, path.cpp:417-421). Where no .dsv exists, a '<rom_stem>.sav' lying beside it is imported once and the state dumped back out as the .dsv (mc.cpp:270-283) — the .sav is read, never written. This build writes no '.dsv.bak': the copy is gated on a setting only the Windows frontend reads, and its default is off (mc.cpp:241, NDSSystem.h:534, frontend/windows/main.cpp:1962) — where DeSmuME 2015's card declares the pair, this generation declares the one file. The registered options govern firmware, CPU and video ('desmume_cpu_mode', 'desmume_internal_resolution', …), none moves a file — one mode.",
+        "source": "DeSmuME source at 7f05a8d, the revision the shipped binary names in its library_version ('git 7f05a8d'). retro_get_memory answers only system RAM (frontend/libretro/libretro.cpp:2473-2488), so RetroArch writes no save file. The core's backup device builds one itself: the battery path defaults to the module path (path.cpp:265-277, :246-262), which the libretro build fills with the frontend's save directory — falling back to the system directory and then the content's own when no save directory is named (LoadModulePath, path.cpp:196-222) — and the file is that path joined with the content's stem and '.dsv' (mc.cpp:232-235, the stem via getpathnoext, path.cpp:417-421). Where no .dsv exists, a '<rom_stem>.sav' lying beside it is imported once and the state dumped back out as the .dsv (mc.cpp:270-283) — the .sav is read, never written. This build writes no '.dsv.bak': the copy is gated on a setting only the Windows frontend reads, and its default is off (mc.cpp:241, NDSSystem.h:534, frontend/windows/main.cpp:1962). The registered options govern firmware, CPU and video ('desmume_cpu_mode', 'desmume_internal_resolution', …), none moves a file — one mode.",
         "status": {
           "always": "[D] Read from source at 7f05a8d, the revision the shipped binary names. Not live-observed."
         }
@@ -329,10 +349,9 @@
               {
                 "subdir": null,
                 "files": [
-                  "<rom_stem>.dsv",
-                  "<rom_stem>.dsv.bak"
+                  "<rom_stem>.dsv"
                 ],
-                "granularity": "per-game-files",
+                "granularity": "per-game-file",
                 "role": "battery"
               }
             ]
@@ -341,14 +360,11 @@
         "anchors": {
           "<rom_stem>.dsv": {
             "literal": ".dsv"
-          },
-          "<rom_stem>.dsv.bak": {
-            "literal": ".dsv.bak"
           }
         }
       },
       "provenance": {
-        "source": "DeSmuME 2015 source at af397ff, the revision the shipped binary names ('git af397ff'). retro_get_memory_size answers only RETRO_MEMORY_SYSTEM_RAM (desmume/src/libretro/libretro.cpp:1771-1778), so RetroArch writes no save file. The core builds its own: path.getpathnoext(path.BATTERY) plus '.dsv' (desmume/src/mc.cpp:237-240), the name being the content's file name without its extension (path.h:307-311, :417-422), and it renames an existing file to '.dsv.bak' before writing anew (mc.cpp:248) — so the pair is the upper bound, and the .bak exists only once a save was overwritten. getpath(BATTERY) returns pathToBattery (path.h:222-224), a member the class fills from an ini via ReadKey (:185) — **and the libretro unit never fills it**: no setpath, no ReadPathSettings, no assignment to pathToBattery anywhere in that translation unit. The whole path machinery belongs to DeSmuME's own frontends, and this build uses none of them, so the prefix is the empty string and the file lands relative to the working directory of whatever process loaded the core. That is a property of the launch, not of the machine, which is what the working_directory root says: the answer is a <cwd> template, the caller fills the hole, and the save-dir-launch-dependent caveat carries the sentence.\n\nBoth extensions are whole strings in the shipped binary, as is the message 'DeSmuME .dsv save file not found. Trying to load an old raw .sav file.' — the code is real and reached. The registered options govern video and input, none moves a file — one mode.",
+        "source": "DeSmuME 2015 source at af397ff, the revision the shipped binary names ('git af397ff'). retro_get_memory_size answers only RETRO_MEMORY_SYSTEM_RAM (desmume/src/libretro/libretro.cpp:1771-1778), so RetroArch writes no save file. The core builds its own: path.getpathnoext(path.BATTERY) plus '.dsv' (desmume/src/mc.cpp:237-240), the name being the content's file name without its extension (path.h:307-311, :417-422), and that is the one file it writes: it copies an existing .dsv to '.dsv.bak' at load only where CommonSettings.backupSave is set (mc.cpp:246-269), a setting that defaults to false (desmume/src/NDSSystem.h:515) and that nothing in the tree sets, and no code reads the copy back, so this build writes no '.dsv.bak'. getpath(BATTERY) returns pathToBattery (path.h:222-224), a member the class fills from an ini via ReadKey (:185) — **and the libretro unit never fills it**: no setpath, no ReadPathSettings, no assignment to pathToBattery anywhere in that translation unit. The whole path machinery belongs to DeSmuME's own frontends, and this build uses none of them, so the prefix is the empty string and the file lands relative to the working directory of whatever process loaded the core. That is a property of the launch, not of the machine, which is what the working_directory root says: the answer is a <cwd> template, the caller fills the hole, and the save-dir-launch-dependent caveat carries the sentence.\n\nThe extension is a whole string in the shipped binary, as is the message 'DeSmuME .dsv save file not found. Trying to load an old raw .sav file.' — the code is real and reached. The registered options govern video and input, none moves a file — one mode.",
         "status": {
           "always": "[D] Read from source at the revision the shipped binary names. Not live-observed — and not observable: the directory depends on the launch."
         }
@@ -1002,7 +1018,17 @@
                   "vmu_save_D1.bin",
                   "vmu_save_D2.bin"
                 ],
-                "role": "memory-card"
+                "role": "memory-card",
+                "slots": {
+                  "vmu_save_A1.bin": "A1",
+                  "vmu_save_B1.bin": "B1",
+                  "vmu_save_C1.bin": "C1",
+                  "vmu_save_D1.bin": "D1",
+                  "vmu_save_A2.bin": "A2",
+                  "vmu_save_B2.bin": "B2",
+                  "vmu_save_C2.bin": "C2",
+                  "vmu_save_D2.bin": "D2"
+                }
               },
               {
                 "subdir": "dc",
@@ -1031,7 +1057,10 @@
                 "files_established_for": "console",
                 "files_citation": "flycast@1dac369 oslib.cpp:38-67 (names; per-content applies per port, :40-41), maple_cfg.cpp:246-253 (Naomi connects VMUs on B1 and C1 only, so port A1 never exists for arcade content)",
                 "granularity": "per-game-file",
-                "role": "memory-card"
+                "role": "memory-card",
+                "slots": {
+                  "<save_id>.A1.bin": "A1"
+                }
               },
               {
                 "root": "system_directory",
@@ -1042,7 +1071,12 @@
                   "vmu_save_D1.bin"
                 ],
                 "granularity": "shared-card",
-                "role": "memory-card"
+                "role": "memory-card",
+                "slots": {
+                  "vmu_save_B1.bin": "B1",
+                  "vmu_save_C1.bin": "C1",
+                  "vmu_save_D1.bin": "D1"
+                }
               },
               {
                 "root": "system_directory",
@@ -1079,7 +1113,13 @@
                 },
                 "files_established_for": "console",
                 "files_citation": "flycast@1dac369 oslib.cpp:38-67 (names), maple_cfg.cpp:246-253 (Naomi connects VMUs on B1 and C1 only)",
-                "role": "memory-card"
+                "role": "memory-card",
+                "slots": {
+                  "<save_id>.A1.bin": "A1",
+                  "<save_id>.B1.bin": "B1",
+                  "<save_id>.C1.bin": "C1",
+                  "<save_id>.D1.bin": "D1"
+                }
               },
               {
                 "root": "system_directory",
@@ -1091,6 +1131,60 @@
                 "role": "battery"
               }
             ]
+          }
+        },
+        "sizes": {
+          "vmu_save_A1.bin": {
+            "fixed": true,
+            "citation": "[V] core/hw/maple/maple_devs.cpp:342, :374-387, :403-447 and :660-683 at flycast 1dac369 — a VMU is a 128 KiB image, opened rb+ (created wb+ where missing) and written whole or one block in place, a block write past the image refused, so the file keeps its 128 KiB."
+          },
+          "vmu_save_A2.bin": {
+            "fixed": true,
+            "citation": "[V] core/hw/maple/maple_devs.cpp:342, :374-387, :403-447 and :660-683 at flycast 1dac369 — a VMU is a 128 KiB image, opened rb+ (created wb+ where missing) and written whole or one block in place, a block write past the image refused, so the file keeps its 128 KiB."
+          },
+          "<save_id>.A1.bin": {
+            "fixed": true,
+            "citation": "[V] core/hw/maple/maple_devs.cpp:342, :374-387, :403-447 and :660-683 at flycast 1dac369 — a VMU is a 128 KiB image, opened rb+ (created wb+ where missing) and written whole or one block in place, a block write past the image refused, so the file keeps its 128 KiB."
+          },
+          "vmu_save_B1.bin": {
+            "fixed": true,
+            "citation": "[V] core/hw/maple/maple_devs.cpp:342, :374-387, :403-447 and :660-683 at flycast 1dac369 — a VMU is a 128 KiB image, opened rb+ (created wb+ where missing) and written whole or one block in place, a block write past the image refused, so the file keeps its 128 KiB."
+          },
+          "vmu_save_B2.bin": {
+            "fixed": true,
+            "citation": "[V] core/hw/maple/maple_devs.cpp:342, :374-387, :403-447 and :660-683 at flycast 1dac369 — a VMU is a 128 KiB image, opened rb+ (created wb+ where missing) and written whole or one block in place, a block write past the image refused, so the file keeps its 128 KiB."
+          },
+          "<save_id>.B1.bin": {
+            "fixed": true,
+            "citation": "[V] core/hw/maple/maple_devs.cpp:342, :374-387, :403-447 and :660-683 at flycast 1dac369 — a VMU is a 128 KiB image, opened rb+ (created wb+ where missing) and written whole or one block in place, a block write past the image refused, so the file keeps its 128 KiB."
+          },
+          "vmu_save_C1.bin": {
+            "fixed": true,
+            "citation": "[V] core/hw/maple/maple_devs.cpp:342, :374-387, :403-447 and :660-683 at flycast 1dac369 — a VMU is a 128 KiB image, opened rb+ (created wb+ where missing) and written whole or one block in place, a block write past the image refused, so the file keeps its 128 KiB."
+          },
+          "vmu_save_C2.bin": {
+            "fixed": true,
+            "citation": "[V] core/hw/maple/maple_devs.cpp:342, :374-387, :403-447 and :660-683 at flycast 1dac369 — a VMU is a 128 KiB image, opened rb+ (created wb+ where missing) and written whole or one block in place, a block write past the image refused, so the file keeps its 128 KiB."
+          },
+          "<save_id>.C1.bin": {
+            "fixed": true,
+            "citation": "[V] core/hw/maple/maple_devs.cpp:342, :374-387, :403-447 and :660-683 at flycast 1dac369 — a VMU is a 128 KiB image, opened rb+ (created wb+ where missing) and written whole or one block in place, a block write past the image refused, so the file keeps its 128 KiB."
+          },
+          "vmu_save_D1.bin": {
+            "fixed": true,
+            "citation": "[V] core/hw/maple/maple_devs.cpp:342, :374-387, :403-447 and :660-683 at flycast 1dac369 — a VMU is a 128 KiB image, opened rb+ (created wb+ where missing) and written whole or one block in place, a block write past the image refused, so the file keeps its 128 KiB."
+          },
+          "vmu_save_D2.bin": {
+            "fixed": true,
+            "citation": "[V] core/hw/maple/maple_devs.cpp:342, :374-387, :403-447 and :660-683 at flycast 1dac369 — a VMU is a 128 KiB image, opened rb+ (created wb+ where missing) and written whole or one block in place, a block write past the image refused, so the file keeps its 128 KiB."
+          },
+          "<save_id>.D1.bin": {
+            "fixed": true,
+            "citation": "[V] core/hw/maple/maple_devs.cpp:342, :374-387, :403-447 and :660-683 at flycast 1dac369 — a VMU is a 128 KiB image, opened rb+ (created wb+ where missing) and written whole or one block in place, a block write past the image refused, so the file keeps its 128 KiB."
+          },
+          "dc_nvmem.bin": {
+            "fixed": true,
+            "citation": "[V] core/hw/flashrom/flashrom.cpp:43-54 and core/hw/flashrom/nvmem.cpp:300-310 at flycast 1dac369 — the console's flash is written whole 'wb', 128 KiB for the Dreamcast (core/emulator.cpp:444)."
           }
         },
         "anchors": {
@@ -1317,6 +1411,40 @@
             ]
           }
         },
+        "sizes": {
+          "<rom_stem>.ram": {
+            "fixed": true,
+            "citation": "[V] yabause/src/sys/memory/src/memory.c:1282-1338 and sys/memory/include/memory.h:298-354 at Kronos 6709c1d — the backup RAM takes the size of the file it finds, the standard 0x8000 or the extended 8 MiB, the libretro port asking for standard only for a file that is not there yet (libretro/libretro.c:1587), and every flush writes exactly that many bytes 'wb+' — so the file keeps its own size, which is not always 32 KiB."
+          },
+          "<rom_stem>.bkr": {
+            "fixed": true,
+            "citation": "[V] yabause/src/sys/memory/src/memory.c:1282-1338 and sys/memory/include/memory.h:298-354 at Kronos 6709c1d — the backup RAM takes the size of the file it finds, the standard 0x8000 or the extended 8 MiB, the libretro port asking for standard only for a file that is not there yet (libretro/libretro.c:1587), and every flush writes exactly that many bytes 'wb+' — so the file keeps its own size, which is not always 32 KiB."
+          },
+          "<rom_stem>-ext512K.ram": {
+            "fixed": true,
+            "citation": "[V] yabause/src/sys/memory/src/cs0.c:1648-1695 and :1699-1761 at Kronos 6709c1d — a backup RAM cartridge is written as exactly its type's size (sys/memory/include/cs0.h:46-49) 'wb+', and the file is named after that type (libretro/libretro.c:1299-1317), the Beetle spelling always the 4 Mbit cartridge, so each name always holds one size."
+          },
+          "<rom_stem>-ext1M.ram": {
+            "fixed": true,
+            "citation": "[V] yabause/src/sys/memory/src/cs0.c:1648-1695 and :1699-1761 at Kronos 6709c1d — a backup RAM cartridge is written as exactly its type's size (sys/memory/include/cs0.h:46-49) 'wb+', and the file is named after that type (libretro/libretro.c:1299-1317), the Beetle spelling always the 4 Mbit cartridge, so each name always holds one size."
+          },
+          "<rom_stem>-ext2M.ram": {
+            "fixed": true,
+            "citation": "[V] yabause/src/sys/memory/src/cs0.c:1648-1695 and :1699-1761 at Kronos 6709c1d — a backup RAM cartridge is written as exactly its type's size (sys/memory/include/cs0.h:46-49) 'wb+', and the file is named after that type (libretro/libretro.c:1299-1317), the Beetle spelling always the 4 Mbit cartridge, so each name always holds one size."
+          },
+          "<rom_stem>-ext4M.ram": {
+            "fixed": true,
+            "citation": "[V] yabause/src/sys/memory/src/cs0.c:1648-1695 and :1699-1761 at Kronos 6709c1d — a backup RAM cartridge is written as exactly its type's size (sys/memory/include/cs0.h:46-49) 'wb+', and the file is named after that type (libretro/libretro.c:1299-1317), the Beetle spelling always the 4 Mbit cartridge, so each name always holds one size."
+          },
+          "<rom_stem>.bcr": {
+            "fixed": true,
+            "citation": "[V] yabause/src/sys/memory/src/cs0.c:1648-1695 and :1699-1761 at Kronos 6709c1d — a backup RAM cartridge is written as exactly its type's size (sys/memory/include/cs0.h:46-49) 'wb+', and the file is named after that type (libretro/libretro.c:1299-1317), the Beetle spelling always the 4 Mbit cartridge, so each name always holds one size."
+          },
+          "<rom_stem>.nv": {
+            "fixed": true,
+            "citation": "[V] yabause/src/sys/memory/src/eeprom.c:130-137 at Kronos 6709c1d — the ST-V board's EEPROM is read and written as exactly 0x80 bytes, the write 'wb+' (sys/memory/include/memory.h:298-354)."
+          }
+        },
         "anchors": {
           "kronos_use_beetle_saves": {
             "literal": "kronos_use_beetle_saves"
@@ -1357,7 +1485,7 @@
         }
       },
       "provenance": {
-        "source": "Kronos source at 6709c1d, the revision the shipped binary names ('v2.7.0 6709c1d'). retro_get_memory_size returns 0 for every id (yabause/src/libretro/libretro.c:1758-1761), so RetroArch writes no save file; the retired record said so and the card replaces it. The core takes GET_SAVE_DIRECTORY with no fallback (:1540-1543) and creates both of its subtrees blind at retro_init (:1545-1549) — a Saturn-only machine carries an empty kronos/stv/ and an ST-V-only one an empty kronos/saturn/.\n\nSaturn content: the internal backup RAM is one file per game, kronos/saturn/<stem>.ram (:1712), handed to the emulator as its backup path (:1588, BackupInit at ctrl/src/yabause.c:272; the writer is BackupFlush, sys/memory/src/memory.c:1319, fopen 'wb' at :1246). A backup-RAM addon cartridge adds kronos/saturn/<stem>-ext{512K,1M,2M,4M}.ram, keyed by the kronos_addon_cartridge option (:1309-1315, option values at :926-946) — and the emulator may auto-select a cartridge per game (yinit.auto_cart, :1596), so all four spellings ride as observation candidates while only the certain .ram is declared. With kronos_use_beetle_saves enabled the same two saves move to Beetle Saturn's flat spellings in the save root — <stem>.bkr for the internal RAM (:1710) and <stem>.bcr for the cartridge (:1304) — so a library shared between the two cores reads one set of files; the option registers 'disabled' as its default and the probe reads it.\n\nST-V content (a zip the driver list identifies, :1646-1650) ignores the option: the machine's backup RAM is kronos/stv/<stem>.ram (:1684) and the board's eeprom is written beside it as <romset>.nv (ctrl/src/stv.c:3075) — named after the identified romset, which equals the stem for sets named as the driver list names them, and the scope says so.",
+        "source": "Kronos source at 6709c1d, the revision the shipped binary names ('v2.7.0 6709c1d'). retro_get_memory_size returns 0 for every id (yabause/src/libretro/libretro.c:1758-1761), so RetroArch writes no save file; the retired record said so and the card replaces it. The core takes GET_SAVE_DIRECTORY with no fallback (:1540-1543) and creates both of its subtrees blind at retro_init (:1545-1549) — a Saturn-only machine carries an empty kronos/stv/ and an ST-V-only one an empty kronos/saturn/.\n\nSaturn content: the internal backup RAM is one file per game, kronos/saturn/<stem>.ram (:1712), handed to the emulator as its backup path (:1588, BackupInit at ctrl/src/yabause.c:272; the writer is BackupFlush, sys/memory/src/memory.c:1319, fopen 'wb' at :1246). A backup-RAM addon cartridge adds kronos/saturn/<stem>-ext{512K,1M,2M,4M}.ram, keyed by the kronos_addon_cartridge option (:1309-1315, option values at :926-946) — and the emulator may auto-select a cartridge per game (yinit.auto_cart, :1596), so all four spellings ride as observation candidates while only the certain .ram is declared. With kronos_use_beetle_saves enabled the same two saves move to Beetle Saturn's flat spellings in the save root — <stem>.bkr for the internal RAM (:1710) and <stem>.bcr for the cartridge (:1304) — so a library shared between the two cores reads one set of files. That switch names the 4 Mbit backup cartridge whatever kronos_addon_cartridge says (:1301-1305), but the auto-selection still runs: YabauseInit hands the cartridge type to DBLookup (ctrl/src/yabause.c:392-393), whose table replaces it for the discs it lists (utils/src/db.c:14-47 and :57-79), so the .bcr too is an observation candidate beside the declared .bkr; the option registers 'disabled' as its default and the probe reads it.\n\nST-V content (a zip the driver list identifies, :1646-1650) ignores the option: the machine's backup RAM is kronos/stv/<stem>.ram (:1684) and the board's eeprom is written beside it as <romset>.nv (ctrl/src/stv.c:3075) — named after the identified romset, which equals the stem for sets named as the driver list names them, and the scope says so.",
         "status": {
           "disabled": "[D] Read from source at the revision the shipped binary names, and this build's own default. Not live-observed.",
           "enabled": "[D] Read from source at the same revision. Beetle Saturn's spellings, chosen to share a library with that core. Not live-observed."
@@ -2383,6 +2511,88 @@
             ]
           }
         },
+        "sizes": {
+          "<rom_stem>.0.srm": {
+            "fixed": true,
+            "citation": "[V] opera_lr_nvram.c:21-46 and :356-377 at opera-libretro 67a29e6 — the NVRAM is written whole, NVRAM_SIZE, 32 KiB (libopera/opera_mem.h:36), into a temporary file renamed over the save."
+          },
+          "<rom_stem>.1.srm": {
+            "fixed": true,
+            "citation": "[V] opera_lr_nvram.c:21-46 and :356-377 at opera-libretro 67a29e6 — the NVRAM is written whole, NVRAM_SIZE, 32 KiB (libopera/opera_mem.h:36), into a temporary file renamed over the save."
+          },
+          "<rom_stem>.2.srm": {
+            "fixed": true,
+            "citation": "[V] opera_lr_nvram.c:21-46 and :356-377 at opera-libretro 67a29e6 — the NVRAM is written whole, NVRAM_SIZE, 32 KiB (libopera/opera_mem.h:36), into a temporary file renamed over the save."
+          },
+          "<rom_stem>.3.srm": {
+            "fixed": true,
+            "citation": "[V] opera_lr_nvram.c:21-46 and :356-377 at opera-libretro 67a29e6 — the NVRAM is written whole, NVRAM_SIZE, 32 KiB (libopera/opera_mem.h:36), into a temporary file renamed over the save."
+          },
+          "<rom_stem>.4.srm": {
+            "fixed": true,
+            "citation": "[V] opera_lr_nvram.c:21-46 and :356-377 at opera-libretro 67a29e6 — the NVRAM is written whole, NVRAM_SIZE, 32 KiB (libopera/opera_mem.h:36), into a temporary file renamed over the save."
+          },
+          "<rom_stem>.5.srm": {
+            "fixed": true,
+            "citation": "[V] opera_lr_nvram.c:21-46 and :356-377 at opera-libretro 67a29e6 — the NVRAM is written whole, NVRAM_SIZE, 32 KiB (libopera/opera_mem.h:36), into a temporary file renamed over the save."
+          },
+          "<rom_stem>.6.srm": {
+            "fixed": true,
+            "citation": "[V] opera_lr_nvram.c:21-46 and :356-377 at opera-libretro 67a29e6 — the NVRAM is written whole, NVRAM_SIZE, 32 KiB (libopera/opera_mem.h:36), into a temporary file renamed over the save."
+          },
+          "<rom_stem>.7.srm": {
+            "fixed": true,
+            "citation": "[V] opera_lr_nvram.c:21-46 and :356-377 at opera-libretro 67a29e6 — the NVRAM is written whole, NVRAM_SIZE, 32 KiB (libopera/opera_mem.h:36), into a temporary file renamed over the save."
+          },
+          "<rom_stem>.8.srm": {
+            "fixed": true,
+            "citation": "[V] opera_lr_nvram.c:21-46 and :356-377 at opera-libretro 67a29e6 — the NVRAM is written whole, NVRAM_SIZE, 32 KiB (libopera/opera_mem.h:36), into a temporary file renamed over the save."
+          },
+          "<rom_stem>.9.srm": {
+            "fixed": true,
+            "citation": "[V] opera_lr_nvram.c:21-46 and :356-377 at opera-libretro 67a29e6 — the NVRAM is written whole, NVRAM_SIZE, 32 KiB (libopera/opera_mem.h:36), into a temporary file renamed over the save."
+          },
+          "nvram.0.srm": {
+            "fixed": true,
+            "citation": "[V] opera_lr_nvram.c:21-46 and :356-377 at opera-libretro 67a29e6 — the NVRAM is written whole, NVRAM_SIZE, 32 KiB (libopera/opera_mem.h:36), into a temporary file renamed over the save."
+          },
+          "nvram.1.srm": {
+            "fixed": true,
+            "citation": "[V] opera_lr_nvram.c:21-46 and :356-377 at opera-libretro 67a29e6 — the NVRAM is written whole, NVRAM_SIZE, 32 KiB (libopera/opera_mem.h:36), into a temporary file renamed over the save."
+          },
+          "nvram.2.srm": {
+            "fixed": true,
+            "citation": "[V] opera_lr_nvram.c:21-46 and :356-377 at opera-libretro 67a29e6 — the NVRAM is written whole, NVRAM_SIZE, 32 KiB (libopera/opera_mem.h:36), into a temporary file renamed over the save."
+          },
+          "nvram.3.srm": {
+            "fixed": true,
+            "citation": "[V] opera_lr_nvram.c:21-46 and :356-377 at opera-libretro 67a29e6 — the NVRAM is written whole, NVRAM_SIZE, 32 KiB (libopera/opera_mem.h:36), into a temporary file renamed over the save."
+          },
+          "nvram.4.srm": {
+            "fixed": true,
+            "citation": "[V] opera_lr_nvram.c:21-46 and :356-377 at opera-libretro 67a29e6 — the NVRAM is written whole, NVRAM_SIZE, 32 KiB (libopera/opera_mem.h:36), into a temporary file renamed over the save."
+          },
+          "nvram.5.srm": {
+            "fixed": true,
+            "citation": "[V] opera_lr_nvram.c:21-46 and :356-377 at opera-libretro 67a29e6 — the NVRAM is written whole, NVRAM_SIZE, 32 KiB (libopera/opera_mem.h:36), into a temporary file renamed over the save."
+          },
+          "nvram.6.srm": {
+            "fixed": true,
+            "citation": "[V] opera_lr_nvram.c:21-46 and :356-377 at opera-libretro 67a29e6 — the NVRAM is written whole, NVRAM_SIZE, 32 KiB (libopera/opera_mem.h:36), into a temporary file renamed over the save."
+          },
+          "nvram.7.srm": {
+            "fixed": true,
+            "citation": "[V] opera_lr_nvram.c:21-46 and :356-377 at opera-libretro 67a29e6 — the NVRAM is written whole, NVRAM_SIZE, 32 KiB (libopera/opera_mem.h:36), into a temporary file renamed over the save."
+          },
+          "nvram.8.srm": {
+            "fixed": true,
+            "citation": "[V] opera_lr_nvram.c:21-46 and :356-377 at opera-libretro 67a29e6 — the NVRAM is written whole, NVRAM_SIZE, 32 KiB (libopera/opera_mem.h:36), into a temporary file renamed over the save."
+          },
+          "nvram.9.srm": {
+            "fixed": true,
+            "citation": "[V] opera_lr_nvram.c:21-46 and :356-377 at opera-libretro 67a29e6 — the NVRAM is written whole, NVRAM_SIZE, 32 KiB (libopera/opera_mem.h:36), into a temporary file renamed over the save."
+          }
+        },
         "anchors": {
           "opera_nvram_storage": {
             "literal": "opera_nvram_storage"
@@ -2487,6 +2697,132 @@
         }
       }
     },
+    "pcee2": {
+      "identifiers": {
+        "library_name": [
+          "PCEE2"
+        ]
+      },
+      "saves": {
+        "governing_rule": {
+          "options": [
+            "pcsx2_memcard_slot1_enable",
+            "pcsx2_memcard_slot2_enable"
+          ],
+          "listed_options": [
+            "pcsx2_memcard_slot1_file",
+            "pcsx2_memcard_slot2_file"
+          ]
+        },
+        "modes": {
+          "both-slots": {
+            "root": "system_directory",
+            "groups": [
+              {
+                "subdir": "pcsx2/memcards",
+                "files": [
+                  "<memory_card_file>"
+                ],
+                "granularity": "shared-card",
+                "role": "memory-card"
+              }
+            ]
+          },
+          "slot-1": {
+            "root": "system_directory",
+            "groups": [
+              {
+                "subdir": "pcsx2/memcards",
+                "files": [
+                  "<memory_card_file>"
+                ],
+                "granularity": "shared-card",
+                "role": "memory-card"
+              }
+            ]
+          },
+          "slot-2": {
+            "root": "system_directory",
+            "groups": [
+              {
+                "subdir": "pcsx2/memcards",
+                "files": [
+                  "<memory_card_file>"
+                ],
+                "granularity": "shared-card",
+                "role": "memory-card"
+              }
+            ]
+          },
+          "folder-unlisted": {
+            "root": "system_directory",
+            "groups": [
+              {
+                "subdir": "pcsx2/memcards",
+                "granularity": "shared-card",
+                "role": "memory-card",
+                "unnamed": "Which file a switched-on slot opens follows from this folder's own listing: the core offers the .ps2 files the folder lists as each slot's values, and moves a slot's default to the first of them where its own name is not among them (pcee2-libretro/Libretro.cpp:683-702, :741-762 at 340ce04). Where the folder cannot be listed no card name follows from anything atlas reads. The cards are in this folder all the same: every card the core opens is a name joined onto it (pcsx2/Pcsx2Config.cpp:2110-2113, the folder at :2337)."
+              }
+            ]
+          },
+          "standalone-ini": {
+            "root": "system_directory",
+            "groups": [
+              {
+                "subdir": "pcsx2/memcards",
+                "granularity": "shared-card",
+                "role": "memory-card",
+                "unnamed": "A standalone PCSX2.ini stands under <system>/pcsx2/inis, or may stand there where atlas cannot tell, and the core adopts its [MemoryCards] section before it reads its own options (pcee2-libretro/Libretro.cpp:562-596, ReadCoreOptions after it at :2093, both at 340ce04): with no card in the folder its slot file names name the cards the core creates, and its multitap entries add cards beside them. atlas does not read those names, so the folder is stated and the names are not."
+              }
+            ]
+          },
+          "no-slot": {
+            "root": "system_directory",
+            "writes_discarded": "with pcsx2_memcard_slot1_enable and pcsx2_memcard_slot2_enable both off, the core switches both slots off (pcee2-libretro/Libretro.cpp:1057-1060 at 340ce04) and Open skips every slot that is off (pcsx2/SIO/Memcard/MemoryCardFile.cpp:281-285), while the multitap slots stay off unless a standalone PCSX2.ini switches them on (pcsx2/Pcsx2Config.cpp:1984): no memory card is opened or created, so a game has nowhere to save"
+          }
+        },
+        "sizes": {
+          "<memory_card_file>": {
+            "fixed": true,
+            "citation": "[V] pcsx2/SIO/Memcard/MemoryCardFile.cpp:287-295, :379-398, :312, :326 and :440-491 at pcee2-libretro 340ce04 — a card that is missing or empty is created at 8 MiB of 0xFF, the card is opened r+b with its size taken from the file, and every save writes in place at the addressed offset, so a card keeps the size it was created at."
+          }
+        },
+        "anchors": {
+          "pcsx2_memcard_slot1_enable": {
+            "literal": "pcsx2_memcard_slot1_enable"
+          },
+          "pcsx2_memcard_slot2_enable": {
+            "literal": "pcsx2_memcard_slot2_enable"
+          },
+          "pcsx2_memcard_slot1_file": {
+            "literal": "pcsx2_memcard_slot1_file"
+          },
+          "pcsx2_memcard_slot2_file": {
+            "literal": "pcsx2_memcard_slot2_file"
+          },
+          "pcsx2": {
+            "unprotected": "composed in code: InitializeConfig and the card listing each join the system directory with pcsx2 (pcee2-libretro/Libretro.cpp:481-482, :691), and an unfiltered byte search of the deployed binary finds the name only inside longer strings, never as a whole NUL-delimited literal"
+          },
+          "memcards": {
+            "unprotected": "composed in code: the card listing joins it on (pcee2-libretro/Libretro.cpp:691) and PCSX2 sets it as the folder's default (pcsx2/Pcsx2Config.cpp:2311, :2337), and an unfiltered byte search of the deployed binary finds the name only inside longer strings, never as a whole NUL-delimited literal"
+          },
+          "<memory_card_file>": {
+            "unprotected": "not one name: the folder's listing or a stored option supplies it at run time. The two names the core falls back to, Mcd001.ps2 and Mcd002.ps2, and the Mcd%03u.ps2 format PCSX2 builds them with are whole literals in the shipped binary"
+          }
+        }
+      },
+      "provenance": {
+        "source": "pcee2-libretro (github.com/WizzardSK/pcee2-libretro, branch libretro) at 340ce04, the commit the deployed build carries as its own GIT_HASH (atlas/data/core_declarations.json, pcee2's build block); the RetroArch steps at libretro/RetroArch@a79435a. The core asks RetroArch for no save directory and answers no save memory (retro_get_memory_size gives RETRO_MEMORY_SYSTEM_RAM alone, pcee2-libretro/Libretro.cpp:2963-2968), so RetroArch writes no .srm and the memory cards are the whole save; savestates go through retro_serialize and are RetroArch's own files.\n\nThe folder. InitializeConfig sets PCSX2's DataRoot to the system directory joined with pcsx2 (Libretro.cpp:481-487) and EmuFolders::LoadConfig resolves the card folder below it under its default name memcards (pcsx2/Pcsx2Config.cpp:2311, :2337); a standalone ini's Folders section is not adopted (Libretro.cpp:572-582), so nothing moves it. A card's path is its name joined onto that folder (Pcsx2Config.cpp:2110-2113). On RetroDECK that path is a link the arrangement made into its saves tree (retroarch/component_prepare.sh:97, in the Flatpak's components tree), the link LRPS2's card folder is too, because LRPS2 composes the same <system>/pcsx2/memcards itself.\n\nThe cards. Two slots, each switched by its own option: pcsx2_memcard_slot1_enable and pcsx2_memcard_slot2_enable, registered enabled/disabled with default enabled (pcee2-libretro/libretro_core_options.h:232-237), a slot on exactly where its value is \"enabled\" (Libretro.cpp:1057-1060). Which file a slot opens is pcsx2_memcard_slot1_file / pcsx2_memcard_slot2_file, and their values are not fixed: RegisterCoreOptions, called from retro_set_environment (:1418), lists the folder's files, keeps the names ending in .ps2, sorts them and keeps each once (:683-702), and offers at most 127 of them as each selector's values (:741-752). A slot's declared default, Mcd001.ps2 or Mcd002.ps2 (libretro_core_options.h:238-243), moves to the first offered card where it is not among them (:754-762). RetroArch hands a stored value on only where it is one of the offered values and the default otherwise (core_option_manager.c:1031-1053, the match at :1037-1053). Where the folder holds no .ps2 card the core registers neither selector (a null key ends the definitions at :716-725), sets no file name at startup (:1065), and PCSX2's own names stand, Mcd001.ps2 and Mcd002.ps2 (Pcsx2Config.cpp:1985, FileMcd_GetDefaultName at pcsx2/SIO/Memcard/MemoryCardFile.cpp:244-249), which Open creates (:287-295). Two slots can open one file — a folder holding one card gives it to both — and the answer states it once. Every card is shared-card: a card a game's own options picked is a file of the same folder any other game can pick too. The probe hands the core no system directory, so it registers no selector there; that is why the two file options are listed_options, read through every option layer like the switches but never confirmed against the probe's registration.\n\nWhat stops the names. A standalone <system>/pcsx2/inis/PCSX2.ini is adopted before the options are read (Libretro.cpp:562-596, then :2093): its [MemoryCards] slot names stand where the folder holds no card, and its multitap entries add cards (Pcsx2Config.cpp:2091-2098, kept to an enabled multitap port at MemoryCardFile.cpp:271-277). Where that file is present, unreadable or of unknown presence, the mode names the folder without file names (#664 D9). A folder atlas cannot list names no card either (#664 D8).",
+        "status": {
+          "both-slots": "[D] Read from source at 340ce04, the commit the deployed binary carries; the switch and selector keys and the default names are whole literals in the shipped binary. Not live-observed: no PS2 card written by this core exists on the machine the audit ran on.",
+          "slot-1": "[D] Read from source at 340ce04, the commit the deployed binary carries; the switch and selector keys and the default names are whole literals in the shipped binary. Not live-observed: no PS2 card written by this core exists on the machine the audit ran on.",
+          "slot-2": "[D] Read from source at 340ce04, the commit the deployed binary carries; the switch and selector keys and the default names are whole literals in the shipped binary. Not live-observed: no PS2 card written by this core exists on the machine the audit ran on.",
+          "folder-unlisted": "[D] Read from source at 340ce04. The names stay unstated because the listing they follow from was not read.",
+          "standalone-ini": "[D] Read from source at 340ce04. The names stay unstated because the ini that sets them is not read (#664 D9).",
+          "no-slot": "[D] Read from source at 340ce04. Not live-observed."
+        }
+      }
+    },
     "pcsx2": {
       "identifiers": {
         "library_name": [
@@ -2509,7 +2845,11 @@
                   "Mcd002.ps2"
                 ],
                 "granularity": "shared-card",
-                "role": "memory-card"
+                "role": "memory-card",
+                "slots": {
+                  "Mcd001.ps2": "1",
+                  "Mcd002.ps2": "2"
+                }
               }
             ]
           },
@@ -2522,9 +2862,26 @@
                   "<rom_stem>.ps2"
                 ],
                 "granularity": "per-game-file",
-                "role": "memory-card"
+                "role": "memory-card",
+                "slots": {
+                  "<rom_stem>.ps2": "1"
+                }
               }
             ]
+          }
+        },
+        "sizes": {
+          "Mcd001.ps2": {
+            "fixed": true,
+            "citation": "[V] pcsx2/MemoryCardFile.cpp:303-310, :382-401, :330-334 and :441-484 at libretro/ps2 14d19f8 — a missing card is created at 8 times MC2_MBSIZE (:35) of 0xFF, the card is opened r+b with its size taken from the file, and every save writes in place at the addressed offset, so a card keeps the size it was created at."
+          },
+          "Mcd002.ps2": {
+            "fixed": true,
+            "citation": "[V] pcsx2/MemoryCardFile.cpp:303-310, :382-401, :330-334 and :441-484 at libretro/ps2 14d19f8 — a missing card is created at 8 times MC2_MBSIZE (:35) of 0xFF, the card is opened r+b with its size taken from the file, and every save writes in place at the addressed offset, so a card keeps the size it was created at."
+          },
+          "<rom_stem>.ps2": {
+            "fixed": true,
+            "citation": "[V] pcsx2/MemoryCardFile.cpp:303-310, :382-401, :330-334 and :441-484 at libretro/ps2 14d19f8 — a missing card is created at 8 times MC2_MBSIZE (:35) of 0xFF, the card is opened r+b with its size taken from the file, and every save writes in place at the addressed offset, so a card keeps the size it was created at."
           }
         },
         "anchors": {
@@ -2559,7 +2916,7 @@
         ]
       },
       "provenance": {
-        "source": "libretro/ps2 source: option def libretro_core_options.h:158-170; per-content branch main.cpp:2154-2166 sets Folders/MemoryCards to RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY and Pcsx2Config.cpp:995-997 names slot 1 '<rom_stem>.ps2'. Shared mode roots at PCSX2's default memcards folder — under RetroDECK that is <system_directory>/pcsx2/memcards, and that path is the arrangement's own work, not the core's: retroarch/component_prepare.sh:97 (in the Flatpak's components tree) runs dir_prep for it against <saves>/ps2/retroarch-core/LRPS2/memcards. What stands there is therefore whatever the arrangement last prepared — observed on 2026-08-12 as exactly that symlink, empty; a plain directory at the same path is the same answer for placement, since the core is handed the path either way. NOTE: an older LRPS2 generation used pcsx2_memcard_slot_1/2 keys (observed in a live retroarch-core-options.cfg) — this card matches the core shipped in RetroDECK 0.10.9b. LRPS2 registers its options later than retro_set_environment, so a probe of the shipped binary captures none of them and cannot confirm the default the way it can for other cards; governing_option.default is the recorded fallback for an options file that has no entry.",
+        "source": "libretro/ps2 source: option def libretro_core_options.h:158-170; per-content branch main.cpp:1998-2010 sets Folders/MemoryCards to RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY and Pcsx2Config.cpp:962 names slot 1 '<rom_stem>.ps2' (the per-content block at :959-964). Shared mode roots at PCSX2's default memcards folder — under RetroDECK that is <system_directory>/pcsx2/memcards, and that path is the arrangement's own work, not the core's: retroarch/component_prepare.sh:97 (in the Flatpak's components tree) runs dir_prep for it against <saves>/ps2/retroarch-core/LRPS2/memcards. What stands there is therefore whatever the arrangement last prepared — observed on 2026-08-12 as exactly that symlink, empty; a plain directory at the same path is the same answer for placement, since the core is handed the path either way. NOTE: an older LRPS2 generation used pcsx2_memcard_slot_1/2 keys (observed in a live retroarch-core-options.cfg) — this card matches the core shipped in RetroDECK 0.10.9b. LRPS2 registers its options later than retro_set_environment, so a probe of the shipped binary captures none of them and cannot confirm the default the way it can for other cards; governing_option.default is the recorded fallback for an options file that has no entry.",
         "status": {
           "enabled": "root verified via RetroDECK arrangement; filenames from format strings + PCSX2 defaults, not yet live-observed",
           "disabled": "root and slot-1 filename verified from source; slot-2 behaviour in this mode unestablished"
@@ -3276,6 +3633,32 @@
             ]
           }
         },
+        "sizes": {
+          "<rom_stem>.bkr": {
+            "fixed": true,
+            "citation": "[V] mednafen/ss/ss.cpp:98 and :1037-1044 at beetle-saturn-libretro ccba526 — the internal backup RAM is written as the whole 32 KiB array into a file opened for writing anew (mednafen/FileStream.cpp:30)."
+          },
+          "mednafen_saturn_libretro_shared.bkr": {
+            "fixed": true,
+            "citation": "[V] mednafen/ss/ss.cpp:98 and :1037-1044 at beetle-saturn-libretro ccba526 — the internal backup RAM is written as the whole 32 KiB array into a file opened for writing anew (mednafen/FileStream.cpp:30)."
+          },
+          "<rom_stem>.bcr": {
+            "fixed": true,
+            "citation": "[V] mednafen/ss/ss.cpp:1113-1138 and mednafen/ss/cart/backup.cpp:25, :60-66 at beetle-saturn-libretro ccba526 — the backup cartridge is written as its whole 512 KiB array into a file opened for writing anew (mednafen/FileStream.cpp:30)."
+          },
+          "mednafen_saturn_libretro_shared.bcr": {
+            "fixed": true,
+            "citation": "[V] mednafen/ss/ss.cpp:1113-1138 and mednafen/ss/cart/backup.cpp:25, :60-66 at beetle-saturn-libretro ccba526 — the backup cartridge is written as its whole 512 KiB array into a file opened for writing anew (mednafen/FileStream.cpp:30)."
+          },
+          "<rom_stem>.smpc": {
+            "fixed": true,
+            "citation": "[V] mednafen/ss/ss.cpp:1140-1147 and mednafen/ss/smpc.cpp:364-369 at beetle-saturn-libretro ccba526 — the SMPC file is the RTC's valid flag, its 7 raw bytes and the 4 bytes of SMPC memory (smpc.cpp:102, :115), 12 bytes written into a file opened for writing anew."
+          },
+          "mednafen_saturn_libretro_shared.smpc": {
+            "fixed": true,
+            "citation": "[V] mednafen/ss/ss.cpp:1140-1147 and mednafen/ss/smpc.cpp:364-369 at beetle-saturn-libretro ccba526 — the SMPC file is the RTC's valid flag, its 7 raw bytes and the 4 bytes of SMPC memory (smpc.cpp:102, :115), 12 bytes written into a file opened for writing anew."
+          }
+        },
         "anchors": {
           "beetle_saturn_shared_int": {
             "literal": "beetle_saturn_shared_int"
@@ -3417,6 +3800,9 @@
                 ],
                 "granularity": "per-game-file",
                 "role": "memory-card",
+                "slots": {
+                  "<rom_stem>.srm": "1"
+                },
                 "written_by_frontend": {
                   "memory": "save_ram",
                   "size": {
@@ -3436,6 +3822,9 @@
                 ],
                 "granularity": "per-game-file",
                 "role": "memory-card",
+                "slots": {
+                  "<rom_stem>.srm": "1"
+                },
                 "written_by_frontend": {
                   "memory": "save_ram",
                   "size": {
@@ -3449,7 +3838,10 @@
                   "duckstation_shared_card_2.mcd"
                 ],
                 "granularity": "shared-file",
-                "role": "memory-card"
+                "role": "memory-card",
+                "slots": {
+                  "duckstation_shared_card_2.mcd": "2"
+                }
               }
             ]
           },
@@ -3462,6 +3854,9 @@
                 ],
                 "granularity": "per-game-file",
                 "role": "memory-card",
+                "slots": {
+                  "<rom_stem>.srm": "1"
+                },
                 "written_by_frontend": {
                   "memory": "save_ram",
                   "size": {
@@ -3482,7 +3877,10 @@
                   "spelling": "path-segment"
                 },
                 "granularity": "per-game-file",
-                "role": "memory-card"
+                "role": "memory-card",
+                "slots": {
+                  "<save_id>_2.mcd": "2"
+                }
               }
             ]
           },
@@ -3495,6 +3893,9 @@
                 ],
                 "granularity": "per-game-file",
                 "role": "memory-card",
+                "slots": {
+                  "<rom_stem>.srm": "1"
+                },
                 "written_by_frontend": {
                   "memory": "save_ram",
                   "size": {
@@ -3508,7 +3909,10 @@
                   "<rom_stem>_2.mcd"
                 ],
                 "granularity": "per-game-file",
-                "role": "memory-card"
+                "role": "memory-card",
+                "slots": {
+                  "<rom_stem>_2.mcd": "2"
+                }
               }
             ]
           },
@@ -3520,7 +3924,10 @@
                   "duckstation_shared_card_1.mcd"
                 ],
                 "granularity": "shared-file",
-                "role": "memory-card"
+                "role": "memory-card",
+                "slots": {
+                  "duckstation_shared_card_1.mcd": "1"
+                }
               }
             ]
           },
@@ -3533,7 +3940,11 @@
                   "duckstation_shared_card_2.mcd"
                 ],
                 "granularity": "shared-file",
-                "role": "memory-card"
+                "role": "memory-card",
+                "slots": {
+                  "duckstation_shared_card_1.mcd": "1",
+                  "duckstation_shared_card_2.mcd": "2"
+                }
               }
             ]
           },
@@ -3545,7 +3956,10 @@
                   "duckstation_shared_card_1.mcd"
                 ],
                 "granularity": "shared-file",
-                "role": "memory-card"
+                "role": "memory-card",
+                "slots": {
+                  "duckstation_shared_card_1.mcd": "1"
+                }
               },
               {
                 "files": [
@@ -3559,7 +3973,10 @@
                   "spelling": "path-segment"
                 },
                 "granularity": "per-game-file",
-                "role": "memory-card"
+                "role": "memory-card",
+                "slots": {
+                  "<save_id>_2.mcd": "2"
+                }
               }
             ]
           },
@@ -3571,14 +3988,20 @@
                   "duckstation_shared_card_1.mcd"
                 ],
                 "granularity": "shared-file",
-                "role": "memory-card"
+                "role": "memory-card",
+                "slots": {
+                  "duckstation_shared_card_1.mcd": "1"
+                }
               },
               {
                 "files": [
                   "<rom_stem>_2.mcd"
                 ],
                 "granularity": "per-game-file",
-                "role": "memory-card"
+                "role": "memory-card",
+                "slots": {
+                  "<rom_stem>_2.mcd": "2"
+                }
               }
             ]
           },
@@ -3597,7 +4020,10 @@
                   "spelling": "path-segment"
                 },
                 "granularity": "per-game-file",
-                "role": "memory-card"
+                "role": "memory-card",
+                "slots": {
+                  "<save_id>_1.mcd": "1"
+                }
               }
             ]
           },
@@ -3616,14 +4042,20 @@
                   "spelling": "path-segment"
                 },
                 "granularity": "per-game-file",
-                "role": "memory-card"
+                "role": "memory-card",
+                "slots": {
+                  "<save_id>_1.mcd": "1"
+                }
               },
               {
                 "files": [
                   "duckstation_shared_card_2.mcd"
                 ],
                 "granularity": "shared-file",
-                "role": "memory-card"
+                "role": "memory-card",
+                "slots": {
+                  "duckstation_shared_card_2.mcd": "2"
+                }
               }
             ]
           },
@@ -3644,7 +4076,11 @@
                   "spelling": "path-segment"
                 },
                 "granularity": "per-game-files",
-                "role": "memory-card"
+                "role": "memory-card",
+                "slots": {
+                  "<save_id>_1.mcd": "1",
+                  "<save_id>_2.mcd": "2"
+                }
               }
             ]
           },
@@ -3663,14 +4099,20 @@
                   "spelling": "path-segment"
                 },
                 "granularity": "per-game-file",
-                "role": "memory-card"
+                "role": "memory-card",
+                "slots": {
+                  "<save_id>_1.mcd": "1"
+                }
               },
               {
                 "files": [
                   "<rom_stem>_2.mcd"
                 ],
                 "granularity": "per-game-file",
-                "role": "memory-card"
+                "role": "memory-card",
+                "slots": {
+                  "<rom_stem>_2.mcd": "2"
+                }
               }
             ]
           },
@@ -3682,7 +4124,10 @@
                   "<rom_stem>_1.mcd"
                 ],
                 "granularity": "per-game-file",
-                "role": "memory-card"
+                "role": "memory-card",
+                "slots": {
+                  "<rom_stem>_1.mcd": "1"
+                }
               }
             ]
           },
@@ -3694,14 +4139,20 @@
                   "<rom_stem>_1.mcd"
                 ],
                 "granularity": "per-game-file",
-                "role": "memory-card"
+                "role": "memory-card",
+                "slots": {
+                  "<rom_stem>_1.mcd": "1"
+                }
               },
               {
                 "files": [
                   "duckstation_shared_card_2.mcd"
                 ],
                 "granularity": "shared-file",
-                "role": "memory-card"
+                "role": "memory-card",
+                "slots": {
+                  "duckstation_shared_card_2.mcd": "2"
+                }
               }
             ]
           },
@@ -3713,7 +4164,10 @@
                   "<rom_stem>_1.mcd"
                 ],
                 "granularity": "per-game-file",
-                "role": "memory-card"
+                "role": "memory-card",
+                "slots": {
+                  "<rom_stem>_1.mcd": "1"
+                }
               },
               {
                 "files": [
@@ -3727,7 +4181,10 @@
                   "spelling": "path-segment"
                 },
                 "granularity": "per-game-file",
-                "role": "memory-card"
+                "role": "memory-card",
+                "slots": {
+                  "<save_id>_2.mcd": "2"
+                }
               }
             ]
           },
@@ -3740,7 +4197,11 @@
                   "<rom_stem>_2.mcd"
                 ],
                 "granularity": "per-game-files",
-                "role": "memory-card"
+                "role": "memory-card",
+                "slots": {
+                  "<rom_stem>_1.mcd": "1",
+                  "<rom_stem>_2.mcd": "2"
+                }
               }
             ]
           },
@@ -3756,7 +4217,10 @@
                   "duckstation_shared_card_2.mcd"
                 ],
                 "granularity": "shared-file",
-                "role": "memory-card"
+                "role": "memory-card",
+                "slots": {
+                  "duckstation_shared_card_2.mcd": "2"
+                }
               }
             ]
           },
@@ -3775,7 +4239,10 @@
                   "spelling": "path-segment"
                 },
                 "granularity": "per-game-file",
-                "role": "memory-card"
+                "role": "memory-card",
+                "slots": {
+                  "<save_id>_2.mcd": "2"
+                }
               }
             ]
           },
@@ -3787,9 +4254,38 @@
                   "<rom_stem>_2.mcd"
                 ],
                 "granularity": "per-game-file",
-                "role": "memory-card"
+                "role": "memory-card",
+                "slots": {
+                  "<rom_stem>_2.mcd": "2"
+                }
               }
             ]
+          }
+        },
+        "sizes": {
+          "duckstation_shared_card_1.mcd": {
+            "fixed": true,
+            "citation": "[V] src/core/memory_card_image.h:12 and src/core/memory_card_image.cpp:36-66 at libretro/swanstation 4d309c0 — a card is DATA_SIZE, 128 KiB; a file of any other size is refused when loaded, and a save truncates the file and writes the whole card."
+          },
+          "duckstation_shared_card_2.mcd": {
+            "fixed": true,
+            "citation": "[V] src/core/memory_card_image.h:12 and src/core/memory_card_image.cpp:36-66 at libretro/swanstation 4d309c0 — a card is DATA_SIZE, 128 KiB; a file of any other size is refused when loaded, and a save truncates the file and writes the whole card."
+          },
+          "<save_id>_1.mcd": {
+            "fixed": true,
+            "citation": "[V] src/core/memory_card_image.h:12 and src/core/memory_card_image.cpp:36-66 at libretro/swanstation 4d309c0 — a card is DATA_SIZE, 128 KiB; a file of any other size is refused when loaded, and a save truncates the file and writes the whole card."
+          },
+          "<save_id>_2.mcd": {
+            "fixed": true,
+            "citation": "[V] src/core/memory_card_image.h:12 and src/core/memory_card_image.cpp:36-66 at libretro/swanstation 4d309c0 — a card is DATA_SIZE, 128 KiB; a file of any other size is refused when loaded, and a save truncates the file and writes the whole card."
+          },
+          "<rom_stem>_1.mcd": {
+            "fixed": true,
+            "citation": "[V] src/core/memory_card_image.h:12 and src/core/memory_card_image.cpp:36-66 at libretro/swanstation 4d309c0 — a card is DATA_SIZE, 128 KiB; a file of any other size is refused when loaded, and a save truncates the file and writes the whole card."
+          },
+          "<rom_stem>_2.mcd": {
+            "fixed": true,
+            "citation": "[V] src/core/memory_card_image.h:12 and src/core/memory_card_image.cpp:36-66 at libretro/swanstation 4d309c0 — a card is DATA_SIZE, 128 KiB; a file of any other size is refused when loaded, and a save truncates the file and writes the whole card."
           }
         },
         "anchors": {
@@ -3891,6 +4387,9 @@
                 ],
                 "granularity": "per-game-file",
                 "role": "memory-card",
+                "slots": {
+                  "<rom_stem>.srm": "1"
+                },
                 "written_by_frontend": {
                   "memory": "save_ram",
                   "size": {
@@ -3904,7 +4403,10 @@
                   "<rom_stem>.1.mcr"
                 ],
                 "granularity": "per-game-file",
-                "role": "memory-card"
+                "role": "memory-card",
+                "slots": {
+                  "<rom_stem>.1.mcr": "2"
+                }
               }
             ]
           },
@@ -3917,6 +4419,9 @@
                 ],
                 "granularity": "per-game-file",
                 "role": "memory-card",
+                "slots": {
+                  "<rom_stem>.srm": "1"
+                },
                 "written_by_frontend": {
                   "memory": "save_ram",
                   "size": {
@@ -3930,7 +4435,10 @@
                   "mednafen_psx_libretro_shared.1.mcr"
                 ],
                 "granularity": "shared-file",
-                "role": "memory-card"
+                "role": "memory-card",
+                "slots": {
+                  "mednafen_psx_libretro_shared.1.mcr": "2"
+                }
               }
             ]
           },
@@ -3943,6 +4451,9 @@
                 ],
                 "granularity": "per-game-file",
                 "role": "memory-card",
+                "slots": {
+                  "<rom_stem>.srm": "1"
+                },
                 "written_by_frontend": {
                   "memory": "save_ram",
                   "size": {
@@ -3962,7 +4473,11 @@
                   "<rom_stem>.1.mcr"
                 ],
                 "granularity": "per-game-files",
-                "role": "memory-card"
+                "role": "memory-card",
+                "slots": {
+                  "<rom_stem>.0.mcr": "1",
+                  "<rom_stem>.1.mcr": "2"
+                }
               }
             ]
           },
@@ -3975,7 +4490,11 @@
                   "mednafen_psx_libretro_shared.1.mcr"
                 ],
                 "granularity": "shared-file",
-                "role": "memory-card"
+                "role": "memory-card",
+                "slots": {
+                  "mednafen_psx_libretro_shared.0.mcr": "1",
+                  "mednafen_psx_libretro_shared.1.mcr": "2"
+                }
               }
             ]
           },
@@ -3987,7 +4506,10 @@
                   "<rom_stem>.0.mcr"
                 ],
                 "granularity": "per-game-file",
-                "role": "memory-card"
+                "role": "memory-card",
+                "slots": {
+                  "<rom_stem>.0.mcr": "1"
+                }
               }
             ]
           },
@@ -3999,9 +4521,30 @@
                   "mednafen_psx_libretro_shared.0.mcr"
                 ],
                 "granularity": "shared-file",
-                "role": "memory-card"
+                "role": "memory-card",
+                "slots": {
+                  "mednafen_psx_libretro_shared.0.mcr": "1"
+                }
               }
             ]
+          }
+        },
+        "sizes": {
+          "<rom_stem>.0.mcr": {
+            "fixed": true,
+            "citation": "[V] mednafen/psx/frontio.cpp:991-1011 at beetle-psx-libretro d6383bf — a card the core writes itself is saved as exactly 1 << 17 bytes into a file opened for writing anew, and loaded as the same 128 KiB (:950-978)."
+          },
+          "<rom_stem>.1.mcr": {
+            "fixed": true,
+            "citation": "[V] mednafen/psx/frontio.cpp:991-1011 at beetle-psx-libretro d6383bf — a card the core writes itself is saved as exactly 1 << 17 bytes into a file opened for writing anew, and loaded as the same 128 KiB (:950-978)."
+          },
+          "mednafen_psx_libretro_shared.0.mcr": {
+            "fixed": true,
+            "citation": "[V] mednafen/psx/frontio.cpp:991-1011 at beetle-psx-libretro d6383bf — a card the core writes itself is saved as exactly 1 << 17 bytes into a file opened for writing anew, and loaded as the same 128 KiB (:950-978)."
+          },
+          "mednafen_psx_libretro_shared.1.mcr": {
+            "fixed": true,
+            "citation": "[V] mednafen/psx/frontio.cpp:991-1011 at beetle-psx-libretro d6383bf — a card the core writes itself is saved as exactly 1 << 17 bytes into a file opened for writing anew, and loaded as the same 128 KiB (:950-978)."
           }
         },
         "anchors": {
@@ -4076,6 +4619,9 @@
                 ],
                 "granularity": "per-game-file",
                 "role": "memory-card",
+                "slots": {
+                  "<rom_stem>.srm": "1"
+                },
                 "written_by_frontend": {
                   "memory": "save_ram",
                   "size": {
@@ -4089,7 +4635,10 @@
                   "<rom_stem>.1.mcr"
                 ],
                 "granularity": "per-game-file",
-                "role": "memory-card"
+                "role": "memory-card",
+                "slots": {
+                  "<rom_stem>.1.mcr": "2"
+                }
               }
             ]
           },
@@ -4102,6 +4651,9 @@
                 ],
                 "granularity": "per-game-file",
                 "role": "memory-card",
+                "slots": {
+                  "<rom_stem>.srm": "1"
+                },
                 "written_by_frontend": {
                   "memory": "save_ram",
                   "size": {
@@ -4115,7 +4667,10 @@
                   "mednafen_psx_libretro_shared.1.mcr"
                 ],
                 "granularity": "shared-file",
-                "role": "memory-card"
+                "role": "memory-card",
+                "slots": {
+                  "mednafen_psx_libretro_shared.1.mcr": "2"
+                }
               }
             ]
           },
@@ -4128,6 +4683,9 @@
                 ],
                 "granularity": "per-game-file",
                 "role": "memory-card",
+                "slots": {
+                  "<rom_stem>.srm": "1"
+                },
                 "written_by_frontend": {
                   "memory": "save_ram",
                   "size": {
@@ -4147,7 +4705,11 @@
                   "<rom_stem>.1.mcr"
                 ],
                 "granularity": "per-game-files",
-                "role": "memory-card"
+                "role": "memory-card",
+                "slots": {
+                  "<rom_stem>.0.mcr": "1",
+                  "<rom_stem>.1.mcr": "2"
+                }
               }
             ]
           },
@@ -4160,7 +4722,11 @@
                   "mednafen_psx_libretro_shared.1.mcr"
                 ],
                 "granularity": "shared-file",
-                "role": "memory-card"
+                "role": "memory-card",
+                "slots": {
+                  "mednafen_psx_libretro_shared.0.mcr": "1",
+                  "mednafen_psx_libretro_shared.1.mcr": "2"
+                }
               }
             ]
           },
@@ -4172,7 +4738,10 @@
                   "<rom_stem>.0.mcr"
                 ],
                 "granularity": "per-game-file",
-                "role": "memory-card"
+                "role": "memory-card",
+                "slots": {
+                  "<rom_stem>.0.mcr": "1"
+                }
               }
             ]
           },
@@ -4184,9 +4753,30 @@
                   "mednafen_psx_libretro_shared.0.mcr"
                 ],
                 "granularity": "shared-file",
-                "role": "memory-card"
+                "role": "memory-card",
+                "slots": {
+                  "mednafen_psx_libretro_shared.0.mcr": "1"
+                }
               }
             ]
+          }
+        },
+        "sizes": {
+          "<rom_stem>.0.mcr": {
+            "fixed": true,
+            "citation": "[V] mednafen/psx/frontio.cpp:991-1011 at beetle-psx-libretro d6383bf — a card the core writes itself is saved as exactly 1 << 17 bytes into a file opened for writing anew, and loaded as the same 128 KiB (:950-978)."
+          },
+          "<rom_stem>.1.mcr": {
+            "fixed": true,
+            "citation": "[V] mednafen/psx/frontio.cpp:991-1011 at beetle-psx-libretro d6383bf — a card the core writes itself is saved as exactly 1 << 17 bytes into a file opened for writing anew, and loaded as the same 128 KiB (:950-978)."
+          },
+          "mednafen_psx_libretro_shared.0.mcr": {
+            "fixed": true,
+            "citation": "[V] mednafen/psx/frontio.cpp:991-1011 at beetle-psx-libretro d6383bf — a card the core writes itself is saved as exactly 1 << 17 bytes into a file opened for writing anew, and loaded as the same 128 KiB (:950-978)."
+          },
+          "mednafen_psx_libretro_shared.1.mcr": {
+            "fixed": true,
+            "citation": "[V] mednafen/psx/frontio.cpp:991-1011 at beetle-psx-libretro d6383bf — a card the core writes itself is saved as exactly 1 << 17 bytes into a file opened for writing anew, and loaded as the same 128 KiB (:950-978)."
           }
         },
         "anchors": {
@@ -4800,6 +5390,72 @@
             ]
           }
         },
+        "sizes": {
+          "scd_E.brm": {
+            "fixed": true,
+            "citation": "[V] libretro/libretro.c:1140-1175 at Genesis-Plus-GX 46a5521 — the internal backup RAM is written as exactly 0x2000 bytes into a file opened for writing anew, and read back as the same 8 KiB (:1043-1092)."
+          },
+          "scd_U.brm": {
+            "fixed": true,
+            "citation": "[V] libretro/libretro.c:1140-1175 at Genesis-Plus-GX 46a5521 — the internal backup RAM is written as exactly 0x2000 bytes into a file opened for writing anew, and read back as the same 8 KiB (:1043-1092)."
+          },
+          "scd_J.brm": {
+            "fixed": true,
+            "citation": "[V] libretro/libretro.c:1140-1175 at Genesis-Plus-GX 46a5521 — the internal backup RAM is written as exactly 0x2000 bytes into a file opened for writing anew, and read back as the same 8 KiB (:1043-1092)."
+          },
+          "<rom_stem>.brm": {
+            "fixed": true,
+            "citation": "[V] libretro/libretro.c:1140-1175 at Genesis-Plus-GX 46a5521 — the internal backup RAM is written as exactly 0x2000 bytes into a file opened for writing anew, and read back as the same 8 KiB (:1043-1092)."
+          },
+          "128Kbit_cart.brm": {
+            "fixed": true,
+            "citation": "[V] libretro/libretro.c:1177-1208 and core/cd_hw/cd_cart.c:205 at Genesis-Plus-GX 46a5521 — the backup RAM cartridge is written as exactly mask + 1 bytes, the mask set by the cartridge size, and the file is named after that size (libretro.c:1435-1500), so each name always holds one size."
+          },
+          "<rom_stem>_128Kbit_cart.brm": {
+            "fixed": true,
+            "citation": "[V] libretro/libretro.c:1177-1208 and core/cd_hw/cd_cart.c:205 at Genesis-Plus-GX 46a5521 — the backup RAM cartridge is written as exactly mask + 1 bytes, the mask set by the cartridge size, and the file is named after that size (libretro.c:1435-1500), so each name always holds one size."
+          },
+          "256Kbit_cart.brm": {
+            "fixed": true,
+            "citation": "[V] libretro/libretro.c:1177-1208 and core/cd_hw/cd_cart.c:205 at Genesis-Plus-GX 46a5521 — the backup RAM cartridge is written as exactly mask + 1 bytes, the mask set by the cartridge size, and the file is named after that size (libretro.c:1435-1500), so each name always holds one size."
+          },
+          "<rom_stem>_256Kbit_cart.brm": {
+            "fixed": true,
+            "citation": "[V] libretro/libretro.c:1177-1208 and core/cd_hw/cd_cart.c:205 at Genesis-Plus-GX 46a5521 — the backup RAM cartridge is written as exactly mask + 1 bytes, the mask set by the cartridge size, and the file is named after that size (libretro.c:1435-1500), so each name always holds one size."
+          },
+          "512Kbit_cart.brm": {
+            "fixed": true,
+            "citation": "[V] libretro/libretro.c:1177-1208 and core/cd_hw/cd_cart.c:205 at Genesis-Plus-GX 46a5521 — the backup RAM cartridge is written as exactly mask + 1 bytes, the mask set by the cartridge size, and the file is named after that size (libretro.c:1435-1500), so each name always holds one size."
+          },
+          "<rom_stem>_512Kbit_cart.brm": {
+            "fixed": true,
+            "citation": "[V] libretro/libretro.c:1177-1208 and core/cd_hw/cd_cart.c:205 at Genesis-Plus-GX 46a5521 — the backup RAM cartridge is written as exactly mask + 1 bytes, the mask set by the cartridge size, and the file is named after that size (libretro.c:1435-1500), so each name always holds one size."
+          },
+          "1Mbit_cart.brm": {
+            "fixed": true,
+            "citation": "[V] libretro/libretro.c:1177-1208 and core/cd_hw/cd_cart.c:205 at Genesis-Plus-GX 46a5521 — the backup RAM cartridge is written as exactly mask + 1 bytes, the mask set by the cartridge size, and the file is named after that size (libretro.c:1435-1500), so each name always holds one size."
+          },
+          "<rom_stem>_1Mbit_cart.brm": {
+            "fixed": true,
+            "citation": "[V] libretro/libretro.c:1177-1208 and core/cd_hw/cd_cart.c:205 at Genesis-Plus-GX 46a5521 — the backup RAM cartridge is written as exactly mask + 1 bytes, the mask set by the cartridge size, and the file is named after that size (libretro.c:1435-1500), so each name always holds one size."
+          },
+          "2Mbit_cart.brm": {
+            "fixed": true,
+            "citation": "[V] libretro/libretro.c:1177-1208 and core/cd_hw/cd_cart.c:205 at Genesis-Plus-GX 46a5521 — the backup RAM cartridge is written as exactly mask + 1 bytes, the mask set by the cartridge size, and the file is named after that size (libretro.c:1435-1500), so each name always holds one size."
+          },
+          "<rom_stem>_2Mbit_cart.brm": {
+            "fixed": true,
+            "citation": "[V] libretro/libretro.c:1177-1208 and core/cd_hw/cd_cart.c:205 at Genesis-Plus-GX 46a5521 — the backup RAM cartridge is written as exactly mask + 1 bytes, the mask set by the cartridge size, and the file is named after that size (libretro.c:1435-1500), so each name always holds one size."
+          },
+          "4Mbit_cart.brm": {
+            "fixed": true,
+            "citation": "[V] libretro/libretro.c:1177-1208 and core/cd_hw/cd_cart.c:205 at Genesis-Plus-GX 46a5521 — the backup RAM cartridge is written as exactly mask + 1 bytes, the mask set by the cartridge size, and the file is named after that size (libretro.c:1435-1500), so each name always holds one size."
+          },
+          "<rom_stem>_4Mbit_cart.brm": {
+            "fixed": true,
+            "citation": "[V] libretro/libretro.c:1177-1208 and core/cd_hw/cd_cart.c:205 at Genesis-Plus-GX 46a5521 — the backup RAM cartridge is written as exactly mask + 1 bytes, the mask set by the cartridge size, and the file is named after that size (libretro.c:1435-1500), so each name always holds one size."
+          }
+        },
         "anchors": {
           "genesis_plus_gx_system_bram": {
             "literal": "genesis_plus_gx_system_bram"
@@ -4923,6 +5579,9 @@
                 ],
                 "granularity": "per-game-file",
                 "role": "memory-card",
+                "slots": {
+                  "<rom_stem>.srm": "1"
+                },
                 "written_by_frontend": {
                   "memory": "save_ram",
                   "size": {
@@ -4942,6 +5601,9 @@
                 ],
                 "granularity": "per-game-file",
                 "role": "memory-card",
+                "slots": {
+                  "<rom_stem>.srm": "1"
+                },
                 "written_by_frontend": {
                   "memory": "save_ram",
                   "size": {
@@ -4955,9 +5617,18 @@
                   "pcsx-card2.mcd"
                 ],
                 "granularity": "shared-card",
-                "role": "memory-card"
+                "role": "memory-card",
+                "slots": {
+                  "pcsx-card2.mcd": "2"
+                }
               }
             ]
+          }
+        },
+        "sizes": {
+          "pcsx-card2.mcd": {
+            "fixed": true,
+            "citation": "[V] libpcsxcore/sio.c:451-607 and :414-449 at libretro/pcsx_rearmed 228c14e — the second card is created at MCD_SIZE, 128 KiB (sio.h:34), then opened r+b and written in place at the addressed offset, so its length never changes."
           }
         },
         "anchors": {
@@ -5016,15 +5687,23 @@
               {
                 "subdir": null,
                 "files": [
-                  "<rom_stem>_save.adf",
-                  "<rom_stem>_save.adf.gz"
+                  "<rom_stem>_save.adf"
                 ],
-                "granularity": "per-game-files",
+                "granularity": "per-game-file",
                 "role": "disk-diff",
                 "complete": false,
                 "files_established_for": "single-disk-image",
                 "files_established_note": "The class here is content loaded as a single disk image: the write file is named after the opened image's own stem, so a playlist's members and an archive's extracted members each bring their own name rather than the question's. The two names are then one save under the two spellings it takes. With 'puae_floppy_write_redirect' on, diskfile_iswriteprotect demands a write file for every floppy whatever its format (sources/src/disk.c:1300-1306 at 0043cf9); floppy_open_redirect creates <save dir>/<stem>_save.adf through disk_setwriteprotect (libretro/libretro-core.c:564-610, disk.c:3256-3259) and reinserts the disk, the emulation's tracks land in that file (:2947-2950), and the original image is chmod'd read-only so it is never written (:3276-3282). At close — retro_unload_game, a disk-control eject, or the option being switched off — floppy_close_redirect gzips the write file to <stem>_save.adf.gz and removes the plain one (libretro-core.c:612-658, :4143, :4876, :8729), so the .gz is the form at rest and the plain .adf the form while the core holds the disk or after a crash. A write file nothing ever wrote to is unlinked instead of kept (disk.c:3261-3267).",
                 "files_citation": "sources/src/disk.c:1300-1306, :3229-3285 and libretro/libretro-core.c:564-658 at libretro/libretro-uae 0043cf9"
+              },
+              {
+                "subdir": null,
+                "files": [
+                  "<rom_stem>_save.adf.gz"
+                ],
+                "granularity": "per-game-file",
+                "role": "disk-diff",
+                "complete": false
               }
             ]
           },
@@ -5079,7 +5758,15 @@
               {
                 "subdir": null,
                 "files": [
-                  "<archive_member_stem>_save.adf",
+                  "<archive_member_stem>_save.adf"
+                ],
+                "granularity": "per-game-files",
+                "role": "disk-diff",
+                "complete": false
+              },
+              {
+                "subdir": null,
+                "files": [
                   "<archive_member_stem>_save.adf.gz"
                 ],
                 "granularity": "per-game-files",
@@ -5127,6 +5814,24 @@
           "whdload-disabled": {
             "root": "savefile_directory",
             "writes_discarded": "with 'puae_use_whdload' disabled the whole WHDLoad block is skipped (libretro/libretro-core.c:6543 at 0043cf9): no WHDLoad helper volume is unpacked, no WHDSaves volume or image is created, and nothing points a SavePath anywhere. The content is still mounted — an .lha read-only (:5706-5708), a drawer read-write (:5709-5711) — but no WHDLoad is there to run it, so no save of this content's reaches the save root. What the setting is for is booting a hard-disk image that carries its own Startup-Sequence, which is the hd-writeback story and not this one. The one writable store a launch can still have here is the boot hard drive 'puae_use_boot_hd' mounts (:5390-5493, reached at :6494-6495); nothing launches the content into it, so this card claims no save there"
+          }
+        },
+        "sizes": {
+          "<rom_stem>_save.adf": {
+            "fixed": true,
+            "citation": "[V] sources/src/disk.c:3229-3285, :3061-3177 and :2836-2881 at libretro-uae 0043cf9 — the write file is created once as a UAE-1ADF image whose tracks each get their space at creation, and every track is written in place into that space, cut to it where longer, so the file keeps the size it was created at."
+          },
+          "<archive_member_stem>_save.adf": {
+            "fixed": true,
+            "citation": "[V] sources/src/disk.c:3229-3285, :3061-3177 and :2836-2881 at libretro-uae 0043cf9 — the write file is created once as a UAE-1ADF image whose tracks each get their space at creation, and every track is written in place into that space, cut to it where longer, so the file keeps the size it was created at."
+          },
+          "<rom_stem>_save.adf.gz": {
+            "fixed": false,
+            "citation": "[V] libretro/libretro-core.c:612-658 at libretro-uae 0043cf9 — at close the write file is gzip-compressed into this file and removed, so its length follows the content."
+          },
+          "<archive_member_stem>_save.adf.gz": {
+            "fixed": false,
+            "citation": "[V] libretro/libretro-core.c:612-658 at libretro-uae 0043cf9 — at close the write file is gzip-compressed into this file and removed, so its length follows the content."
           }
         },
         "anchors": {
@@ -5237,15 +5942,23 @@
               {
                 "subdir": null,
                 "files": [
-                  "<rom_stem>_save.adf",
-                  "<rom_stem>_save.adf.gz"
+                  "<rom_stem>_save.adf"
                 ],
-                "granularity": "per-game-files",
+                "granularity": "per-game-file",
                 "role": "disk-diff",
                 "complete": false,
                 "files_established_for": "single-disk-image",
                 "files_established_note": "The class here is content loaded as a single disk image: the write file is named after the opened image's own stem, so a playlist's members and an archive's extracted members each bring their own name rather than the question's. The two names are then one save under the two spellings it takes. With 'puae_floppy_write_redirect' on, diskfile_iswriteprotect demands a write file for every floppy whatever its format (sources/src/disk.c:1053-1059 at 58527ce); floppy_open_redirect creates <save dir>/<stem>_save.adf through disk_setwriteprotect (libretro/libretro-core.c:565-611, disk.c:2624-2627) and reinserts the disk, the emulation's tracks land in that file (:2322-2325), and the original image is chmod'd read-only so it is never written (:2644-2650). At close — retro_unload_game, a disk-control eject, or the option being switched off — floppy_close_redirect gzips the write file to <stem>_save.adf.gz and removes the plain one (libretro-core.c:613-659, :4094, :4815, :8647), so the .gz is the form at rest and the plain .adf the form while the core holds the disk or after a crash. A write file nothing ever wrote to is unlinked instead of kept (disk.c:2629-2635).",
                 "files_citation": "sources/src/disk.c:1053-1059, :2599-2653 and libretro/libretro-core.c:565-659 at libretro/libretro-uae 58527ce"
+              },
+              {
+                "subdir": null,
+                "files": [
+                  "<rom_stem>_save.adf.gz"
+                ],
+                "granularity": "per-game-file",
+                "role": "disk-diff",
+                "complete": false
               }
             ]
           },
@@ -5300,7 +6013,15 @@
               {
                 "subdir": null,
                 "files": [
-                  "<archive_member_stem>_save.adf",
+                  "<archive_member_stem>_save.adf"
+                ],
+                "granularity": "per-game-files",
+                "role": "disk-diff",
+                "complete": false
+              },
+              {
+                "subdir": null,
+                "files": [
                   "<archive_member_stem>_save.adf.gz"
                 ],
                 "granularity": "per-game-files",
@@ -5348,6 +6069,24 @@
           "whdload-disabled": {
             "root": "savefile_directory",
             "writes_discarded": "with 'puae_use_whdload' disabled the whole WHDLoad block is skipped (libretro/libretro-core.c:6467 at 58527ce): no WHDLoad helper volume is unpacked, no WHDSaves volume or image is created, and nothing points a SavePath anywhere. The content is still mounted — an .lha read-only (:5630-5632), a drawer read-write (:5633-5635) — but no WHDLoad is there to run it, so no save of this content's reaches the save root. What the setting is for is booting a hard-disk image that carries its own Startup-Sequence, which is the hd-writeback story and not this one. The one writable store a launch can still have here is the boot hard drive 'puae_use_boot_hd' mounts (:5314-5417, reached at :6418-6419); nothing launches the content into it, so this card claims no save there"
+          }
+        },
+        "sizes": {
+          "<rom_stem>_save.adf": {
+            "fixed": true,
+            "citation": "[V] sources/src/disk.c:2599-2653, :2427-2543 and :2216-2256 at libretro-uae 58527ce — the write file is created once as a UAE-1ADF image whose tracks each get their space at creation, and every track is written in place into that space, cut to it where longer, so the file keeps the size it was created at."
+          },
+          "<archive_member_stem>_save.adf": {
+            "fixed": true,
+            "citation": "[V] sources/src/disk.c:2599-2653, :2427-2543 and :2216-2256 at libretro-uae 58527ce — the write file is created once as a UAE-1ADF image whose tracks each get their space at creation, and every track is written in place into that space, cut to it where longer, so the file keeps the size it was created at."
+          },
+          "<rom_stem>_save.adf.gz": {
+            "fixed": false,
+            "citation": "[V] libretro/libretro-core.c:613-659 at libretro-uae 58527ce — at close the write file is gzip-compressed into this file and removed, so its length follows the content."
+          },
+          "<archive_member_stem>_save.adf.gz": {
+            "fixed": false,
+            "citation": "[V] libretro/libretro-core.c:613-659 at libretro-uae 58527ce — at close the write file is gzip-compressed into this file and removed, so its length follows the content."
           }
         },
         "anchors": {
@@ -5419,6 +6158,54 @@
           "whdload-files-unnamed": "[D] Read from source at 58527ce, the revision the shipped binary names. Not live-observed: no Amiga content and no Amiga save exists on the machine the audit ran on.",
           "whdload-hdfs": "[D] Read from source at 58527ce, the revision the shipped binary names. Not live-observed: no Amiga content and no Amiga save exists on the machine the audit ran on.",
           "whdload-disabled": "[D] Read from source at 58527ce, the revision the shipped binary names. Not live-observed: no Amiga content and no Amiga save exists on the machine the audit ran on."
+        }
+      }
+    },
+    "dolphin": {
+      "identifiers": {
+        "library_name": [
+          "dolphin-emu"
+        ]
+      },
+      "saves": {
+        "governing_rule": {
+          "options": []
+        },
+        "modes": {
+          "gamecube": {
+            "root": "savefile_directory",
+            "groups": [
+              {
+                "subdir": "User",
+                "granularity": "per-game-files",
+                "role": "memory-card",
+                "unnamed": "the core keeps the standalone Dolphin's user tree below the save directory, and a GameCube game's saves are the memory card its Dolphin.ini puts in each slot — by default a GCI folder below GC/<region>/Card A whose .gci files are named from each save's own directory entry — so the tree below User is stated by the code that reads that ini, not by this card (Boot.cpp:61-69, MainSettings.cpp:122-125, :734-782, GCMemcardDirectory.cpp:43-62 at fd1aca3a)"
+              }
+            ]
+          },
+          "wii": {
+            "root": "savefile_directory",
+            "groups": [
+              {
+                "subdir": "User",
+                "granularity": "per-game-directory",
+                "role": "battery",
+                "unnamed": "the core keeps the standalone Dolphin's user tree below the save directory, and a Wii game's save is its title's data directory in the NAND below User/Wii, keyed by the title id the disc's ticket states, unless Dolphin.ini's NANDRootPath moves the NAND — so the tree below User is stated by the code that reads that ini, not by this card (Boot.cpp:61-69, NandPaths.cpp:63-72, VolumeWii.cpp:270-276 at fd1aca3a)"
+              }
+            ]
+          }
+        },
+        "anchors": {
+          "User": {
+            "unprotected": "the core joins the save directory with DIR_SEP \"User\" (Boot.cpp:67 at fd1aca3a), and the linker stores that '/User' as the tail of the system-directory fallback's '/dolphin-emu/User' (:69), which is the one whole NUL-delimited string in the shipped .so — a suffix no whole-string check can pin"
+          }
+        }
+      },
+      "provenance": {
+        "source": "libretro/dolphin at fd1aca3a (fd1aca3af7db75504ed7512406d8a4cf4187110a), the revision the shipped binary names in its library_version. retro_load_game asks RetroArch for the save directory and keeps the emulator's whole user tree below it, <save dir>/User — the system directory's dolphin-emu/User only where the save directory is empty, which RetroArch never hands a core (Boot.cpp:61-69) — and creates the tree at every load (UICommon::CreateDirectories, :93). The directory it is handed is the standard rule's, redirected: sorted by content directory or core name, or the content's own directory, exactly as RetroArch resolves it for every core (runloop.c:2001, :8977). Inside it the standalone layout holds: User/Config/Dolphin.ini is the configuration's base layer (UICommon.cpp:142), and the core's own option handling sets no key that places a save (Boot.cpp:115-345), so the slot devices, the card and folder paths and NANDRootPath are read from that ini exactly as the standalone emulator reads them — SlotA defaults to a GCI folder at User/GC/<region>/Card A and SlotB to nothing (MainSettings.cpp:122-125, :734-744), a raw card is User/GC/MemoryCardA.<region>.raw (:668-683), a Wii title's save is title/<hi>/<lo>/data below User/Wii unless NANDRootPath moves it (NandPaths.cpp:63-72, FileUtil.cpp:865, UICommon.cpp:108-110). Both per-game ini layers are installed for the running disc (ConfigManager.cpp:270-271): the user's below User/GameSettings and the build's below <system dir>/dolphin-emu/Sys/GameSettings (GameConfigLoader.cpp:187-199, Boot.cpp:71-72). Three things differ from the standalone reading at this revision: a configured GCI folder is stripped of /USA, /JPN or /EUR and rewritten to the Modern region directory, USA, EUR or JPN (MainSettings.cpp:756-781), a configured raw card of .USA, .JAP or .EUR (:697-715), and the core links the plain strtoll rather than C23's, so a slot value spelled 0b... does not parse and the slot's default governs. retro_get_memory_data and _size answer system RAM alone, so RetroArch writes no .srm. Not yet observed: that RetroArch's redirected save directory reaches the core on a running machine, which card mode a first run takes, the .gci name and header and the Wii data contents the core writes, and that no .srm appears — no GameCube or Wii content and no save the core wrote was on the machine the audit ran on, so these wait for a later round with data.",
+        "status": {
+          "gamecube": "[D] Read from source at fd1aca3a, the revision the shipped binary names, and the unfiltered strings of the deployed .so. Not live-observed.",
+          "wii": "[D] Read from source at fd1aca3a, the revision the shipped binary names, and the unfiltered strings of the deployed .so. Not live-observed."
         }
       }
     }

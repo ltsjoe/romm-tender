@@ -27,6 +27,7 @@ if TYPE_CHECKING:
 
     from domain.live_device_id import LiveDeviceId
     from domain.rom_save_sync_state import RomSaveSyncState
+    from domain.save_answer import SaveAnswer
     from services.protocols import (
         Clock,
         DebugLogger,
@@ -58,6 +59,49 @@ class SlotSwitchIncomplete(PartialFailure):
 
     What was done is the type itself, so it declares no field of its own.
     """
+
+
+class SlotSwitchBackupFailed(NamedRefused):
+    """A slot switch that could not back up a local save and had moved nothing yet.
+
+    The previous slot stays active and every local save stays where it was.
+    """
+
+    reason = "backup_failed"
+
+
+class SlotSwitchBackupFolderUnusable(NamedRefused):
+    """A slot switch whose ``.romm-backup`` folder cannot take backups, refused before its first move.
+
+    The previous slot stays active and every local save stays where it was.
+    """
+
+    reason = "backup_folder_unusable"
+
+
+@dataclass(frozen=True)
+class SlotSwitchStopped(PartialFailure):
+    """A slot switch whose backups stopped partway: the previous slot stays active, nothing was downloaded.
+
+    ``set_aside`` names the local saves already moved into ``.romm-backup``,
+    which are no longer tracked.
+    """
+
+    set_aside: list[str]
+
+
+@dataclass(frozen=True)
+class _SetAside:
+    """What backing up the local saves left behind.
+
+    ``moved`` names the files now in ``.romm-backup``. ``failed`` names the
+    file whose backup failed and ``error`` why, both ``None`` when every
+    backup went through.
+    """
+
+    moved: list[str]
+    failed: str | None = None
+    error: Exception | None = None
 
 
 class SlotSwitcher:
@@ -98,17 +142,19 @@ class SlotSwitcher:
         self._save_backup = save_backup
         self._save_transfer = save_transfer
 
-    def _pending_local_changes(self, rom_id: int, save_state: RomSaveSyncState) -> list[str]:
+    def _pending_local_changes(self, rom_id: int, save_answer: SaveAnswer, save_state: RomSaveSyncState) -> list[str]:
         """The local saves changed since the last sync to the current slot; empty when there are none.
 
         A switch over such a file would keep its changes off the server's copy
         of the current slot. Files that were never synced do not count: the
         switch backs them up into ``.romm-backup`` (#965).
         """
-        local_files = self._rom_info.find_save_files(rom_id)
+        local_files = self._rom_info.find_save_files(rom_id, save_answer=save_answer)
         return list(changed_since_last_sync(local_files, save_state.files, self._save_file_store))
 
-    async def switch_slot(self, rom_id: int, new_slot: str) -> dict[str, Any] | SlotSwitchIncomplete:
+    async def switch_slot(
+        self, rom_id: int, new_slot: str
+    ) -> dict[str, Any] | SlotSwitchIncomplete | SlotSwitchStopped:
         """Switch the active save slot with immediate state sync.
 
         Pre-checks (all must pass):
@@ -123,18 +169,29 @@ class SlotSwitcher:
            (``SavefilesInContentDir``). Any other answer a sync would not carry
            — a save inside the game file, a shared card, nothing established —
            raises ``SaveShapeUnsupported`` with that answer's own message.
-        5. No local files with pending changes (changed since last sync to
+        5. The game must not be running (else ``game_running``).
+        6. No local files with pending changes (changed since last sync to
            current slot), else ``PendingUploads`` naming them.
-        6. The device id comes from ``SyncEngine.live_device_id``, whose refusal
+        7. The device id comes from ``SyncEngine.live_device_id``, whose refusal
            is raised; a RomM error fetching the new slot's saves propagates.
 
         On success the local saves dir and per-file tracking are made coherent
-        with the new slot: every local file the new slot does not provide is
-        backed up into ``.romm-backup`` (never destroyed — #965) and untracked,
-        the newest server save per canonical target is downloaded (#1058), and
-        nothing is uploaded — saves are not carried between slots. A partial
-        download failure still persists the flipped slot and answers a
+        with the new slot: every local save file, the ones the new slot
+        provides included, is backed up into ``.romm-backup`` (never
+        destroyed) and untracked, the newest server save per canonical target
+        is downloaded, and nothing is uploaded — saves are not carried between
+        slots. What a switch that stops leaves behind is
+        ``docs/architecture/save-file-sync-architecture.md``, "Switching
+        slots". A partial download failure answers a
         :class:`SlotSwitchIncomplete` so the caller can retry.
+
+        The slot changes only once every one of those backups went through. A
+        backup folder that cannot take backups raises
+        :class:`SlotSwitchBackupFolderUnusable`, and a backup that fails before
+        anything was moved raises :class:`SlotSwitchBackupFailed`; one that
+        fails after some files were moved persists the previous slot with those
+        files untracked, downloads nothing, and answers a
+        :class:`SlotSwitchStopped` naming them.
         """
         rom_id = int(rom_id)
 
@@ -177,13 +234,16 @@ class SlotSwitcher:
         # critical section — never around the tail ``get_save_status`` below,
         # which re-acquires the same non-reentrant lock (see SyncEngine.rom_lock).
         async with self._sync_engine.rom_lock(rom_id):
+            await self._sync_engine.refuse_while_running(rom_id)
             # A moved save directory is followed before the pending-changes
             # check, or that check would look where the files no longer are.
             await self._sync_engine.follow_save_directory(rom_id, save_answer)
             save_state = await self._loop.run_in_executor(None, read_save_state_or_new, self._uow_factory, rom_id)
 
-            # 5. Check for pending local changes (hashing — run in executor)
-            pending = await self._loop.run_in_executor(None, self._pending_local_changes, rom_id, save_state)
+            # 6. Check for pending local changes (hashing — run in executor)
+            pending = await self._loop.run_in_executor(
+                None, self._pending_local_changes, rom_id, save_answer, save_state
+            )
             self._log_debug(f"switch_slot: rom={rom_id} new_slot={new_slot!r} pending={pending}")
             if pending:
                 raise PendingUploads("Pending local changes — upload or discard first", files=pending)
@@ -210,17 +270,27 @@ class SlotSwitcher:
                 f"slot_saves_ids={[s.get('id') for s in slot_saves]}"
             )
 
-            # 7. Flip active slot in memory.
-            save_state.switch_active_slot(resolved_slot)
-
-            # 8. Make the saves dir + tracking coherent with the new slot:
+            # 7. Back up + untrack every local save, the ones the new slot provides
+            #    included (why: save-file-sync-architecture.md, "Switching slots").
             default_slot = resolve_default_slot(self._settings)
             targets = newest_server_saves_by_target(slot_saves, info["rom_name"], known_names=save_answer.synced_names)
+            set_aside = await self._loop.run_in_executor(
+                None, self._set_aside_local_saves, rom_id, saves_dir, save_answer, save_state
+            )
+            if set_aside.failed is not None:
+                stopped = self._backup_stopped(set_aside)
+                save_state.mark_sync_evaluated(self._clock.now().isoformat())
+                await self._loop.run_in_executor(None, write_save_state, self._uow_factory, rom_id, save_state)
+                return stopped
+
+            # 8. Flip the active slot and write the state before the first download
+            #    (why: save-file-sync-architecture.md, "Switching slots").
+            save_state.switch_active_slot(resolved_slot)
+            await self._loop.run_in_executor(None, write_save_state, self._uow_factory, rom_id, save_state)
             switch_errors = await self._loop.run_in_executor(
-                None, self._apply_slot_switch, rom_id, saves_dir, system, save_state, device_id, targets, default_slot
+                None, self._download_targets, rom_id, saves_dir, system, save_state, device_id, targets, default_slot
             )
 
-            # 9. Persist the coherent state regardless of partial download failures.
             save_state.mark_sync_evaluated(self._clock.now().isoformat())
             await self._loop.run_in_executor(None, write_save_state, self._uow_factory, rom_id, save_state)
 
@@ -230,12 +300,82 @@ class SlotSwitcher:
                     message=f"Switched to slot but {len(switch_errors)} save(s) failed to download — retry",
                 )
 
-        # 10. Return fresh status. MUST stay outside the lock above —
+        # 9. Return fresh status. MUST stay outside the lock above —
         # get_save_status re-acquires rom_lock(rom_id), which would self-deadlock.
         save_status = await self._status_service.get_save_status(rom_id)
         return {"success": True, "save_status": save_status}
 
-    def _apply_slot_switch(
+    def _set_aside_local_saves(
+        self,
+        rom_id: int,
+        saves_dir: str,
+        save_answer: SaveAnswer,
+        save_state: RomSaveSyncState,
+    ) -> _SetAside:
+        """Back up and untrack every local save, the ones the new slot provides included.
+
+        No never-synced save is destroyed without a backup. The backup folder
+        is made ready before the first move, and this raises
+        :class:`SlotSwitchBackupFolderUnusable` when the folder cannot take
+        backups; where there is nothing to move, the folder is neither checked
+        nor created. The first backup that fails stops the loop, and only the
+        files moved before it are untracked; when every backup went through,
+        every tracked name is untracked too. Mutates *save_state* in memory;
+        the caller owns the write Unit of Work. Runs synchronously — call via
+        ``run_in_executor``.
+        """
+        local_now = self._rom_info.find_save_files(rom_id, save_answer=save_answer)
+        to_move = [lf["filename"] for lf in local_now]
+        self._log_debug(f"switch_slot: apply rom={rom_id} local_files={to_move} tracked={list(save_state.files)}")
+
+        if to_move:
+            try:
+                self._save_backup.prepare_save_backup_folder(saves_dir)
+            except (OSError, ValueError) as e:
+                self._log_debug(f"switch_slot: backup folder of {saves_dir} cannot take backups: {e}")
+                raise SlotSwitchBackupFolderUnusable(
+                    f"Could not use the .romm-backup folder ({e}). Nothing was moved."
+                ) from e
+        moved: list[str] = []
+        for filename in to_move:
+            try:
+                was_moved = self._save_backup.back_up_save_file(saves_dir, filename, keep=BACKUP_RETENTION)
+            except (OSError, ValueError) as e:
+                return _SetAside(moved=moved, failed=filename, error=e)
+            self._log_debug(f"switch_slot: back up {filename} moved={was_moved}")
+            if was_moved:
+                save_state.delete_file_tracking(filename)
+                moved.append(filename)
+
+        save_state.clear_baselines()
+        return _SetAside(moved=moved)
+
+    def _backup_stopped(self, set_aside: _SetAside) -> SlotSwitchStopped:
+        """Report a switch whose backups stopped, naming what was already set aside.
+
+        Raises :class:`SlotSwitchBackupFailed`, naming the error, where nothing
+        was moved yet. Once files are in ``.romm-backup`` the answer's message
+        names them, the file that failed and its error.
+        """
+        self._log_debug(
+            f"switch_slot: stopped after backing up {len(set_aside.moved)} file(s): "
+            f"{set_aside.failed}: {set_aside.error}"
+        )
+        if not set_aside.moved:
+            raise SlotSwitchBackupFailed(
+                f"Could not move {set_aside.failed} into .romm-backup ({set_aside.error}). Nothing was moved."
+            )
+        return SlotSwitchStopped(
+            reason="switch_stopped",
+            message=(
+                f"Could not move {set_aside.failed} into .romm-backup ({set_aside.error}), "
+                "so the slot was not switched. "
+                f"These were already moved to .romm-backup: {', '.join(set_aside.moved)}."
+            ),
+            set_aside=list(set_aside.moved),
+        )
+
+    def _download_targets(
         self,
         rom_id: int,
         saves_dir: str,
@@ -245,36 +385,15 @@ class SlotSwitcher:
         targets: dict[str, dict[str, Any]],
         default_slot: str | None,
     ) -> list[str]:
-        """Make the local saves dir + tracking match the new slot.
+        """Download the newest server save per target of the new slot.
 
-        Backs up every local save file the new slot does not provide (and
-        drops its tracking) so no stale file lingers to upload into the new slot
-        (#1058) and no never-synced save is destroyed without a backup (#965),
-        then downloads the newest server save per target. Mutates *save_state*
-        in memory; the caller owns the write Unit of Work. Runs synchronously —
+        Writes *save_state* after each download that succeeds — its file
+        placed, acknowledged and recorded on *save_state* — before the next
+        download starts. A download that fails, its acknowledgement included,
+        writes nothing new, and a failed write raises. Runs synchronously —
         call via ``run_in_executor``. Returns the filenames whose download
         failed (empty when all succeeded).
         """
-        target_names = set(targets)
-        local_now = self._rom_info.find_save_files(rom_id)
-        self._log_debug(
-            f"switch_slot: apply rom={rom_id} targets={list(target_names)} "
-            f"local_files={[lf['filename'] for lf in local_now]} tracked={list(save_state.files)}"
-        )
-
-        # Back up + untrack every local file the new slot does not provide.
-        for lf in local_now:
-            if lf["filename"] not in target_names:
-                moved = self._save_backup.back_up_save_file(saves_dir, lf["filename"], keep=BACKUP_RETENTION)
-                save_state.delete_file_tracking(lf["filename"])
-                self._log_debug(f"switch_slot: back up {lf['filename']} moved={moved}")
-
-        # Drop stale baseline entries that have no local file. Snapshot the
-        # keys first — delete_file_tracking mutates save_state.files.
-        stale_tracked = [fn for fn in save_state.files if fn not in target_names]
-        for fn in stale_tracked:
-            save_state.delete_file_tracking(fn)
-
         errors: list[str] = []
         for target_name, server_save in targets.items():
             self._log_debug(
@@ -288,4 +407,6 @@ class SlotSwitcher:
             except Exception as e:
                 self._log_debug(f"switch_slot: failed to download {target_name}: {e}")
                 errors.append(target_name)
+            else:
+                write_save_state(self._uow_factory, rom_id, save_state)
         return errors

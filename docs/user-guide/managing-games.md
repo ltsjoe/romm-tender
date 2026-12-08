@@ -13,24 +13,39 @@ When you open a RomM game in the Steam Library, you'll see the Tender panel belo
   game is active, when RomM has more than one (see below)
 - **Region / Languages** — attributes of the active version, shown in the Game Info tab when RomM has them (see below)
 - **BIOS status** — whether required BIOS files are present (see [BIOS Management](bios-management.md))
-- **Save sync status** — on the **Saves** tab: when each save file last synced, and any conflict waiting for you (see
-  [Save Sync](save-sync.md))
+- **Save sync status** — on the **Saves** tab: whether the game's saves sync at all, when each save file last synced,
+  and any conflict waiting for you. A downloaded game whose saves cannot sync has a warning mark beside the tab's title
+  (see [Save Sync](save-sync.md))
 - **Playtime** — **Last Played** and **Playtime** cells next to the Play button. Last Played reads Today, Yesterday or
   so many days ago within a week, and otherwise the date in your Steam client's language
 - **Space required** — for a game that isn't downloaded yet, a "Space Required" cell next to the Play button shows how
-  much disk space the download needs. It disappears once the game is installed (mirroring how Steam hides it for
-  installed games); it's also omitted when RomM doesn't report the size.
+  much disk space the download needs. Tender asks RomM for it once the page is open, so the cell appears a moment later,
+  and it counts the files a download brings: the game's own files, not the manuals, soundtracks, updates, DLC or other
+  extras in the game's RomM folder, which stay on the server. For a game whose files are so many that Tender cannot name
+  them in one request to RomM, the download brings the whole game and removes the extras afterwards, and the cell counts
+  the whole game. It disappears once the game is installed (mirroring how Steam hides it for installed games); it's also
+  omitted when RomM can't be asked, doesn't report the size, or reports 0 bytes, as it does for a game it holds no file
+  for.
 - **Action buttons** — Download, Pause/Resume, Uninstall, Cancel, or Refresh Metadata depending on state
 
+**Coming soon:** **on the desktop client's game page** the **Last Played**, **Playtime** and **Space Required** cells
+stand beside the Play button, with a **BIOS** cell where required BIOS files are missing, and one more: **Save Sync**
+says when the game's saves last synced, or what is keeping them from it. Playtime reads as on Steam's own game pages:
+**Play Time**, in minutes up to two hours and in hours from there, and no cell for a game with none. Below the play row,
+the **Emulation** card lets you pick or unpin an emulator for the game and check, download, replace or delete its BIOS
+files, and the **Saves** card lets you sync saves, confirm or switch slots, create or delete a slot, copy a save to
+another slot, restore an older version or delete local saves — and pressing **BIOS** or **Save Sync** in the play row
+scrolls straight to its card.
+
 Below the play row stand the panel's tabs — **GAME INFO**, **ACHIEVEMENTS**, **SAVES**, **BIOS** and **ARTWORK** — on
-Steam's own tab row, the one a Steam game's page has. **ACHIEVEMENTS** is there for a game RetroAchievements knows, and
-**SAVES** while save sync is on. **L1** and **R1** step to the previous and the next of the tabs shown from anywhere in
-Tender's part of the page, the play row included, going round from the last tab to the first. Moving focus onto a tab
-shows it, and a tab you come back to puts focus where it stood in it. The tab area is one screen tall and a tab's
-content scrolls inside it: moving down from the play row into the tabs scrolls the page so the tab row stands at the
-top, and moving back up to the play row scrolls it back. **B** steps back the same way a Steam game's page does: in a
-tab's content it moves focus up to the tab row, on the tab row it moves focus to the play row and scrolls the page back
-to the top, and on the play row it leaves the game's page.
+Steam's own tab row, the one a Steam game's page has. **ACHIEVEMENTS** is there for a game RetroAchievements knows;
+**SAVES** is there with save sync on or off ([Save Sync](save-sync.md#with-save-sync-off)). **L1** and **R1** step to
+the previous and the next of the tabs shown from anywhere in Tender's part of the page, the play row included, going
+round from the last tab to the first. Moving focus onto a tab shows it, and a tab you come back to puts focus where it
+stood in it. The tab area is one screen tall and a tab's content scrolls inside it: moving down from the play row into
+the tabs scrolls the page so the tab row stands at the top, and moving back up to the play row scrolls it back. **B**
+steps back the same way a Steam game's page does: in a tab's content it moves focus up to the tab row, on the tab row it
+moves focus to the play row and scrolls the page back to the top, and on the play row it leaves the game's page.
 
 ![Game detail page showing the Tender panel for an installed game](../assets/screenshot-game-detail.jpg)
 
@@ -50,10 +65,12 @@ art** (so two regions of the same game are told apart at a glance; a version who
 icon), with markers for:
 
 - **✓ (active)** — the version currently bound to the shortcut. This is exactly what the Download button will fetch.
-- **Default** — the version Tender would pick on its own, following the default version you chose in RomM
-  (`is_main_sibling`) and, failing that, your [Preferred region](configuration.md) setting. It's a suggestion, not a
-  lock. A default version you choose in RomM shows here the next time you open the game's page, without a sync, as long
-  as RomM can be reached.
+- **Default** — the default version you chose in RomM, and nothing else: a game you chose none for in RomM shows no
+  **Default**, and Tender never puts its own pick under that name. It's a label, not a lock, and it stays on that
+  version when the version is gone from RomM, has no file there, is on another shortcut or is dimmed as a conflicting
+  metadata match. A default version you choose in RomM shows here the next time you open the game's page, without a
+  sync, as long as RomM can be reached. The version control's icon is tinted while the shortcut is on a version other
+  than RomM's default, and stays neutral where RomM holds none.
 - **Downloaded** — a version you already have on disk.
 - **not synced** — a version RomM has that isn't in your local library yet. Selecting it records it on the spot — unless
   it's dimmed as a conflicting metadata match (see below).
@@ -68,12 +85,25 @@ a not-yet-synced version whose match conflicts, are both shown (so you know they
 either would move the shortcut onto a different game. To make one selectable, fix its metadata match in RomM so it
 agrees with this game's, then re-sync.
 
+A version another Steam shortcut of the same game is on is dimmed too, labelled _"On another shortcut of this game"_,
+and cannot be selected: moving it onto this shortcut would leave the other one with no version. A game has a second
+shortcut only until a sync leaves it one: for good only where RomM no longer lists its platform, or where its platform
+is turned off and the second shortcut is on a version no collection holds that RomM no longer lists for the game
+([Multiple versions of a game](syncing-your-library.md#multiple-versions-of-a-game)). To use that version here, switch
+the other shortcut to another version first.
+
+A version you hid in RomM — its own **Hidden** status there — is labelled _"Hidden in RomM"_, unless one of the labels
+above applies, which is then shown in its place. Hiding alone does not stop you selecting it: a game keeps its shortcut
+while one of its versions is visible in RomM. Hiding every version of a game takes it out of Steam on the next sync that
+runs to its end ([Hiding a game in RomM](syncing-your-library.md#hiding-a-game-in-romm)). The label comes from one
+request to RomM each time the version list loads; when RomM's answer cannot be read, no version is labelled.
+
 A retained local version that RomM has positively confirmed it no longer has is also shown dimmed, with the separate
 label _"No longer available on RomM"_, and it cannot be switched to: selecting it instead opens the cleanup confirmation
 described under [Cleaning up versions removed from RomM](#cleaning-up-versions-removed-from-romm). Its **active** and
-**Downloaded** markers remain visible so it is clear what the shortcut and local files still refer to, but it never
-receives the **Default** badge. If the shortcut is still active on that unavailable id, choose any live alternative in
-the same list to recover the game.
+**Downloaded** markers remain visible so it is clear what the shortcut and local files still refer to, and so does
+**Default** where RomM holds it as the default. If the shortcut is still active on that unavailable id, choose any live
+alternative in the same list to recover the game.
 
 When the version the shortcut is bound to is the one confirmed gone, the **Download** button is greyed out as well — it
 stays visible, like the version row, but downloading it could only ever fail. Pick a live version in the version list to
@@ -81,7 +111,9 @@ get the button back.
 
 A library sync never moves the shortcut off such a version, and never removes it because every version is gone — see
 [Re-Syncing](syncing-your-library.md#re-syncing). Instead the game page shows a banner above the Play row, which says
-**no longer available on RomM** rather than deleted, because RomM answers a ROM hidden from your user the same way:
+**no longer available on RomM** rather than deleted, because RomM answers a ROM an admin hid from your RomM user — under
+_Hidden games_ or _Hidden platforms_ in RomM's settings — the same way. A version you hid yourself is still on RomM: it
+shows no banner, and carries the _"Hidden in RomM"_ label above instead. The banner reads:
 
 - **Not downloaded, other versions remain** — _This version is no longer available on RomM. Choose another version to
   play._
@@ -109,11 +141,11 @@ get a trustworthy answer. A ROM-specific 404 also does not make the rest of Tend
 A version RomM still lists but has **no file** for carries the label _"No file on RomM"_. That happens when its file has
 left RomM's disk — a rescan that turned `Game (USA).zip` into a folder `Game (USA)` leaves the old entry behind beside
 the new one — and for a physical game, which never had a file. Unlike the check above, for a version already synced this
-is what the last sync stored, not a fresh answer. Such a version never receives the **Default** badge. It is dimmed and
-cannot be selected unless it is downloaded on this device; a downloaded one stays selectable and plays from your local
-copy. It offers no cleanup, because a rescan in RomM can bring a moved file back. When the shortcut is bound to such a
-version and it is not downloaded, the **Download** button reads _"No file on RomM"_ and stays greyed out. If its file
-was moved or renamed, rescan the library in RomM and sync; otherwise pick another version.
+is what the last sync stored, not a fresh answer. It is dimmed and cannot be selected unless it is downloaded on this
+device; a downloaded one stays selectable and plays from your local copy. It offers no cleanup, because a rescan in RomM
+can bring a moved file back. When the shortcut is bound to such a version and it is not downloaded, the **Download**
+button reads _"No file on RomM"_ and stays greyed out. If its file was moved or renamed, rescan the library in RomM and
+sync; otherwise pick another version.
 
 The next sync moves a shortcut off a version without a file by itself only onto **the same file in a new shape**: a
 version whose file name, without its extension, is exactly the same — the folder `Game (USA)` for `Game (USA).zip`. The
@@ -161,16 +193,19 @@ retained row and continues checking any later live versions.
 While a download of the game is running, switching is blocked with a short message — cancel the running download first.
 
 While a switch is being applied, the version control briefly shows a spinner and can't be reopened until the switch
-settles and its version list refreshes — so a fast second tap can't act against the not-yet-updated list (for example,
-switching straight back before the list has caught up).
+settles and its version list refreshes, even if a library sync finishes in the meantime — so a fast second tap can't act
+against the not-yet-updated list (for example, switching straight back before the list has caught up).
 
 ### Cleaning up versions removed from RomM
 
 Normal library sync never deletes retained local rows, installed files, saves, or playtime just because a game
-disappears from RomM. To remove that state explicitly, open **Data Management › Gone from RomM**. The first scan is
-local and finds groups containing rows absent from a completed platform fetch. It also lists the versions a sync already
-found gone from RomM: games a collection brought in that RomM answered as gone, and the games of a platform RomM no
-longer lists. It lists, too, a version an earlier cleanup found gone while it was checking that game's other versions.
+disappears from RomM. To remove that state explicitly, open **Data Management › Gone from RomM**. The first scan reads
+what this device recorded and finds groups containing rows absent from a completed platform fetch. It also lists the
+versions a sync already found gone from RomM: games a collection brought in that RomM answered as gone, and the games of
+a platform RomM no longer lists. It lists, too, a version an earlier cleanup found gone while it was checking that
+game's other versions. A version you hid in RomM is not gone and is not listed as gone: the scan asks RomM once which
+versions you hid. When RomM's answer cannot be read, such a version can be listed, and the cleanup then leaves it as it
+is, since RomM still has it.
 
 The dialog opens with what a cleanup would do: _RomM no longer has N versions this device still holds. Each one is
 checked against RomM again before anything is removed. If you clean up now:_, followed by how many versions are removed,
@@ -205,13 +240,17 @@ version is a line under its row.
 The modal loads the rest of the list by itself, one page after another, and the confirm button refuses until every entry
 has arrived, saying how many have. If a page fails to load, the modal says why and offers **Retry loading**, beside the
 confirm button, which carries on from the entries already loaded. The confirmation run checks every exact RomM id again.
-Only a confirmed 404 can be removed. Offline, timeout, authentication, server, malformed-response, active-download, and
-ambiguous multi-shortcut cases are skipped and reported without deleting data. A run never removes more than the
-dialog's counts: a version it finds still on RomM is kept, and where it finds every version of a game gone but the game
-holds a version the dialog did not offer for removal, it leaves the whole game as it is and says _Another version of
-this game is gone from RomM too. Scan again to review it._ A game the dialog showed as gone entirely is removed whole or
-not at all: where the check finds one of its versions on RomM again, the run leaves it as it is and says _A version of
-this game is back on RomM. Scan again to review it._ Either way the next scan lists every version the run found gone.
+Only a confirmed 404 can be removed. Offline, timeout, authentication, server, malformed-response and active-download
+cases are skipped and reported without deleting data. A game with more than one Steam shortcut is skipped too, with
+_This game has more than one shortcut in Steam, so it was left as it is. Delete either of them in Steam, run a sync,
+then scan again._ A run never removes more than the dialog's counts: a version it finds still on RomM is kept, and where
+it finds every version of a game gone but the game holds a version the dialog did not offer for removal, it leaves the
+whole game as it is and says _Another version of this game is gone from RomM too. Scan again to review it._ A game the
+dialog showed as gone entirely is removed whole or not at all: where the check finds one of its versions on RomM again,
+the run leaves it as it is and says _A version of this game is back on RomM. Scan again to review it._ A game Steam
+lists as running — starting, running or exiting — is left as it is too, its shortcut, its files and its saves, with
+_This game is running, so it was left as it is. Quit it and scan again to remove it._ Either way the next scan lists
+every version the run found gone.
 
 The confirmation options apply to this run only:
 
@@ -306,7 +345,11 @@ versions, and a version with no region/language detail simply omits the rows. Th
 ## Downloading ROMs
 
 Games appear as shortcuts in your library even before the ROM file is downloaded. Before downloading, the panel shows a
-**Space Required** cell next to the Play button so you know how much disk space the ROM needs. To download:
+**Space Required** cell next to the Play button so you know how much disk space the ROM needs. A download brings the
+files RomM files as the game's own — the files directly in the game's folder on RomM unless RomM recognises one as an
+update or DLC (it does for Switch games), and those in no category folder, such as a Wii U dump's — and leaves
+everything RomM files under another category on the server: manuals, walkthroughs, soundtracks, screenshots, cheats,
+patches, translations, hacks, mods, demos, prototypes, updates and DLC. To download:
 
 1. Open the game's detail page in the Steam Library
 2. In the Tender panel, tap **Download**
@@ -332,16 +375,38 @@ settings `~/retrodeck/roms/gba/`, or the same folder on the drive you moved Retr
 folder if it is not there yet, as ES-DE would; it never creates the ROM folder above it.
 
 **A game's system is your emulator source's answer.** Which system — and so which folder — a platform's games belong to
-is asked of the emulator source, with the ids RomM holds for the platform; Tender keeps no table of platforms of its
-own. A download, and everything about where one would land, asks RetroDECK; the game's page and the platform's page ask
-the source that answers, which is RetroDECK while it is switched on. Where _source_ has no system for the platform,
-**Download** is refused and the pages say **"_Source_ has no system for _platform_, so Tender cannot download its
-games."**; where the platform's only systems are switched off in _source_, they say **"System _system_ is switched off
-in _source_."** A platform's BIOS downloads are not refused: they land in Tender's firmware store and are linked once a
-source has a system for the platform ([Where downloads go](bios-management.md#where-downloads-go)). A game you already
-installed keeps the system it was downloaded under, and the buttons on its **BIOS** tab fetch and link the files for
-that system. Where several systems fit one platform — SNES is `sfc`, `snes` and `snesna` in RetroDECK — the main one
-(`snes`) is taken; the platform's page names it.
+is asked of the emulator source, with the platform's slug in RomM and the folder the game lies in on RomM — two folders
+that share a slug, such as `megadrive` and `megadrivejp` under `genesis`, can be two systems; Tender keeps no table of
+platforms of its own. A download, and everything about where one would land, asks RetroDECK; the game's page and the
+platform's page ask the source that answers, which is RetroDECK while it is switched on. Where the platform has no
+system to use, **Download** is refused and the pages say which case holds:
+
+- **"Tender cannot match _platform_ to a system yet, so it cannot download its games."** — neither the platform's slug
+  nor its folder is one Tender's emulator knowledge knows.
+- **"RomM's slug "_slug_" and folder "_folder_" point to different systems, so Tender cannot match _platform_ to a
+  system."** — the platform's folder in RomM is named after another system than its slug; renaming the folder in RomM
+  resolves it.
+- **"_Source_ has no system for _platform_, so Tender cannot download its games."** — no system of the source's frontend
+  is the platform.
+- **"_Source_ has a system for _platform_ (_system_), but it is not set up on this machine, so Tender cannot download
+  its games."** — the frontend knows the system, and your installation does not have it.
+- **"System _system_ is switched off in _source_."** — none of the platform's systems is switched on in the source, and
+  this one is switched off there.
+
+Where the emulator source's own list of systems could not be read, **Download** is refused for that, and the pages say
+**"_Source_ has not been set up yet, so Tender cannot download its games."**, **"_Source_: ES-DE's systems file is
+broken, so Tender cannot download its games."** or **"_Source_'s emulator list cannot be read yet, so Tender cannot
+download its games."**
+
+Where the platform's slug and folder leave several systems of the source — RetroDECK keeps `mark3` and `mastersystem`
+for the Master System — Tender picks none of them: until downloads land in Tender's own library, **Download** is
+refused, and the pages say **"_Source_ has several systems for _platform_ (_systems_), so Tender cannot download its
+games yet."** Where those systems answer alike — the same emulators, the same BIOS files — the pages show their shared
+emulator list and BIOS table. The platform's games are linked into no frontend folder, and a game's page says under
+**Play**: **"_Source_ has several systems for _platform_ (_systems_), and Tender links its games into none of them."** A
+platform's BIOS downloads are not refused: they land in Tender's firmware store and are linked into none of its systems,
+and the BIOS table says so ([Where downloads go](bios-management.md#where-downloads-go)). A game you already installed
+keeps the system it was downloaded under, and the buttons on its **BIOS** tab fetch and link the files for that system.
 
 **A download needs RetroDECK.** **Download** is refused, saying why, while RetroDECK is not installed (**Downloads need
 RetroDECK, which is not installed.**), while it is switched off in **Settings › Emulator sources** (**Downloads need
@@ -379,8 +444,8 @@ the same game (its [sibling group](#versions)) is already on disk, Tender remove
 downloads the new one — no prompt. **Use Existing Files** ([below](#when-the-game-is-already-on-your-device)) removes
 the old install the same way, just before it records the files you are using, unless those files are the old install
 itself. This keeps a multi-version game to a single copy on disk. Your **save files are never touched** by this cleanup,
-so switching back and re-downloading the earlier version rejoins its saves. Games that still carry a separate shortcut
-per version from an older release are left untouched.
+so switching back and re-downloading the earlier version rejoins its saves. A version another Steam shortcut of the same
+game is on is left untouched ([The Switch-version control](#the-switch-version-control) says when a game has one).
 
 ### When the game is already on your device
 
@@ -389,7 +454,10 @@ yourself, or because another version of the same game was downloaded to that pla
 Instead, the Play button reads **Use Existing Files**, and pressing it opens a dialog rather than starting a download.
 
 The dialog shows both sides — what is on your device (name, size, when it last changed) and what the server would send —
-and says plainly whether the two are the same size. From there you have three choices:
+and says plainly whether the two are the same size. The server's side is the size of the files a download brings,
+without the manuals, soundtracks and other extras that stay on the server, while **Check Against Server** below compares
+with every file the server lists; so a copy Tender downloaded and then forgot shows as missing its extras. From there
+you have three choices:
 
 - **Use These Files** — Tender records what is already there as the installed copy. Nothing is downloaded, nothing is
   renamed, and no playlist is generated: your files are taken exactly as they are. The game becomes playable
@@ -441,6 +509,10 @@ When both are on your device — the zip and an unpacked folder — each gets a 
 second, and nothing is deleted until you have chosen **Download Instead** in both: **Cancel** in the second dialog
 leaves both copies as they are, including the one you already agreed to replace.
 
+**Coming soon:** **on the desktop client's game page** the download button behaves the same way: it reads **USE EXISTING
+FILES**, and this dialog — and every other one in this section and the next — opens there with the same choices and the
+same words. Pressing **Escape** or clicking outside a dialog is the same as **Cancel**.
+
 ### When the same game is on your device under a different name
 
 Your copy is rarely named the way your server names it. `Example Quest - Second Journey (U).zip` and
@@ -466,9 +538,9 @@ list shows, it says so.
 **When what is there cannot be used.** Two things carry this game's name and still cannot become it, and both get the
 same answer.
 
-The first is the **wrong shape**: your server sends each game either as a single file or as a folder of several files,
-and Tender can only take over what matches. A _folder_ with this game's name where the server sends a single file — or a
-loose file where it sends a folder — is not something it can use.
+The first is the **wrong shape**: your server keeps each game either as a single file or as a folder, and Tender can
+only take over what matches. A _folder_ with this game's name where the server keeps a single file — or a loose file
+where it keeps a folder, even a folder holding one file — is not something it can use.
 
 The second is a **shortcut** (a symlink). Tender never adopts one, even when it points at exactly the right game file.
 Once a game counts as installed, Uninstall has to be able to remove it, and it will not remove a shortcut — so adopting
@@ -546,11 +618,14 @@ finishes, and the answer you gave covers it. Resume is only refused if something
 location in the meantime — Tender says so rather than deleting it, since you were never shown that content. Cancel the
 download and start again to see the dialog for what is there now.
 
+**Coming soon:** **on the desktop client's game page** a download in progress shows its progress where the Play button
+is, with **Pause** or **Resume** beside it where the download can be resumed, and **Cancel**; during the **Extracting…**
+phase neither shows, and a spinner stands where **Cancel** was.
+
 ### Multi-Disc and Multi-File Games
 
-Some games ship as more than one file — multi-disc PS1 titles, a base game plus updates and DLC, a BIN+CUE pair. RomM
-downloads these as a single ZIP, which Tender extracts automatically. You just download and play; the layout is handled
-for you.
+Some games ship as more than one file — multi-disc PS1 titles, a BIN+CUE pair. RomM downloads these as a single ZIP,
+which Tender extracts automatically. You just download and play; the layout is handled for you.
 
 A disc game your server keeps as **one `.zip`** is unpacked the same way, because many emulators cannot mount a disc
 from inside a zip: RetroArch hands its core only one file out of the zip, so a Saturn `.cue` finds none of its `.bin`
@@ -591,8 +666,8 @@ concept collapse to their real game file instead — the folder is named after t
 `<Game>.iso/`) and the game launches straight from it. RomM bundles a generic `.m3u` into every multi-file ZIP, but
 Tender ignores it on these systems rather than launching from a file the emulator can't read.
 
-Single-file titles that are not a zip (most `.chd`/`.iso` games on disc-image systems) download as a bare file with no
-folder, so they need no playlist either way.
+A game your server keeps as one file that is not a zip (most `.chd`/`.iso` games on disc-image systems) downloads as a
+bare file with no folder, so it needs no playlist either way.
 
 **Space for unpacking.** An unpacked game needs room for the zip and for what comes out of it at the same time. Where
 your server lists what is inside a single zip — libraries rescanned since RomM 4.9.0 — the check before the download
@@ -611,19 +686,103 @@ again.
     stays a zip, which an emulator that cannot mount a disc from a zip does not start. The fix only affects new downloads;
     re-download the game to get the single clean ES-DE entry, and an unpacked disc where the zip held one.
 
-### When a download has nothing launchable
+### When a game does not start with its emulator
 
-A few titles are distributed as an **installer** rather than as playable content — most commonly a PS3 game shipped as a
-`.pkg` (plus a `.rap` licence file), where the game stays sealed inside the package until an emulator installs it. A
-disc rip that arrived as raw `.bin` tracks with no `.cue` or `.gdi` alongside them has the same problem.
+Not every download is something an emulator starts as it is. A few titles are distributed as an **installer** — most
+commonly a PS3 game shipped as a `.pkg` (plus a `.rap` licence file), where the game stays sealed inside the package
+until an emulator installs it. A disc rip can arrive as raw `.bin` tracks with no `.cue` or `.gdi` beside them, which is
+not something every emulator starts. And a file one emulator of a system does not take, another may.
 
-Tender checks what the download actually produced against the list of formats the system can open. When nothing in it
-qualifies, the shortcut is left **without a launch command** and the game's **ROM File** section says so, instead of
-writing a command that would fail the first time you press Play. Pressing Play shows the same explanation.
+Whenever a game's page opens, Tender asks whether its file starts with the emulator the game starts with. Where it does
+and nothing about it is in doubt, nothing is said; otherwise the answer stands under the **Play** button:
+
+- **"This game has to be installed in RPCS3 Game Serial (Standalone) first."** — the file is a package to install in the
+  emulator named, before anything starts it. **Play** is off.
+- **"Azahar (Standalone) does not start .zip; other emulators of this system do. Choose another emulator in the emulator
+  menu."** — **Play** is off until you do.
+- **"RPCS3 Directory (Standalone) cannot start this game: it is a disc game, and no PS3_GAME folder above it has a valid
+  PS3_DISC.SFB beside it."** — where the emulator's own reading of the game says why it cannot start it, the sentence
+  says so: nothing in the folder for it to start, a file that is neither a disc image nor a game program, a disc game
+  whose disc cannot be mounted, or an encrypted disc image without its key file. Where other emulators of the system are
+  known to start the game, the sentence names them for you to choose in the emulator menu. **Play** is off. Where Tender
+  cannot start that emulator yet either, this reason is still the one said.
+- **"Beetle PSX cannot start Game.cue: Game (Track 2).bin is missing."** — for a disc game started from a `.cue`,
+  `.ccd`, `.gdi` or `.m3u`, or a disc image, the emulator's own opening of its files was followed, and the sentence
+  names the file it stops on: a file that is missing, a track or a cue sheet or playlist it refuses, a file that is not
+  a disc image it opens, or a path too long for it to open — or that it starts no game from a playlist, as Beetle PCE
+  does. After it come each file it would have gone on without, what else it is known to do, such as not reading every
+  disc a playlist lists, and each thing that could not be established, a format among them. **Play** is off.
+- **"Beetle Saturn can start this game, but goes on without Game (Track 2).bin: it is a track of a type it does not
+  take."** — the emulator starts the game without a file it opens, and the sentence names it and why. Genesis Plus GX
+  says the same way that it does not read every disc a playlist lists. **Play** stays on.
+- **"Tender cannot start _emulator_ yet: _reason_."** — the emulator source gives no complete command to start the game
+  with the emulator in effect, and the reason says what is missing: how ES-DE starts it could not be read, it starts
+  through a `.desktop` file, a file its command reads in could not be read, its command names no program, where its
+  games are kept could not be established, its command is longer than can be read, which ES-DE build the source ships
+  could not be read, what it needs from RetroDECK's start could not be read or is not known yet, the folder it starts in
+  could not be placed, _Source_ has several systems for _platform_ and names none of them, or the source does not list
+  this game's system. Where the emulator's own reading of the game refuses it too, that sentence comes first. **Play**
+  is off; choose another emulator in the emulator menu, whose rows say the same of each emulator.
+- **"Whether _emulator_ is installed could not be established: _cause_."** — the emulator source gives no command for an
+  emulator whose installation it cannot establish, so Tender cannot start it. **Play** is off; the emulator menu marks
+  the same emulator "installation not established".
+- **"Tender cannot start games through EmuDeck yet."** — the emulator source that answers for the game is one Tender
+  starts no game through yet, which is the case where RetroDECK is not found or switched off. **Play** is off, and every
+  row of the emulator menu says the same.
+- **"No emulator starts this game."** — no emulator is in effect for the game. **Play** is off.
+- **"ES-DE leaves _placeholder_ unfilled in this command."** — the command starts, with a placeholder ES-DE does not
+  fill in left as it is written. **Play** stays on.
+- **"Whether Game.sfc starts cannot be established: …"** — the emulator source could not answer, with the reason; where
+  it gives none, the sentence ends after "established". **Play** stays on.
+- **"Whether _emulator_ starts this game cannot be established: _Source_ has several systems for _platform_ and names
+  none of them."** — several systems fit the game's platform and answer it differently, so the emulator source names
+  none of them for the question. **Play** stays on.
+- **"ES-DE would not list track03.bin under this name; it lists files ending in .cdi, .chd, .cue, …"** — whether the
+  emulator starts the file is its own answer, but ES-DE's game list would not show the file under its name. **Play**
+  stays on.
+- **"Gambatte does not list .txt among the files it takes, but would be handed the file all the same."** — the emulator
+  does not claim that kind of file, and it would get it anyway; it follows the sentence that whether the game starts
+  cannot be established. **Play** stays on.
+- **"Whether _emulator_ can reach _file_ inside _Source_'s sandbox could not be established."** — the game lies where
+  the emulator source's sandbox may not let the emulator see it. **Play** stays on.
+- **"What is inside Game.zip was not read, …"** — the file is an archive the emulator opens, and whether it holds a game
+  it starts was not read. **Play** stays on.
+- **"Whether RPCS3 Directory (Standalone) starts this game cannot be established: …"** — nothing is known to stand in
+  the way, but the answer could not follow the start all the way, and the sentence says where it stopped: the folder was
+  not found, whether a disc image is encrypted or its key file fits could not be checked, the emulator's version decides
+  whether it reads that kind of file, a file a disc game opens could not be checked, or how it takes a game installed as
+  a folder was not checked. Nothing then says the game can start: a file it would go on without reads **"Whether
+  _emulator_ starts this game cannot be established; it would go on without _file_: …"**. **Play** stays on.
+- **"Whether _emulator_ reads _.ext_ files is not established."** — nobody has established which files the emulator
+  reads. **Play** stays on.
+
+Where the answer says several of these beside a start, each stands under **Play** as its own line, in the order the
+answer states them; the emulator menu shows the first and how many more there are ("+1 more").
+
+Where **Play** is off, Steam's own **Play** on the game's shortcut is refused with the same words. While the page is
+still asking, **Play** is grey and reads **Checking...** beside the same spinning circle "Preparing..." shows. Where the
+question itself goes wrong — Tender's backend does not answer in time, or the connection to it is lost — a notification
+says what went wrong, and **Play** stays grey but can be pressed: the press asks again, and says what stands in the way
+if anything does. The emulator menu shows the same answer for each of its emulators: it opens at once, every emulator
+shows that spinning circle until the answers are in together, and then each says whether it can start the game and,
+where not, why. Every emulator stays choosable meanwhile.
 
 **Your download is kept.** The files stay on disk where the ROM would normally live, and **Uninstall** works as usual —
 because installing the package by hand in the emulator is exactly what you would do next. See
-[the troubleshooting entry](troubleshooting.md#the-download-has-no-launchable-file) for how.
+[the troubleshooting entry](troubleshooting.md#the-download-has-to-be-installed-first) for how.
+
+**A PS3 game downloaded as a folder** is named `<game>.ps3`, the name ES-DE expects for a PS3 game kept as a folder. A
+PS3 folder downloaded before this version is renamed so once, when Tender next starts; a folder whose new name is
+already taken keeps its name. Where the download holds the game one folder deeper — `<game>.ps3` holding just one
+folder, with `PS3_GAME` inside that — the inner folder becomes `<game>.ps3` itself; a download already on the device is
+fixed so once, when Tender next starts. Where anything else lies beside that inner folder, nothing is moved.
+
+Tender asks about a PS3 game kept as a folder by its `EBOOT.BIN`, and where the answer names the folder RPCS3 mounts as
+the disc — the one holding `PS3_DISC.SFB`, wherever it lies inside `<game>.ps3` — RPCS3 gets that folder. With RPCS3
+Directory or RPCS3 ISO the game's page says the game starts, with the line "ES-DE would not list EBOOT.BIN under this
+name" under **Play**: ES-DE's own game list shows the folder, not the file. With RPCS3 Shortcut, RetroDECK's default,
+the answer names no folder, and **Play** is off with "Tender cannot start RPCS3 Shortcut (Standalone) yet: what it needs
+from RetroDECK's start is not known yet." Choose RPCS3 Directory in the emulator menu to play it.
 
 ## Picking a Disc for Multi-Disc Games
 
@@ -659,12 +818,16 @@ so you'll never be offered a disc image the emulator can't open.
 The selected disc is **saved**, and it survives the things that would otherwise reset it:
 
 - **A library re-sync** never changes your pick.
-- **Uninstalling and re-downloading** the game restores it — the choice is remembered against the game, not the
+- **Uninstalling and re-downloading** the game restores it — the choice is remembered against the version, not the
   downloaded files, so a reinstall re-applies it automatically.
 - A **RetroDECK path migration** (moving your RetroDECK home) keeps it too.
 
 If the specific disc you pinned ever goes missing (for example a partial re-download), the game quietly falls back to
 the default disc rather than failing to launch.
+
+Each [version](#versions) of a game keeps its own pick. After a version switch the dropdown shows the discs and the pick
+of the version now bound — or disappears, where that version has a single disc or is not downloaded — and a disc you
+pick from then on is the one that version starts with.
 
 ### Where it applies
 
@@ -713,6 +876,10 @@ refused while a single uninstall is running, and a single uninstall is refused w
 Tender's backend restarts or the Deck shuts down mid-removal, the next uninstall of that game picks up where the
 interrupted one stopped.
 
+**Coming soon:** **on the desktop client's game page** **Uninstall** is in the menu the arrow beside **PLAY** opens. The
+arrow takes no press while you switch to another version, or while another version of the game is still being
+uninstalled.
+
 ## When a Downloaded Game's File Is Missing
 
 If a game's downloaded file is no longer where Tender put it, its detail page shows **Download again** where Play would
@@ -724,9 +891,9 @@ open the page. If the drive or folder comes back, the game is playable again as 
 - **Download again** is an ordinary download of the game, to where every download goes. Until it completes, the game
   stays as it was; a cancelled or failed download leaves it showing **File missing** again.
 - **Forget this download** asks first, naming the game and the path its file was downloaded to. Confirmed, it is an
-  uninstall without the deletion: the game becomes not downloaded and its shortcut's launch command is cleared, as after
-  an uninstall, and no file is touched. It is refused while the file or folder is in fact there: the drive or folder
-  came back, and the page offers **Play** again at once.
+  uninstall without the deletion: the game becomes not downloaded, as after an uninstall, and no file is touched. It is
+  refused while the file or folder is in fact there: the drive or folder came back, and the page offers **Play** again
+  at once.
 
 If RomM has [no file](#downloading-roms) for the game either, there is nothing to download again: the button reads _"No
 file on RomM"_ and is greyed out, and so is **Download again** in the menu. **File missing** and the path stay, as they
@@ -843,7 +1010,11 @@ now, that image then becomes the one of the game RomM's id points to. An image t
 
 When SteamGridDB refuses your API key, **Refresh Artwork** says "SteamGridDB refused the API key — check it in
 Settings"; when SteamGridDB is rate-limiting requests, it says that instead. Opening a game's page stays quiet about
-both. When the RomM cover could not be updated, the same message says why, after the SteamGridDB result.
+both. When the RomM cover could not be updated, the same message says why, after the SteamGridDB result. When the
+connection to Tender's backend is lost while the artwork is being applied, **Refresh Artwork** says "Failed to refresh
+artwork: the connection to Tender's backend was lost.", and a change of SteamGridDB game in the ARTWORK tab says the
+same with "Failed to apply artwork"; where Tender was restarted under the panel, both say what to do about that instead,
+and where the backend failed in any other way, both say only that the refresh or the apply failed.
 
 The full set of per-game actions — refresh artwork, refresh metadata, sync save files, delete local saves, and uninstall
 — is available from the RomM Actions menu in the game detail panel. BIOS files are downloaded from the game's **BIOS**
@@ -857,6 +1028,8 @@ The **Downloads** page (accessible from the main QAM panel) shows all active and
 
 - Active downloads with progress bars, plus pause/resume and cancel buttons (pause/resume only where the download is
   resumable — see [Pausing and Resuming a Download](#pausing-and-resuming-a-download))
+- Each entry names the game and its platform: the platform's name in RomM's platform list, never a custom name set on it
+  in RomM, and its short name (such as `n64`) only where Tender has not learned the name yet
 - Completed, failed, and cancelled downloads with status details
 - **Clear Completed** button to clean up the list
 
@@ -868,17 +1041,19 @@ everything already in flight, so a batch of downloads won't overcommit the SD ca
 
 ## Launching Games
 
-Select any installed game in the Steam Library and press **Play**. The full launch command is baked into the Steam
-shortcut when the game is synced or downloaded, so launching just runs that command:
+Select any installed game in the Steam Library and press **Play**. At every start Tender asks which command starts the
+game and hands it to the shortcut for that one start:
 
-1. The shortcut launches RetroDECK with the correct ROM path
-2. RetroDECK auto-detects the system from the ROM's directory path and uses the appropriate emulator
-3. If you picked a [per-game core](bios-management.md#per-game-game-detail-page), the chosen core is baked into the
-   command and used directly
-4. For a multi-disc game, the [disc you picked](#picking-a-disc-for-multi-disc-games) is the one that launches
+1. The emulator is the one in effect for the game — the [per-game core](bios-management.md#per-game-game-detail-page)
+   you picked, else the platform's, else the default
+2. The command is the one RetroDECK's ES-DE runs for that emulator, started directly rather than through RetroDECK's own
+   start script
+3. For a multi-disc game, the [disc you picked](#picking-a-disc-for-multi-disc-games) is the one that launches
 
-If the ROM is not downloaded, pressing Play won't launch a game — download it first from the game's detail panel; the
-shortcut's command is filled in automatically when the download completes.
+Because of that, a game starts only while Tender is running: with Tender stopped, Play on a RomM shortcut starts
+nothing. If the ROM is not downloaded, pressing Play won't launch a game either — download it first from the game's
+detail panel. Where Tender cannot start the emulator in effect yet, the game page and the emulator menu say why, and
+Play says it too ([Play says "Couldn't start the game"](troubleshooting.md#play-says-couldnt-start-the-game)).
 
 If RetroDECK is switched off in **Settings › Emulator sources**, pressing Play won't launch a game either — on the
 game's detail panel or in Steam's own library — and a notification says why; switch RetroDECK on again to play (see
@@ -893,15 +1068,12 @@ in-game save may be lost.
 In Gaming Mode, Steam can end these games itself: **Exit Game** in Steam's overlay ends a RetroDECK game the way it ends
 any other. Tender's Stop Game is the way where that overlay does not reach — in Desktop Mode it does not open over a
 RetroDECK game at all (see
-[The Steam button opens no overlay in Desktop Mode](troubleshooting.md#the-steam-button-opens-no-overlay-in-desktop-mode))
+[The Steam button opens only Steam's main menu in Desktop Mode](troubleshooting.md#the-steam-button-opens-only-steams-main-menu-in-desktop-mode))
 — and whenever Steam's Exit Game ends nothing on your setup. Tender's Stop Game finds the emulator itself and ends it.
 
-It ends **only the game you pressed it for**. RetroDECK can be running more than one thing at a time — a second game
-launched from another shortcut, or ES-DE opened on its own — so Tender identifies the session by the ROM the button
-belongs to and leaves the rest alone. If it cannot pin down that game's session — nothing matches, or it cannot tell two
-sessions apart with certainty — it stops nothing and tells you so: ending someone else's game mid-save would be worse
-than not stopping at all. Should that happen while the game really is running, Resume stays available, and quitting from
-inside the emulator always works.
+It ends **only the game you pressed it for**. More than one game can run at a time, in the same emulator too, and Steam
+starts each game's shortcut on its own, so Tender ends what Steam started for this game's shortcut and leaves everything
+else alone. If nothing runs under that shortcut, Stop Game ends nothing, and the panel shows Play again.
 
 It asks the emulator to quit politely **once**, waits a few seconds for it to shut down (which is when emulators write
 their save file), and only forces it if it is still running after that. The polite request is deliberately never
@@ -909,9 +1081,9 @@ repeated: most emulators treat a second one as "quit right now" and skip writing
 the file the first request was in the middle of saving. If you want to be certain your progress is kept, save in-game
 first, then stop.
 
-Because of that, the menu item greys out and reads **Stopping…** while it works. Those few seconds of nothing visibly
-happening are normal — the emulator is writing your save. Pressing Stop again would be the very thing that discards it,
-so Tender ignores a second press until the first one finishes.
+Because of that, a spinner takes the chevron's place and the menu item greys out and reads **Stopping…** beside one
+while it works. Those few seconds of nothing visibly happening are normal — the emulator is writing your save. Pressing
+Stop again would be the very thing that discards it, so Tender ignores a second press until the first one finishes.
 
 ---
 

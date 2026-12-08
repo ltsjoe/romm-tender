@@ -45,6 +45,7 @@ import { PREVIEW_COUNTDOWN_TICK_MS } from "../utils/previewState";
 import { ENTRY_FOCUS_DELAY_MS } from "../utils/entryFocus";
 import { regionAround } from "../test-utils/regionAround";
 import { FOCUS_RING_REACH } from "./layout/ScrollRegion";
+import { lineWithText } from "../test-utils/throbber";
 import type {
   Settings,
   SessionBudgetStatus,
@@ -138,7 +139,6 @@ vi.mock("@decky/ui", async () => {
         ce("span", { "data-testid": "progress-progress" }, String(p.nProgress)),
         ce("span", { "data-testid": "progress-indeterminate" }, String(p.indeterminate)),
       ),
-    Spinner: () => ce("div", { "data-testid": "spinner" }),
     // A no-render stub: the modal body is inspected off the showModal mock.
     ConfirmModal: () => null,
     showModal: vi.fn(),
@@ -414,9 +414,9 @@ describe("SyncPage", () => {
   // ===========================================================================
   describe("the preview table", () => {
     const breakdown = [
-      { slug: "psx", name: "PlayStation", synced: true, new_count: 4, changed_count: 1, remove_count: 0 },
-      { slug: "snes", name: "SNES", synced: true, new_count: 8, changed_count: 2, remove_count: 0 },
-      { slug: "saturn", name: "Sega Saturn", synced: false, new_count: 1, changed_count: 0, remove_count: 6 },
+      { fs_slug: "psx", name: "PlayStation", synced: true, new_count: 4, changed_count: 1, remove_count: 0 },
+      { fs_slug: "snes", name: "SNES", synced: true, new_count: 8, changed_count: 2, remove_count: 0 },
+      { fs_slug: "saturn", name: "Sega Saturn", synced: false, new_count: 1, changed_count: 0, remove_count: 6 },
     ];
 
     it("draws one row per platform, and a total from the SUMMARY rather than from the rows", async () => {
@@ -598,7 +598,14 @@ describe("SyncPage", () => {
           summary: summary({
             remove_count: 6,
             platform_breakdown: [
-              { slug: "gba", name: "Game Boy Advance", synced: false, new_count: 0, changed_count: 0, remove_count: 6 },
+              {
+                fs_slug: "gba",
+                name: "Game Boy Advance",
+                synced: false,
+                new_count: 0,
+                changed_count: 0,
+                remove_count: 6,
+              },
             ],
           }),
         }),
@@ -1354,6 +1361,33 @@ describe("SyncPage", () => {
       expect(container.querySelector('[data-testid="unit-bar"]')).not.toBeNull();
     });
 
+    it("says a collection the plan expects to skip is expected to skip (#2623)", async () => {
+      seedRunUnits(
+        [
+          planUnit({ id: 1, name: "PlayStation", rom_count: 40, new_shortcut_count: 4 }),
+          planUnit({ type: "collection", id: "7", name: "Favourites", rom_count: 25, predicted_skip: true }),
+        ],
+        "run-live",
+      );
+      await act(async () => {
+        setSyncProgress({
+          running: true,
+          stage: "applying",
+          step: 1,
+          totalSteps: 2,
+          current: 1,
+          total: 4,
+          message: "PlayStation: 1/4",
+          runId: "run-live",
+        });
+      });
+      const { container } = await renderPage();
+
+      const rows = rowTexts(container, "run-unit-");
+      expect(rows[1]).toContain("Favourites");
+      expect(rows[1]).toContain("expected to skip");
+    });
+
     it("sets its rows in the same register the preview's are set in (#1814)", async () => {
       // One register for both tables, so the page reads as one family and the
       // preview's rows are no taller than the plan's.
@@ -1375,7 +1409,7 @@ describe("SyncPage", () => {
           summary: summary({
             new_count: 4,
             platform_breakdown: [
-              { slug: "psx", name: "PlayStation", synced: true, new_count: 4, changed_count: 0, remove_count: 0 },
+              { fs_slug: "psx", name: "PlayStation", synced: true, new_count: 4, changed_count: 0, remove_count: 0 },
             ],
           }),
         }),
@@ -1397,6 +1431,17 @@ describe("SyncPage", () => {
       const rows = rowTexts(container, "run-unit-");
       expect(rows[0]).toContain("12 ROMs");
       expect(rows[0]).toContain("collection");
+    });
+
+    it("a waiting platform whose count RomM did not give shows no count", async () => {
+      seedRunUnits([planUnit({ id: 3, type: "platform", name: "Arcade", rom_count: null })], "run-live");
+      setSyncProgress({ running: true, stage: "fetching", step: 0, totalSteps: 1, message: "", runId: "run-live" });
+      const { container } = await renderPage();
+
+      const rows = rowTexts(container, "run-unit-");
+      expect(rows[0]).toContain("Arcade");
+      expect(rows[0]).not.toMatch(/\bROMs?\b/);
+      expect(rows[0]).toContain("—");
     });
 
     it("with no rows the frame's own detail line takes their place (#1814)", async () => {
@@ -1637,6 +1682,29 @@ describe("SyncPage", () => {
       // The next run finds a live button, not the previous run's drain state.
       expect(buttonByExactText(container, "Cancelling…")).toBeNull();
       expect(buttonByExactText(container, "Cancel Sync")?.disabled).toBe(false);
+    });
+
+    it("puts the throbber beside Cancelling… while the cancel drains, and on no Cancel Sync of the next run", async () => {
+      setSyncProgress({ running: true, stage: "applying", step: 1, totalSteps: 2, message: "x", runId: "run-live" });
+      const { container } = await renderPage();
+      expect(buttonByExactText(container, "Cancel Sync")?.querySelector('[data-testid="spinner"]')).toBeNull();
+
+      await act(async () => {
+        fireEvent.click(buttonByExactText(container, "Cancel Sync")!);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(buttonByExactText(container, "Cancelling…")?.querySelector('[data-testid="spinner"]')).not.toBeNull();
+
+      await act(async () => {
+        setSyncProgress({ running: false, stage: "cancelled", message: "Sync cancelled", runId: "run-live" });
+        await Promise.resolve();
+      });
+      await act(async () => {
+        setSyncProgress({ running: true, stage: "fetching", step: 1, totalSteps: 2, message: "y", runId: "run-two" });
+        await Promise.resolve();
+      });
+      expect(buttonByExactText(container, "Cancel Sync")?.querySelector('[data-testid="spinner"]')).toBeNull();
     });
 
     it("re-arms Cancel for the run after a cancelled PREVIEW, which ends with no terminal stage", async () => {
@@ -2124,6 +2192,28 @@ describe("SyncPage", () => {
       expect(container.textContent).toContain("No sync progress is recorded, so there is nothing to forget.");
     });
 
+    it("puts the throbber beside the reading line while the answer is on its way, and none beside the answer", async () => {
+      let finishStats: (s: SyncStats) => void = () => {};
+      vi.mocked(backend.getSyncStats).mockReturnValue(
+        new Promise<SyncStats>((res) => {
+          finishStats = res;
+        }),
+      );
+      const { container } = await renderPage();
+      expect(
+        lineWithText(container, "Reading what has already been synced…")?.querySelector('[data-testid="spinner"]'),
+      ).not.toBeNull();
+
+      await act(async () => {
+        finishStats({ ...defaultStats(), last_sync: null, has_completion_stamp: false });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      const answer = lineWithText(container, "No sync progress is recorded, so there is nothing to forget.");
+      expect(answer).not.toBeUndefined();
+      expect(answer?.querySelector('[data-testid="spinner"]')).toBeNull();
+    });
+
     it("leaves Skip preview live during a run — the setting is read by the next press", async () => {
       setSyncProgress({ running: true, stage: "applying", step: 1, totalSteps: 2, message: "x", runId: "r" });
       const { container } = await renderPage();
@@ -2214,6 +2304,27 @@ describe("SyncPage", () => {
     it("says nothing has run yet rather than showing an empty list", async () => {
       const { container } = await renderPage();
       expect(container.textContent).toContain("No sync has run yet.");
+    });
+
+    it("puts the throbber beside Reading the run history… until the history is read", async () => {
+      let finishRuns: (r: { success: boolean; runs: never[] }) => void = () => {};
+      vi.mocked(backend.getSyncRuns).mockReturnValue(
+        new Promise((res) => {
+          finishRuns = res;
+        }),
+      );
+      const { container } = await renderPage();
+      expect(
+        lineWithText(container, "Reading the run history…")?.querySelector('[data-testid="spinner"]'),
+      ).not.toBeNull();
+
+      await act(async () => {
+        finishRuns({ success: true, runs: [] });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(lineWithText(container, "Reading the run history…")).toBeUndefined();
+      expect(lineWithText(container, "No sync has run yet.")?.querySelector('[data-testid="spinner"]')).toBeNull();
     });
 
     it("a refused read says so", async () => {
@@ -2319,7 +2430,7 @@ describe("SyncPage", () => {
           summary: summary({
             new_count: 4,
             platform_breakdown: [
-              { slug: "psx", name: "PlayStation", synced: true, new_count: 4, changed_count: 0, remove_count: 0 },
+              { fs_slug: "psx", name: "PlayStation", synced: true, new_count: 4, changed_count: 0, remove_count: 0 },
             ],
           }),
         }),

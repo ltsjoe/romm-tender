@@ -64,10 +64,12 @@ platform and collection the run plans to touch. A finished one shows what it add
 shows what it is doing and how far in it is, and the rest show what is waiting for them. That list scrolls on its own,
 and the platform being worked is kept in the middle of it, so a run over sixteen platforms does not walk out of sight.
 **Cancel Sync** sits just under the bar, above that list, so stopping a run is never more than a press or two away
-however many platforms it covers. While Tender is working out a preview there are no rows to show yet, so the line names
-what it is fetching instead. If Steam reloads its interface mid-run the plan is gone for the rest of that run: the bar,
-the counter and that line stand, and only if there is no line either does the page tell you the per-platform detail is
-not available for the run.
+however many platforms it covers. When the run reaches your collections, it reads all of them before it creates any of
+their shortcuts: meanwhile the first collection's row shows it fetching, its bar filling as each collection is read, and
+the collections after it still show waiting. While Tender is working out a preview there are no rows to show yet, so the
+line names what it is fetching instead. If Steam reloads its interface mid-run the plan is gone for the rest of that
+run: the bar, the counter and that line stand, and only if there is no line either does the page tell you the
+per-platform detail is not available for the run.
 
 **On the right** are **Skip preview** (now remembered between sessions), **Force Full Sync** behind a confirmation,
 Steam's memory now and how much the last run added to it, and your last ten sync runs with when each started, what it
@@ -114,10 +116,11 @@ SteamGridDB game or key — after asking before it replaces a cover set in Steam
 although none of its shortcuts change reads "No shortcut changes — recording what RomM has now." and offers **Apply
 Sync** as well: applying records what RomM serves on that platform or in that collection, so the next sync can skip it
 again. You see it once after an update that introduced this check, while every platform or collection is read in full
-one time; after a game was hidden or deleted in RomM; after a game was changed in RomM in a way none of its shortcuts
-shows, such as a metadata edit or a rescan, since the last sync or shortly before it; and after a sync that stopped
-before it finished. With **Skip preview** on there is no preview to show it in: the sync records what RomM has now by
-itself. Only when there is truly nothing to do does the page read "Everything is up to date."
+one time; after a game was deleted in RomM or an admin hid it from you, or after you hid one version of a game that
+keeps another; after a game was changed in RomM in a way none of its shortcuts shows, such as a metadata edit or a
+rescan, since the last sync or shortly before it; and after a sync that stopped before it finished. With **Skip
+preview** on there is no preview to show it in: the sync records what RomM has now by itself. Only when there is truly
+nothing to do does the page read "Everything is up to date."
 
 A preview stays good for **30 minutes**, and it belongs to Tender rather than to the page you are looking at: you can
 leave for the settings or a submenu, come back, and the same preview is still there with **Apply Sync** ready. That
@@ -128,17 +131,18 @@ past the half hour it says "expired"; the change table stays readable, **Apply S
 moves you on. Nothing you were shown is discarded behind your back. Once it has expired the main page's **Changes
 ready** row disappears, and **Refresh** works out a fresh preview in place of the old one.
 
-That starting estimate is **skip-aware**: when the run is planned, Tender already knows which platforms haven't changed
-since their last sync and expects to skip them wholesale, so they don't inflate the number — an incremental re-sync of
-an unchanged library reads seconds, not the minutes a full first import would take. The prediction is only an estimate
-(the actual skip is decided per platform, and per collection, as the run reaches it), so a wrong guess can make the
-readout run long or short for a moment, but it never changes what the sync actually does. Collections are skipped by the
-same rules as a platform: if RomM still lists the same games in a collection and none of them changed since shortly
-before the last sync started reading it, Tender skips it without re-listing its contents — so a large, collection-heavy
-library re-syncs quickly. That holds for **Franchises** and **IGDB collections** too. When Tender does not skip a
-collection, it asks RomM only for the collection's games on platforms you don't sync, since your enabled platforms
-already brought in the rest. Another user's shared smart collection is the exception and is read in full, because which
-games it holds can depend on who is asking.
+That starting estimate is **skip-aware**: when the run is planned, Tender works out from what it recorded at the last
+sync which platforms and collections it expects to skip wholesale, so they don't inflate the number — an incremental
+re-sync of an unchanged library reads seconds, not the minutes a full first import would take. That guess cannot see
+every change made on RomM since then, so it is only an estimate (the actual skip is decided per platform as the run
+reaches it, and for every collection together once the run reaches the first one): a wrong guess can make the readout
+run long or short for a moment, but it never changes what the sync actually does. Collections are skipped by the same
+rules as a platform: if RomM still lists the same games in a collection and none of them changed since shortly before
+the last sync started reading it, Tender skips it without re-listing its contents — so a large, collection-heavy library
+re-syncs quickly. That holds for **Franchises** and **IGDB collections** too. When Tender does not skip a collection, it
+asks RomM only for the collection's games on platforms you don't sync, since your enabled platforms already brought in
+the rest. Another user's shared smart collection is the exception and is read in full, because which games it holds can
+depend on who is asking.
 
 The estimate also knows the **difference between adding a game and updating one**. Creating a shortcut is roughly three
 times the work of refreshing one that already exists, and it also has to pull down a cover; updating an existing
@@ -159,11 +163,11 @@ the shortcuts already in Steam, which can take ten seconds or so on a large libr
 pause would make the first countdown read several times too long. Both the countdown and the progress counter show
 **net** progress: they count the games this run actually needs to add or update (say "100/801"), not every game in your
 library. It holds steady across the short pauses where the sync fetches the next platform's game list, rather than
-jumping around. The main progress bar apportions its width the same way — a platform expected to skip takes no space,
-and a huge platform fills the bar in proportion to its real work instead of an equal slice per platform. The one
-exception is a run that _opens_ with platforms that have nothing to add: those still refresh cover art, so they would
-leave the bar sitting at empty for as long as they work. Each of them therefore claims an ordinary equal slice, and the
-platforms that do have games to add fill the rest of the bar between them.
+jumping around. The main progress bar apportions its width the same way — a platform or collection expected to skip
+takes no space, and a huge platform fills the bar in proportion to its real work instead of an equal slice per platform.
+The one exception is a run that _opens_ with platforms that have nothing to add: those still refresh cover art, so they
+would leave the bar sitting at empty for as long as they work. Each of them therefore claims an ordinary equal slice,
+and the platforms that do have games to add fill the rest of the bar between them.
 
 A few things worth knowing for a large library:
 
@@ -279,7 +283,10 @@ counts (in the preview and the completion toast) count **games**, not individual
 The version the shortcut points at (the **active version**) is chosen automatically: a version you have already
 installed wins, otherwise the shortcut follows the default version you chose in RomM, otherwise Tender picks the best
 dump for you (see below). You can change it yourself from the game's page — see
-[Managing Games → Versions](managing-games.md#versions).
+[Managing Games → Versions](managing-games.md#versions). When a game's platform isn't synced and its versions sit in
+different collections, Tender reads every collection before it creates the shortcut and picks among all of those
+versions, so the version does not depend on which collection happens to be synced first. A shortcut that already exists
+keeps its version: pick another on the game's page if it isn't the one you want.
 
 **How Tender picks the best dump, and how the shortcut is named.** When nothing is installed and you haven't set a
 default in RomM, Tender ranks the dumps like a 1G1R (one-game-one-ROM) tool. A **finished release always beats a
@@ -298,9 +305,30 @@ RomM default, or change the preferred region. This keeps the shortcut's artwork,
 does mean the shortcut's name can differ from the version it currently launches, and that changing the preferred region
 only affects games synced **after** the change.
 
-If you synced **before** this update and already have several Steam shortcuts for one game, those existing shortcuts are
-**kept** — Tender never deletes a shortcut you can see. They converge to a single entry naturally as you uninstall the
-extra versions.
+If one game has **several Steam shortcuts** — from a library synced before Tender made one shortcut per game, or because
+RomM joined two games that each had one — the next sync of its platform that runs to its end keeps **one** and removes
+the others. The preview counts them under removals. A game a collection brings in, with its platform turned off, goes
+the same way, whichever of its versions the collection holds: the sync reads the versions RomM lists for the game. A
+version no collection holds that RomM no longer lists for the game — deleted, hidden from your user by an admin, or
+moved to another game — keeps its shortcut, and the collection is then read again on every sync rather than skipped. If
+RomM instead moves the version the collection holds to another game, the version left behind is a game no collection
+holds: with its platform turned off, its shortcut is removed as any game's there is, and the collection is skipped again
+from the next sync. A version RomM joined to the game after Tender last read it, and that no collection holds, is not
+treated as part of the game: with its platform turned off, its shortcut is removed as any game's there is. The game then
+keeps one shortcut, the one of the version the collection holds, and the removed shortcut's Steam collections,
+Favorites, hidden state and artwork set in Steam are not moved over to it. An installed version stays installed, and the
+version picker still offers it. A game on a platform RomM no longer lists keeps its shortcuts for good, since no sync
+reads that platform. A game one of whose shortcuts is running when the sync reaches its platform or its collections, or
+when the sync removes shortcuts at its end, keeps them only for now: the next sync after it has quit converges it. The
+shortcut that stays is the one of the version you have installed, the ranking above choosing among several; with none
+installed, the one of the version Tender would pick among them, as above, a version RomM has a file for before one
+without. A version RomM no longer lists keeps its shortcut only when it is installed and no version RomM lists is, or
+when no version RomM lists has a shortcut — then the installed one, else the one added to RomM first. Before a shortcut
+goes, the one that stays is added to the Steam collections the removed one was in, Favorites included, is hidden if the
+removed one was, and takes over every image but the icon you set in Steam for the removed one where it has none set in
+Steam itself; that Favorites and Hidden carry over has not been checked on a device. The removed shortcut's icon set in
+Steam, its own Steam playtime and screenshots, and a controller layout saved under its name do not move. Tender keeps
+each version's saves, playtime and download, so switching to another version later finds them where they were.
 
 ## Per-Platform Toggles
 
@@ -308,8 +336,8 @@ Not every platform in your RomM library needs to be synced to Steam. The **Platf
 where you enable or disable them.
 
 1. From the main page, tap **Library**; the **Platforms** tab opens first (L1/R1 switch tabs)
-2. The list holds every platform your server reports with at least one ROM, in two groups: **Synced** above
-   **Available**
+2. The list holds every platform your server reports with at least one ROM, or whose count it does not give, in two
+   groups: **Synced** above **Available**
 3. Each row carries a coloured dot, the platform's name and its sync toggle. The dot is the platform's BIOS state at a
    glance; the **BIOS files** section of the pane on the right says it in words for the row you are on, and
    [Library › Platforms](bios-management.md#library-platforms) explains the colours. Press A on the row to toggle it
@@ -323,9 +351,20 @@ Picking a platform shows everything else about it on the right: how many of its 
 Steam, the emulator core it launches with, its BIOS files, and the two ways to take it back out of Steam. See
 [BIOS and Emulator Core Management](bios-management.md#library-platforms).
 
-All platforms are enabled by default until you change a toggle. Turning one platform off affects only that platform —
-every other platform stays enabled and keeps syncing. The turned-off platform's games leave Steam at the next sync,
-apart from any an enabled collection still holds, and turning it back on brings them all back with the sync after that.
+On a fresh setup every platform starts switched off, as collections do: switch on the platforms you want, or use
+**Enable all**, before your first sync. Turning one platform off affects only that platform — every other platform stays
+as it is. The turned-off platform's games leave Steam at the next sync, apart from any an enabled collection still
+holds, and turning it back on brings them all back with the sync after that.
+
+A toggle belongs to the platform's folder in RomM, so two platforms of one console in folders of their own — a
+`snes-hacks` folder beside `snes`, say — are switched separately. Updating Tender switches no platform on or off: an
+installation whose toggles were never touched, where every platform was synced, keeps every platform switched on.
+
+If Tender ever cannot take its settings file over — the file is damaged, or was written by a version too old to read —
+it starts again from its defaults; your platforms are then switched on again the next time Tender reads RomM's platform
+list, so the next sync keeps the games already in Steam. Switch off the ones you had off before.
+
+A toggle that cannot be saved goes back to what it was, and a line under **Enable all** / **Disable all** says so.
 
 <!-- Screenshot: Library › Platforms with the list on the left and one platform's detail on the right -->
 
@@ -513,14 +552,22 @@ Tender's pick anew for every image on automatic, while an image you chose and on
 Running sync again updates your library with any changes from RomM (new ROMs, renamed games, new artwork, and so on),
 and with the platforms and collections you turned on or off. Existing shortcuts are updated rather than duplicated.
 
-When the version a shortcut is bound to is no longer available on RomM — deleted there, or hidden from your RomM user,
-which RomM answers the same way — the shortcut **stays bound to it**, installed or not, with its name, launch command,
-artwork and playtime, and in its platform's Steam collection. A Steam collection made from a RomM collection keeps a
-hidden version, since RomM still lists it there, and drops a deleted one, which RomM no longer lists. That holds when
-the game still has other versions on RomM and when every version of it is gone. The game's page says the version is no
-longer available and what that means for a downloaded copy; to play another version, choose it in the
+When the version a shortcut is bound to is no longer available on RomM — deleted there, or hidden from your RomM user by
+an admin, which RomM answers the same way — the shortcut **stays bound to it**, installed or not, with its name, launch
+options, artwork and playtime, and in its platform's Steam collection. The exception is a game that also has another
+shortcut: then the two converge to one, as described under [Multiple versions of a game](#multiple-versions-of-a-game).
+A Steam collection made from a RomM collection drops such a version, since RomM no longer lists it there. That holds
+when the game still has other versions on RomM and when every version of it is gone. A version you hid yourself is not
+gone: see [Hiding a game in RomM](#hiding-a-game-in-romm). The game's page says the version is no longer available and
+what that means for a downloaded copy; to play another version, choose it in the
 [version picker](managing-games.md#the-switch-version-control), and to remove the game, use
 [Clean Up Removed RomM Games](managing-games.md#cleaning-up-versions-removed-from-romm).
+
+On a platform you sync, the game's other versions stay with that shortcut, also when the version that is gone was the
+one that carried the game's match in RomM: the sync gives them no second shortcut. Tender cannot tell that case from a
+version RomM separates from the game while the version it was matched through is hidden, so such a version stays with
+the game, without a shortcut of its own, until the hidden one is listed again. A hidden version RomM matched to another
+game likewise stays with this one while it is hidden, and moves to its own game once it is listed again.
 
 A platform RomM no longer lists at all is gone from RomM rather than turned off, even while it is still on in Tender:
 its games keep their shortcuts and their place in its Steam collection, each game's page says the game is no longer
@@ -542,11 +589,36 @@ finds it on RomM again. Tender remembers whether a game last came in through its
 game it has no such record for yet, as after the update that added it, is judged by the collections' last completed sync
 instead. A version gone from RomM stays bound, and does not keep its platform from skipping: the next sync reads the
 platform in full and records what RomM has now, as [Time estimate and progress](#time-estimate-and-progress) describes,
-and later syncs skip the platform again while nothing on it changes.
+and later syncs skip the platform again while nothing on it changes. A game that also has another shortcut is the
+exception: its shortcuts converge as [Multiple versions of a game](#multiple-versions-of-a-game) describes, and its
+platform is read in full until they have.
 
 Sync itself never purges a retained local ROM row, installed content, saves, or playtime solely because RomM stopped
 returning that id. Removing that state requires the separate confirmed
 [Clean Up Removed RomM Games](managing-games.md#cleaning-up-versions-removed-from-romm) workflow.
+
+### Hiding a game in RomM
+
+RomM has two kinds of hidden, and Tender treats them differently:
+
+- **Hidden by you** — the game's own **Hidden** status in RomM. Tender takes it as a request to take the game out of
+  Steam. A game whose every version you hid loses its shortcut on the next sync that runs to its end, whether a platform
+  you sync or a RomM collection brings it in. The preview counts it under removals. Its downloaded files, its saves, its
+  download record and Tender's playtime stay, as for a platform you turn off. Unhide it in RomM and a later sync brings
+  the shortcut back as a new one: what was set only in Steam — the Steam collections you put it in yourself, Favorites,
+  artwork set in Steam, its own Steam playtime — is not restored. A hidden version of a game that still has a visible
+  version keeps the game's one shortcut, and the version picker labels it _"Hidden in RomM"_. A Steam collection made
+  from a RomM collection counts a version you hid as not in it, as RomM's own collection view does: where a collection
+  holds only a hidden version of a game that keeps a visible version elsewhere, the game leaves that Steam collection
+  and keeps its shortcut. A game that is running when the sync removes its shortcut keeps running.
+- **Hidden from you by an admin** — under _Hidden games_ or _Hidden platforms_ in RomM's settings. RomM answers such a
+  game as if it were deleted and lists it nowhere, so Tender cannot tell the two apart: it is no longer available on
+  RomM, as above: its shortcut stays, and
+  [Clean Up Removed RomM Games](managing-games.md#cleaning-up-versions-removed-from-romm) removes it from this device.
+  For an admin, such a hide has no effect.
+
+Each sync asks RomM once which games you hid. When that answer cannot be read, nothing counts as hidden, and no shortcut
+is removed on its account.
 
 ## Removing Shortcuts
 

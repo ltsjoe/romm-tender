@@ -64,6 +64,18 @@ export function formatPlaytime(minutes: number): string {
   return `${hours}h ${remainingMin}m`;
 }
 
+/**
+ * A play total in the words of the cell on Steam's desktop game page (client 1792618285).
+ * One minute is singular here, where Steam's own reads "1 minutes".
+ */
+export function formatSteamPlaytime(minutes: number): string {
+  if (!minutes || minutes <= 0) return "";
+  if (minutes === 1) return "1 minute";
+  if (minutes < 120) return `${minutes} minutes`;
+  const hours = Math.round((minutes / 60) * 10) / 10;
+  return `${hours.toLocaleString(undefined, { maximumFractionDigits: 1 })} hours`;
+}
+
 export function formatTimestamp(iso: string | null): string {
   if (!iso) return "unknown";
   try {
@@ -74,32 +86,6 @@ export function formatTimestamp(iso: string | null): string {
       hour: "2-digit",
       minute: "2-digit",
       second: "2-digit",
-    });
-  } catch {
-    return iso;
-  }
-}
-
-/**
- * Like {@link formatTimestamp}, but carrying the YEAR and dropping the seconds.
- *
- * A separate function rather than a change to its sibling: every other caller
- * shows a save or a sync from the last few minutes, where the year is noise and
- * the seconds tell two writes apart. This one exists for the opposite case — two
- * copies of a library whose only distinguishing marks are their size and their
- * date, and which can easily be a year apart. Without the year they read as the
- * same day.
- */
-export function formatTimestampWithYear(iso: string | null): string {
-  if (!iso) return "unknown";
-  try {
-    const d = new Date(iso);
-    return d.toLocaleString(undefined, {
-      year: "numeric",
-      month: "short",
-      day: "numeric",
-      hour: "2-digit",
-      minute: "2-digit",
     });
   } catch {
     return iso;

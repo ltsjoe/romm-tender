@@ -19,6 +19,7 @@ import json
 import logging
 import os
 import socket
+import threading
 import urllib.error
 from pathlib import Path
 from typing import Any, cast
@@ -39,46 +40,50 @@ from fakes.fake_cover_art_file_store import FakeCoverArtFileStore
 from fakes.fake_cover_slot_reader import FakeCoverSlotReader
 from fakes.fake_disc_resolver import FakeDiscResolver
 from fakes.fake_download_file_store import FakeDownloadFileStore
-from fakes.fake_emulator_sources import FakeEmulatorSources
 from fakes.fake_event_sink import FakeEventSink
 from fakes.fake_firmware_file_store import FakeFirmwareFileStore
 from fakes.fake_firmware_resolver import FakeFirmwareResolver
-from fakes.fake_game_process_control import DEFAULT_LAUNCH_PATH, FakeGameProcessControlAdapter
+from fakes.fake_game_process_control import DEFAULT_APP_ID, FakeGameProcessControlAdapter
 from fakes.fake_journal import FakeJournal
+from fakes.fake_listing_refiler import FakeListingRefiler
+from fakes.fake_listing_replacer import FakeListingReplacer
 from fakes.fake_migration_file_store import FakeMigrationFileStore
 from fakes.fake_platform_core_reader import FakePlatformCoreReader
+from fakes.fake_platform_switches import FakePlatformSwitches
 from fakes.fake_platform_systems import FakePlatformSystems
-from fakes.fake_relaunch_options_resolver import FakeRelaunchOptionsResolver
 from fakes.fake_release_download import FakeReleaseDownload
 from fakes.fake_renderer_gc import FakeRendererGc
 from fakes.fake_renderer_rss import FakeRendererRss
 from fakes.fake_retrodeck_folders import FakeRetroDeckFolders
 from fakes.fake_rom_file_store import FakeRomFileStore
-from fakes.fake_rom_launch_path import FakeRomLaunchPathReader
 from fakes.fake_romm_api import FakeRommApi
+from fakes.fake_running_rom_ids import FakeRunningRomIds
 from fakes.fake_save_backup import FakeSaveBackup
 from fakes.fake_save_location_reader import FakeSaveLocationReader
 from fakes.fake_settings_persister import FakeSettingsPersister
 from fakes.fake_sgdb_artwork_cache import FakeSgdbArtworkCache
 from fakes.fake_shortcut_artwork_job import FakeShortcutArtworkJob
+from fakes.fake_start_commands import FakeStartCommands
 from fakes.fake_steam_interface import FakeSteamInterface
 from fakes.fake_transient_units import FakeTransientUnits
 from fakes.fake_unit_of_work import FakeUnitOfWork, FakeUnitOfWorkFactory
 from fakes.library_peers import FakeArtworkManager
 from fakes.system_time import FakeClock, FakeSleeper, FakeUuidGen
 
+from adapters.persistence import PlatformCoreReaderAdapter
 from adapters.steam_config import SteamConfigAdapter
 from adapters.steamgriddb import SteamGridDbAdapter
 from adapters.update_attempt import UpdateAttemptFileAdapter
 from adapters.update_staging import UpdateStagingAdapter
-from bootstrap import ServicesBundle
+from bootstrap import LibraryWiring, ServicesBundle, wire_library
 from domain.bios_file import BiosFile
+from domain.platform_system import system_key
 from domain.refusal import DomainRefused, NamedDomainRefused
 from domain.rom import Rom
-from domain.rom_install import RomInstall
+from domain.rom_install import InstallOrigin, RomInstall
 from domain.rom_save_sync_state import FileSyncState, RomSaveSyncState
 from domain.update_release import LatestRelease, ReleaseTarball
-from host import CallDispatcher, HostStatus
+from host import CallDispatcher
 from host.dispatch import route_names
 from host.protocol import REASON_BACKEND_EXCEPTION, TYPE_ERROR, TYPE_REPLY
 from lib.errors import (
@@ -104,12 +109,22 @@ from main import Endpoints
 from services.artwork import ArtworkService, ArtworkServiceConfig
 from services.connection import ConnectionService, ConnectionServiceConfig
 from services.cores import CoreService, CoreServiceConfig
-from services.downloads import DownloadService, DownloadServiceConfig
+from services.downloads import (
+    DownloadQueue,
+    DownloadQueueConfig,
+    DownloadService,
+    DownloadServiceConfig,
+    DownloadsStateBox,
+    DownloadTransfer,
+    DownloadTransferConfig,
+    DownloadUnpacker,
+    DownloadUnpackerConfig,
+)
 from services.firmware import FirmwareService, FirmwareServiceConfig
 from services.firmware.store import FirmwareStore, FirmwareStoreConfig
 from services.game_process import GameProcessService, GameProcessServiceConfig
-from services.library import LibraryService, LibraryServiceConfig
 from services.migration import MigrationService, MigrationServiceConfig
+from services.platform_picks import PlatformPicks, PlatformPicksConfig
 from services.playtime import PlaytimeService, PlaytimeServiceConfig
 from services.prune import PruneService, PruneServiceConfig
 from services.rom_adoption import RomAdoptionService, RomAdoptionServiceConfig
@@ -121,9 +136,11 @@ from services.update_output import UpdateOutputService, UpdateOutputServiceConfi
 from tests.services.saves._helpers import (
     _create_save,
     _enable_sync_with_device,
+    _fail_renames_from_call,
     _file_md5,
     _install_rom,
     _seed_save_state,
+    _seed_two_synced_saves,
     _server_save,
     _server_save_with_syncs,
     make_service,
@@ -183,30 +200,19 @@ class _AwaitableService:
         return _hand_back
 
 
-class _RaisingHostStatus:
-    """The host's record of this run, raising *exc* at every read."""
-
-    def __init__(self, exc: BaseException) -> None:
-        self._exc = exc
-
-    def __getattr__(self, name: str) -> Any:
-        raise self._exc
-
-
 def _every_service(service: object) -> ServicesBundle:
     return _make_services_bundle(**{field.name: service for field in dataclasses.fields(ServicesBundle)})
 
 
 def _dispatcher_raising(exc: BaseException) -> CallDispatcher:
     """The real dispatcher over the real ``Endpoints``, with *exc* raised behind every route."""
-    host_status = cast("HostStatus", _RaisingHostStatus(exc))
-    endpoints = Endpoints(_make_application(_every_service(_RaisingService(exc))), host_status)
+    endpoints = Endpoints(_make_application(_every_service(_RaisingService(exc))))
     return CallDispatcher(endpoints, LOGGER)
 
 
 def _dispatcher_answering(result: Any, *, awaitable: bool) -> CallDispatcher:
     services = _every_service(_AnsweringService(result, awaitable=awaitable))
-    endpoints = Endpoints(_make_application(services), HostStatus())
+    endpoints = Endpoints(_make_application(services))
     return CallDispatcher(endpoints, LOGGER)
 
 
@@ -434,7 +440,7 @@ async def _answer_later(result: Any) -> Any:
 
 
 def _dispatcher_handing_back(make: Any) -> CallDispatcher:
-    endpoints = Endpoints(_make_application(_every_service(_AwaitableService(make))), HostStatus())
+    endpoints = Endpoints(_make_application(_every_service(_AwaitableService(make))))
     return CallDispatcher(endpoints, LOGGER)
 
 
@@ -544,22 +550,32 @@ class _YieldingSleeper:
 
 def _dispatcher_over_game_process(control: FakeGameProcessControlAdapter) -> CallDispatcher:
     """The real dispatcher over ``Endpoints`` whose Stop Game is the real service over a fake process table."""
+    uow = FakeUnitOfWork()
+    uow.roms.save(
+        Rom(
+            rom_id=42,
+            platform_slug="snes",
+            name="Game 42",
+            fs_name="game_42.sfc",
+            shortcut_app_id=DEFAULT_APP_ID,
+            last_synced_at="2025-01-01T00:00:00",
+        )
+    )
     service = GameProcessService(
         config=GameProcessServiceConfig(
             game_process=control,
-            launch_path=FakeRomLaunchPathReader({42: DEFAULT_LAUNCH_PATH}),
+            uow_factory=FakeUnitOfWorkFactory(uow),
             sleeper=_YieldingSleeper(),
             logger=LOGGER,
             log_debug=MagicMock(),
-            flatpak_app_id="net.retrodeck.retrodeck",
         )
     )
-    endpoints = Endpoints(_make_application(_make_services_bundle(game_process_service=service)), HostStatus())
+    endpoints = Endpoints(_make_application(_make_services_bundle(game_process_service=service)))
     return CallDispatcher(endpoints, LOGGER)
 
 
 class TestTheStopGameRefusalsOnTheWire:
-    """Stop Game's three refusals, raised by the real service, reach the wire with their exact reason and message."""
+    """Stop Game's two refusals, raised by the real service, reach the wire with their exact reason and message."""
 
     async def test_nothing_running(self):
         message = json.loads(
@@ -572,18 +588,6 @@ class TestTheStopGameRefusalsOnTheWire:
             "success": False,
             "reason": "not_running",
             "message": "No running game was found to stop.",
-        }
-
-    async def test_another_game_running(self):
-        control = FakeGameProcessControlAdapter()
-        control.add_instance([201], "/home/deck/retrodeck/roms/snes/someone-elses.sfc")
-
-        message = json.loads(await _dispatcher_over_game_process(control).dispatch(1, "stop_running_game", [42]))
-
-        assert message["result"] == {
-            "success": False,
-            "reason": "game_not_running",
-            "message": "RetroDECK is running, but not this game — nothing was stopped.",
         }
 
     async def test_a_second_press_while_the_first_is_stopping(self):
@@ -621,7 +625,7 @@ def _dispatcher_over_connection(romm_api: MagicMock, settings: dict[str, Any], p
             conflict_rules=_make_conflict_rules(),
         )
     )
-    endpoints = Endpoints(_make_application(_make_services_bundle(connection_service=service)), HostStatus())
+    endpoints = Endpoints(_make_application(_make_services_bundle(connection_service=service)))
     return CallDispatcher(endpoints, LOGGER)
 
 
@@ -696,14 +700,14 @@ def _dispatcher_over_rom_removal(uow: FakeUnitOfWork, rom_files: FakeRomFileStor
             conflict_rules=_make_conflict_rules(),
         )
     )
-    endpoints = Endpoints(_make_application(_make_services_bundle(rom_removal_service=service)), HostStatus())
+    endpoints = Endpoints(_make_application(_make_services_bundle(rom_removal_service=service)))
     return CallDispatcher(endpoints, LOGGER)
 
 
 class TestTheBulkUninstallOnTheWire:
     """A bulk uninstall that removed only part of the ROMs answers ``uninstall_incomplete`` with what it did."""
 
-    async def test_a_partial_run_answers_its_counts_its_app_ids_and_its_lease(self):
+    async def test_a_partial_run_answers_its_counts(self):
         uow = FakeUnitOfWork()
         rom_files = FakeRomFileStore()
         for rom_id in (1, 2, 3):
@@ -728,6 +732,7 @@ class TestTheBulkUninstallOnTheWire:
                         platform_slug="n64",
                         system="n64",
                         installed_at="2025-01-01T00:00:00",
+                        origin=InstallOrigin.DOWNLOADED,
                     )
                 )
         rom_files.remove_file_failures.add("/retrodeck/roms/n64/game_2.z64")
@@ -740,8 +745,6 @@ class TestTheBulkUninstallOnTheWire:
             "message": "1 ROM could not be uninstalled",
             "removed_count": 2,
             "errors": [{"rom_id": "2", "error": "simulated remove_file failure: /retrodeck/roms/n64/game_2.z64"}],
-            "app_ids": [1001, 1003],
-            "prune_lease_token": "bulk_uninstall:1",
         }
 
 
@@ -767,7 +770,7 @@ class TestTheSessionStartRefusalOnTheWire:
 
     async def test_an_unknown_rom(self):
         service = _playtime_service_over(FakeUnitOfWork())
-        endpoints = Endpoints(_make_application(_make_services_bundle(playtime_service=service)), HostStatus())
+        endpoints = Endpoints(_make_application(_make_services_bundle(playtime_service=service)))
 
         message = json.loads(await CallDispatcher(endpoints, LOGGER).dispatch(1, "record_session_start", [42]))
         await asyncio.gather(*service._flush_tasks)
@@ -777,7 +780,7 @@ class TestTheSessionStartRefusalOnTheWire:
 
 def _dispatcher_over_saves(service: Any) -> CallDispatcher:
     """The real dispatcher over ``Endpoints`` whose save use cases are the real ``SaveService``."""
-    endpoints = Endpoints(_make_application(_make_services_bundle(save_sync_service=service)), HostStatus())
+    endpoints = Endpoints(_make_application(_make_services_bundle(save_sync_service=service)))
     return CallDispatcher(endpoints, LOGGER)
 
 
@@ -1096,6 +1099,59 @@ class TestTheSlotRefusalsOnTheWire:
             "message": "Switched to slot but 1 save(s) failed to download — retry",
         }
 
+    async def test_a_switch_whose_backups_stopped_partway_answers_the_files_set_aside(self, tmp_path, monkeypatch):
+        svc, _fake = make_service(tmp_path)
+        _enable_sync_with_device(svc)
+        _seed_two_synced_saves(svc, tmp_path)
+        _fail_renames_from_call(svc, monkeypatch, failing_call=2)
+
+        message = json.loads(await _dispatcher_over_saves(svc).dispatch(1, "switch_slot", [42, "target"]))
+
+        assert message["result"] == {
+            "success": False,
+            "reason": "switch_stopped",
+            "message": (
+                "Could not move pokemon.rtc into .romm-backup (saves folder is read-only), "
+                "so the slot was not switched. "
+                "These were already moved to .romm-backup: pokemon.srm."
+            ),
+            "set_aside": ["pokemon.srm"],
+        }
+
+    async def test_a_switch_whose_first_backup_failed_answers_backup_failed(self, tmp_path, monkeypatch):
+        svc, _fake = make_service(tmp_path)
+        _enable_sync_with_device(svc)
+        _seed_two_synced_saves(svc, tmp_path)
+        _fail_renames_from_call(svc, monkeypatch, failing_call=1)
+
+        message = json.loads(await _dispatcher_over_saves(svc).dispatch(1, "switch_slot", [42, "target"]))
+
+        assert message["result"] == {
+            "success": False,
+            "reason": "backup_failed",
+            "message": "Could not move pokemon.srm into .romm-backup (saves folder is read-only). Nothing was moved.",
+        }
+
+    async def test_a_switch_whose_backup_folder_cannot_be_used_answers_backup_folder_unusable(
+        self, tmp_path, monkeypatch
+    ):
+        svc, _fake = make_service(tmp_path)
+        _enable_sync_with_device(svc)
+        _seed_two_synced_saves(svc, tmp_path)
+
+        def make_dirs(_path: str) -> None:
+            raise PermissionError("saves folder is read-only")
+
+        monkeypatch.setattr(svc._save_file_store, "make_dirs", make_dirs)
+
+        message = json.loads(await _dispatcher_over_saves(svc).dispatch(1, "switch_slot", [42, "target"]))
+
+        assert message["result"] == {
+            "success": False,
+            "reason": "backup_folder_unusable",
+            "message": "Could not use the .romm-backup folder (saves folder is read-only). Nothing was moved.",
+        }
+
     async def test_a_switch_over_unsynced_changes_answers_the_files(self, tmp_path):
         svc, _fake = _slots_seeded(
             tmp_path, files={"pokemon.srm": FileSyncState(last_sync_hash="before-the-last-play", tracked_save_id=100)}
@@ -1187,8 +1243,8 @@ class TestTheSlotRefusalsOnTheWire:
 
 def _dispatcher_over_library(romm_api: FakeRommApi, events: FakeEventSink, home: Path) -> CallDispatcher:
     """The real dispatcher over ``Endpoints`` whose library use cases are the real ``LibraryService`` over a fake."""
-    service = LibraryService(
-        config=LibraryServiceConfig(
+    service = wire_library(
+        LibraryWiring(
             romm_api=romm_api,
             steam_config=SteamConfigAdapter(user_home=str(home), logger=LOGGER),
             settings={"enabled_platforms": {}, "enabled_collections": {"standard": {}, "smart": {}, "virtual": {}}},
@@ -1203,16 +1259,17 @@ def _dispatcher_over_library(romm_api: FakeRommApi, events: FakeEventSink, home:
             log_debug=lambda msg: None,
             artwork=FakeArtworkManager(),
             uow_factory=FakeUnitOfWorkFactory(FakeUnitOfWork()),
-            active_core=FakeActiveCoreResolver(default=(None, None)),
-            disc_resolver=FakeDiscResolver(),
-            emulator_sources=FakeEmulatorSources(),
             artwork_job=FakeShortcutArtworkJob(),
             renderer_rss=FakeRendererRss(),
             renderer_gc=FakeRendererGc(),
             conflict_rules=_make_conflict_rules(),
-        )
-    )
-    endpoints = Endpoints(_make_application(_make_services_bundle(sync_service=service)), HostStatus())
+            running_rom_ids=FakeRunningRomIds(),
+            refiling=FakeListingRefiler(),
+            platform_listing=FakeListingReplacer(),
+            platform_switches=FakePlatformSwitches(),
+        ),
+    ).service
+    endpoints = Endpoints(_make_application(_make_services_bundle(sync_service=service)))
     return CallDispatcher(endpoints, LOGGER)
 
 
@@ -1277,6 +1334,7 @@ def _dispatcher_over_cleanup(uow_factory: Any, events: FakeEventSink) -> tuple[C
             save_coordinator=MagicMock(),
             active_downloads=set,
             drift_probe=MagicMock(),
+            running_rom_ids=FakeRunningRomIds(),
             remove_installed_files=MagicMock(),
             settings={},
             run_claim=prune_conflicts,
@@ -1284,7 +1342,7 @@ def _dispatcher_over_cleanup(uow_factory: Any, events: FakeEventSink) -> tuple[C
             artwork_job=FakeShortcutArtworkJob(),
         )
     )
-    endpoints = Endpoints(_make_application(_make_services_bundle(prune_service=service)), HostStatus())
+    endpoints = Endpoints(_make_application(_make_services_bundle(prune_service=service)))
     return CallDispatcher(endpoints, LOGGER), service
 
 
@@ -1376,6 +1434,7 @@ def _dispatcher_over_firmware(
             romm_api=romm_api,
             loop=asyncio.get_running_loop(),
             logger=LOGGER,
+            log_debug=lambda msg: None,
             clock=FakeClock(),
             firmware_file_store=store,
             platform_firmware_resolver=resolver,
@@ -1400,11 +1459,10 @@ def _dispatcher_over_firmware(
             active_core=FakeActiveCoreResolver(),
             uow_factory=FakeUnitOfWorkFactory(uow),
             conflict_rules=_make_conflict_rules(),
-            settings={},
-            settings_persister=FakeSettingsPersister(),
+            refiling=FakeListingRefiler(),
         )
     )
-    endpoints = Endpoints(_make_application(_make_services_bundle(firmware_service=service)), HostStatus())
+    endpoints = Endpoints(_make_application(_make_services_bundle(firmware_service=service)))
     return CallDispatcher(endpoints, LOGGER)
 
 
@@ -1421,7 +1479,7 @@ class TestTheFirmwareAnswersOnTheWire:
             with uow:
                 uow.bios_files.save(
                     BiosFile.mark_downloaded(
-                        platform_slug="dc",
+                        platform_folder="dc",
                         file_name=name,
                         file_path=f"/retrodeck/bios/{name}",
                         downloaded_at="2026-01-01T00:00:00+00:00",
@@ -1430,7 +1488,7 @@ class TestTheFirmwareAnswersOnTheWire:
                 )
 
         dispatcher = _dispatcher_over_firmware(FakeRommApi(), store, uow)
-        message = json.loads(await dispatcher.dispatch(1, "delete_platform_bios", ["dc"]))
+        message = json.loads(await dispatcher.dispatch(1, "delete_platform_bios", ["dc", "dc"]))
 
         assert message["type"] == TYPE_REPLY
         assert message["result"] == {
@@ -1448,7 +1506,9 @@ class TestTheFirmwareAnswersOnTheWire:
         ]
         dispatcher = _dispatcher_over_firmware(romm_api, FakeFirmwareFileStore(), FakeUnitOfWork())
 
-        message = json.loads(await dispatcher.dispatch(1, "download_platform_firmware_file", ["n64", "dc_boot.bin"]))
+        message = json.loads(
+            await dispatcher.dispatch(1, "download_platform_firmware_file", ["n64", "n64", "dc_boot.bin"])
+        )
 
         assert message["type"] == TYPE_REPLY
         assert message["result"] == {
@@ -1462,7 +1522,7 @@ class TestTheFirmwareAnswersOnTheWire:
         romm_api.list_platforms_side_effect = RommConnectionError("connection refused")
         dispatcher = _dispatcher_over_firmware(romm_api, FakeFirmwareFileStore(), FakeUnitOfWork())
 
-        message = json.loads(await dispatcher.dispatch(1, "download_all_firmware", ["dc", None]))
+        message = json.loads(await dispatcher.dispatch(1, "download_all_firmware", ["dc", "dc", None]))
 
         reason, text = classify_error(RommConnectionError("connection refused"))
         assert message["type"] == TYPE_REPLY
@@ -1521,7 +1581,7 @@ def _dispatcher_over_update_install(
             log_debug=lambda msg: None,
         )
     )
-    endpoints = Endpoints(_make_application(_make_services_bundle(update_install_service=service)), HostStatus())
+    endpoints = Endpoints(_make_application(_make_services_bundle(update_install_service=service)))
     return CallDispatcher(endpoints, LOGGER)
 
 
@@ -1537,7 +1597,7 @@ def _dispatcher_over_update_output(journal: FakeJournal, started_at: str | None)
             logger=LOGGER,
         )
     )
-    endpoints = Endpoints(_make_application(_make_services_bundle(update_output_service=service)), HostStatus())
+    endpoints = Endpoints(_make_application(_make_services_bundle(update_output_service=service)))
     return CallDispatcher(endpoints, LOGGER)
 
 
@@ -1612,7 +1672,7 @@ def _dispatcher_over_steamgrid(api_key: str = "sgdb-key", uow: FakeUnitOfWork | 
             cover=FakeCoverSlotReader(),
         )
     )
-    endpoints = Endpoints(_make_application(_make_services_bundle(sgdb_service=service)), HostStatus())
+    endpoints = Endpoints(_make_application(_make_services_bundle(sgdb_service=service)))
     return CallDispatcher(endpoints, LOGGER)
 
 
@@ -1721,7 +1781,7 @@ def _dispatcher_over_artwork(romm_api: FakeRommApi) -> CallDispatcher:
             conflict_rules=_make_conflict_rules(),
         )
     )
-    endpoints = Endpoints(_make_application(_make_services_bundle(artwork_service=service)), HostStatus())
+    endpoints = Endpoints(_make_application(_make_services_bundle(artwork_service=service)))
     return CallDispatcher(endpoints, LOGGER)
 
 
@@ -1771,15 +1831,18 @@ def _dispatcher_over_cores(settings: dict[str, Any], persister: FakeSettingsPers
             logger=LOGGER,
             core_info=FakeCoreInfoProvider(),
             platform_systems=FakePlatformSystems(),
-            settings=settings,
-            settings_persister=persister,
+            platform_picks=PlatformPicks(
+                config=PlatformPicksConfig(settings=settings, settings_persister=persister, lock=threading.Lock())
+            ),
+            platform_core_reader=PlatformCoreReaderAdapter(settings),
             uow_factory=FakeUnitOfWorkFactory(FakeUnitOfWork()),
             active_core=FakeActiveCoreResolver(),
             disc_resolver=FakeDiscResolver(),
+            start_commands=FakeStartCommands(),
             conflict_rules=_make_conflict_rules(),
         )
     )
-    endpoints = Endpoints(_make_application(_make_services_bundle(core_service=service)), HostStatus())
+    endpoints = Endpoints(_make_application(_make_services_bundle(core_service=service)))
     return CallDispatcher(endpoints, LOGGER)
 
 
@@ -1796,7 +1859,7 @@ class TestThePlatformCoreSwitchOnTheWire:
         persister.save_settings = refuse
         dispatcher = _dispatcher_over_cores(settings, persister)
 
-        raw = await dispatcher.dispatch(1, "set_system_core", ["snes", "Snes9x"])
+        raw = await dispatcher.dispatch(1, "set_system_core", ["snes", "snes", "Snes9x"])
 
         message = json.loads(raw)
         assert message["type"] == TYPE_REPLY
@@ -1833,13 +1896,12 @@ def _dispatcher_over_migration(store: FakeMigrationFileStore, uow: FakeUnitOfWor
             emit=FakeEventSink().emit,
             firmware_resolver=FakeFirmwareResolver(),
             retrodeck_folders=FakeRetroDeckFolders(home=_MIGRATION_HOME),
-            relaunch_options=FakeRelaunchOptionsResolver(),
             save_directories=lambda: rerecord_save_directories,
             uow_factory=FakeUnitOfWorkFactory(uow),
             conflict_rules=_make_conflict_rules(),
         )
     )
-    endpoints = Endpoints(_make_application(_make_services_bundle(migration_service=service)), HostStatus())
+    endpoints = Endpoints(_make_application(_make_services_bundle(migration_service=service)))
     return CallDispatcher(endpoints, LOGGER)
 
 
@@ -1863,6 +1925,7 @@ def _install_at(uow: FakeUnitOfWork, rom_id: int, file_path: str) -> None:
                 platform_slug="n64",
                 system="n64",
                 installed_at="2025-01-01T00:00:00",
+                origin=InstallOrigin.DOWNLOADED,
             )
         )
 
@@ -1974,12 +2037,8 @@ def _dispatcher_over_adoption(world: _AdoptionWorld) -> CallDispatcher:
     uow_factory = FakeUnitOfWorkFactory(world.uow)
     recorder = RomInstallRecorder(
         config=RomInstallRecorderConfig(
-            logger=LOGGER,
             clock=FakeClock(),
             uow_factory=uow_factory,
-            system_extensions=lambda system_name, reading=None: frozenset(),
-            active_core=FakeActiveCoreResolver(default=(None, None)),
-            disc_resolver=FakeDiscResolver(),
         )
     )
     adoption = RomAdoptionService(
@@ -1992,7 +2051,9 @@ def _dispatcher_over_adoption(world: _AdoptionWorld) -> CallDispatcher:
             retrodeck_folders=folders,
             install_recorder=recorder,
             m3u_support=lambda system_name: True,
-            system_extensions=lambda system_name, reading=None: world.system_extensions.get(system_name, frozenset()),
+            system_extensions=lambda system_name, reading=None: world.system_extensions.get(
+                system_key(system_name) or "", frozenset()
+            ),
             system_known=lambda system_name: None,
             save_locations=FakeSaveLocationReader(saves_root="/saves", states_root="/states"),
             active_core=FakeActiveCoreResolver(default=(None, None)),
@@ -2006,27 +2067,51 @@ def _dispatcher_over_adoption(world: _AdoptionWorld) -> CallDispatcher:
             conflict_rules=_make_conflict_rules(),
         )
     )
+    download_emit = FakeEventSink().emit
+    download_rules = _make_conflict_rules()
+    state = DownloadsStateBox()
+    queue = DownloadQueue(config=DownloadQueueConfig(loop=loop, emit=download_emit, clock=FakeClock(), logger=LOGGER))
+    unpacker = DownloadUnpacker(
+        config=DownloadUnpackerConfig(
+            download_file_store=world.store,
+            retrodeck_folders=folders,
+            install_recorder=recorder,
+            m3u_support=lambda system_name: True,
+            system_extensions=lambda system_name, reading=None: frozenset(),
+            logger=LOGGER,
+        )
+    )
+    transfer = DownloadTransfer(
+        config=DownloadTransferConfig(
+            state=state,
+            queue=queue,
+            unpacker=unpacker,
+            romm_api=world.romm_api,
+            loop=loop,
+            emit=download_emit,
+            logger=LOGGER,
+        )
+    )
     downloads = DownloadService(
         config=DownloadServiceConfig(
+            state=state,
+            queue=queue,
+            transfer=transfer,
+            unpacker=unpacker,
             romm_api=world.romm_api,
             download_file_store=world.store,
             platform_systems=platform_systems,
             loop=loop,
             logger=LOGGER,
-            emit=FakeEventSink().emit,
-            clock=FakeClock(),
-            sleeper=FakeSleeper(),
             retrodeck_folders=folders,
-            install_recorder=recorder,
             target_gate=adoption.check_download_target,
-            m3u_support=lambda system_name: True,
             uow_factory=uow_factory,
             rom_remover=lambda: _remove_nothing,
-            conflict_rules=_make_conflict_rules(),
+            conflict_rules=download_rules,
         )
     )
     services = _make_services_bundle(download_service=downloads, rom_adoption_service=adoption)
-    return CallDispatcher(Endpoints(_make_application(services), HostStatus()), LOGGER)
+    return CallDispatcher(Endpoints(_make_application(services)), LOGGER)
 
 
 async def _answer(dispatcher: CallDispatcher, route: str, args: list[Any]) -> Any:

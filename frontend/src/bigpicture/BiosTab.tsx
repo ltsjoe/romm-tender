@@ -23,14 +23,13 @@
  * styleInjector.
  */
 
-import { FC, useState, type FocusEvent, type ReactElement } from "react";
+import { FC, useMemo, useState, type FocusEvent, type ReactElement } from "react";
 import { Focusable } from "@decky/ui";
 import type { BiosLevel, BiosStatus, CoreInfo } from "../types";
-import { biosColorForLevel } from "../utils/biosColor";
-import { type GroupLineTone } from "../utils/biosGroup";
+import { GROUP_TONE_COLOR, biosColorForLevel } from "../utils/biosColor";
 import { biosHeldRatio } from "../utils/biosHeldRatio";
-import { biosAnswerStale, biosReadState } from "../utils/biosReadState";
-import { storeOnlySentence } from "../utils/biosPlaceWords";
+import { biosAnswerStale, biosReadState, GAME_BIOS_READ_FAILED, GAME_BIOS_REREAD_FAILED } from "../utils/biosReadState";
+import { storeOnlyAnswerOf, storeOnlySentence } from "../utils/biosPlaceWords";
 import { biosSummary, groupBlocks } from "../utils/biosSummary";
 import { emulatorDataReasonSentence } from "../utils/emulatorSourceWording";
 import { scrollFocusedToCenter } from "../utils/scrollHelpers";
@@ -43,7 +42,7 @@ import {
   useBiosFiles,
   type BiosPart,
 } from "./bios/BiosFiles";
-import { announceBiosChange, useBiosActions, type BiosStatusLine } from "./bios/useBiosActions";
+import { announceBiosChange, useBiosActions, type BiosStatusLine } from "../utils/useBiosActions";
 import { PANE_GUTTER } from "./layout/pane";
 import { section } from "./panelSection";
 import { WaitingLine } from "./WaitingLine";
@@ -78,13 +77,16 @@ export interface BiosTabStateInput {
   platformName?: string;
   /** The game's platform, which every press acts on. */
   platformSlug?: string;
+  /** The folder RomM keeps that platform in, which every press passes beside the
+   *  slug; `""` while it is not known. */
+  platformFolder?: string | undefined;
   /** The game every press is for. */
   romId?: number | null;
   /** Read the BIOS answers a press changes — the tab's own and the play row's;
    *  the press's spinner ends once they are in. */
   onReread?: () => Promise<void>;
   /** Tell the other pages the platform's firmware changed, once `onReread` is in. */
-  onAnnounce?: (slug: string) => void;
+  onAnnounce?: (slug: string, folder: string) => void;
 }
 
 /** What the BIOS tab holds of its own across the switches that unmount its pane. */
@@ -104,24 +106,26 @@ export function useBiosTab({
   biosStatus,
   platformName,
   platformSlug = "",
+  platformFolder = "",
   romId = null,
   onReread = NO_REREAD,
   onAnnounce = announceBiosChange,
 }: BiosTabStateInput): BiosTabState {
-  const [busySlug, setBusySlug] = useState<string | null>(null);
+  const [busyFolder, setBusyFolder] = useState<string | null>(null);
   const [status, setStatus] = useState<BiosStatusLine | null>(null);
+  const platform = useMemo(() => ({ slug: platformSlug, folder: platformFolder }), [platformSlug, platformFolder]);
   const actions = useBiosActions({
-    setBusy: setBusySlug,
+    setBusy: setBusyFolder,
     setStatus,
     reread: onReread,
     announce: onAnnounce,
     romId,
   });
   const part = useBiosFiles({
-    slug: platformSlug,
+    platform,
     platformName: platformName || platformSlug,
     answer: biosStatus ?? {},
-    busySlug,
+    busyFolder,
     serverOffline: biosStatus?.server_offline ?? false,
     actions,
     launching: "shown",
@@ -165,13 +169,22 @@ function buildBiosHeader(
     bios.store_only,
     bios.active_core_label ?? coreInfo?.active_core_label ?? null,
     platformName ?? "this platform",
+    storeOnlyAnswerOf(bios, {
+      source: coreInfo?.emulator_source ?? null,
+      platformSystem: coreInfo?.platform_system ?? null,
+    }),
   );
 
   const biosColor = biosColorForLevel(biosLevel);
   const biosLabel = `${biosSummary(bios, bios.files ?? [], biosLevel, platformName).sentence}${heldRatio}`;
   const listReason =
     coreInfo !== null && !coreInfo.emulator_data_available
-      ? emulatorDataReasonSentence(coreInfo.emulator_data_reason, coreInfo.emulator_source, coreInfo.platform_system)
+      ? emulatorDataReasonSentence(
+          coreInfo.emulator_data_reason,
+          coreInfo.emulator_source,
+          coreInfo.platform_system,
+          coreInfo.emulator_data_system,
+        )
       : null;
 
   return [
@@ -225,7 +238,7 @@ function unansweredTab(failed: boolean): ReactElement {
     biosTitle(),
     failed ? (
       <div key="bios-read-failed" className="romm-panel-value" data-testid="bios-read-failed">
-        Could not read the BIOS state. Open the game page again to retry.
+        {GAME_BIOS_READ_FAILED}
       </div>
     ) : (
       <div key="bios-checking" className="romm-panel-value">
@@ -234,15 +247,6 @@ function unansweredTab(failed: boolean): ReactElement {
     ),
   );
 }
-
-/** The dot beside one line of the group block. */
-const GROUP_TONE_COLOR: Readonly<Record<GroupLineTone, string>> = {
-  here: "#5ba32b",
-  missing: "#d94126",
-  other: "#8f98a0",
-  // Not established is grey, never amber.
-  unchecked: "#8f98a0",
-};
 
 // A subheading under the BIOS heading: the section label's own class, which
 // upper-cases it, with room above to set it off from what precedes it.
@@ -328,12 +332,13 @@ export const BiosTab: FC<BiosTabProps> = ({
         data-testid="bios-stale"
         style={{ color: "rgba(255, 255, 255, 0.5)", fontSize: "12px", marginBottom: "4px" }}
       >
-        Could not re-read the BIOS state, so what is below may be out of date. Open the game page again to retry.
+        {GAME_BIOS_REREAD_FAILED}
       </div>,
     );
   }
   const groupBlock = buildGroupBlock(biosStatus);
   if (groupBlock) header.push(groupBlock);
+  const hasLibrary = part.libraryRows.length > 0;
 
   // The selector and the table sit below the header, outside its section: a
   // section is itself a focusable button, and their buttons inside it would be
@@ -351,7 +356,10 @@ export const BiosTab: FC<BiosTabProps> = ({
         style={{ display: "flex", flexWrap: "wrap", alignItems: "stretch", gap: "24px 40px" }}
         onFocus={centreFocused}
       >
-        <div data-testid="bios-main-column" style={{ ...COLUMN_BOX, flex: `0 0 ${MAIN_COLUMN}`, maxWidth: "100%" }}>
+        <div
+          data-testid="bios-main-column"
+          style={{ ...COLUMN_BOX, flex: hasLibrary ? `0 0 ${MAIN_COLUMN}` : "1 1 100%", maxWidth: "100%" }}
+        >
           <Focusable className="romm-bios-column" flow-children="column" style={COLUMN_FILL}>
             {section(
               "bios-core",
@@ -362,15 +370,22 @@ export const BiosTab: FC<BiosTabProps> = ({
             )}
             <BiosEmulatorSelector part={part} padding={`4px ${PANE_GUTTER} 6px`} />
             <BiosShownTable part={part} />
-            <BiosButtons part={part} status={status && { key: status.slug, scope: status.scope, text: status.text }} />
+            <BiosButtons
+              part={part}
+              status={status && { key: status.folder, scope: status.scope, text: status.text }}
+            />
+            <div data-testid="bios-legend-row" style={{ opacity: 0.6, marginTop: "12px" }}>
+              <BiosPartLegend part={part} inline />
+            </div>
           </Focusable>
         </div>
-        <div data-testid="bios-library-column" style={{ ...COLUMN_BOX, flex: `1 1 ${SIDE_COLUMN}` }}>
-          <Focusable className="romm-bios-column" flow-children="column" style={COLUMN_FILL}>
-            <BiosLibraryTable part={part} />
-            <BiosPartLegend part={part} />
-          </Focusable>
-        </div>
+        {hasLibrary && (
+          <div data-testid="bios-library-column" style={{ ...COLUMN_BOX, flex: `1 1 ${SIDE_COLUMN}` }}>
+            <Focusable className="romm-bios-column" flow-children="column" style={COLUMN_FILL}>
+              <BiosLibraryTable part={part} />
+            </Focusable>
+          </div>
+        )}
       </div>
     </Focusable>
   );

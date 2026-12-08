@@ -29,6 +29,7 @@ import { clearAllRomMCollections } from "../utils/collections";
 import { setSyncProgress } from "../utils/syncProgress";
 import { beginPruneRun, resetPruneState, setPruneComplete, setPruneProgress } from "../utils/pruneStore";
 import { stubCollectionStore, stubAppStore } from "../test-utils/steamStubs";
+import { lineWithText, throbberIn } from "../test-utils/throbber";
 import type { DataInventory, SyncStats } from "../types";
 
 vi.mock("../utils/scrollHelpers", () => ({
@@ -141,7 +142,6 @@ describe("DataManagementPage", () => {
       success: true,
       removed_count: 0,
       errors: [],
-      app_ids: [],
     });
     vi.mocked(backend.cleanupOrphanedGridImages).mockResolvedValue({ success: true, candidate_count: 0 });
     vi.mocked(setLaunchOptionsConfirmed).mockResolvedValue(true);
@@ -251,6 +251,32 @@ describe("DataManagementPage", () => {
       expect(view.container.textContent).not.toContain("could not be read");
     });
 
+    it.each([
+      ["shortcuts", () => vi.mocked(backend.getSyncStats).mockReturnValue(new Promise(() => {}))],
+      ["rom-files", () => vi.mocked(backend.getDataInventory).mockReturnValue(new Promise(() => {}))],
+      ["recovery-bundles", () => vi.mocked(backend.getDataInventory).mockReturnValue(new Promise(() => {}))],
+      [
+        "non-steam",
+        () => {
+          vi.mocked(scanShortcutOwnership).mockReturnValue(new Promise(() => {}));
+          stubCollectionStore([1]);
+          stubAppStore({ 1: { strDisplayName: "Firefox" } });
+        },
+      ],
+    ])("puts the throbber beside Reading… on the %s pane while its read is in flight", async (id, arrange) => {
+      arrange();
+      const view = await pageOn(id);
+
+      expect(throbberIn(lineWithText(view.container, "Reading…"))).not.toBeNull();
+    });
+
+    it("stands an answered figure without the throbber", async () => {
+      const view = await pageOn("rom-files");
+
+      expect(lineWithText(view.container, "Reading…")).toBeUndefined();
+      expect(throbberIn(view.getByText(/installed · ≈/))).toBeNull();
+    });
+
     it("ends a rejected inventory read in failed, not in Reading…", async () => {
       const logSpy = vi.spyOn(backend, "logError").mockImplementation(() => {});
       vi.mocked(backend.getDataInventory).mockRejectedValue(new Error("backend_exception"));
@@ -330,7 +356,6 @@ describe("DataManagementPage", () => {
         success: true,
         removed_count: 2,
         errors: [],
-        app_ids: [],
       });
       const view = await pageOn("rom-files");
 
@@ -512,7 +537,6 @@ describe("DataManagementPage", () => {
         success: true,
         removed_count: 2,
         errors: [],
-        app_ids: [],
       });
       const view = await pageOn("rom-files");
 
@@ -526,23 +550,21 @@ describe("DataManagementPage", () => {
       await waitFor(() => expect(view.getByTestId("data-row-rom-files").textContent).toContain("0"));
     });
 
-    it("resets each kept shortcut's launch command to the uninstalled placeholder", async () => {
+    it("leaves each kept shortcut's launch options alone and reports the count", async () => {
+      // The kept shortcuts carry their appIds, installed or not (#2221 D10).
       vi.mocked(backend.getDataInventory).mockResolvedValue(inventory({ installed_roms: 2 }));
       vi.mocked(backend.uninstallAllRoms).mockResolvedValue({
         success: true,
         removed_count: 2,
         errors: [],
-        app_ids: [11, 22],
       });
       const view = await pageOn("rom-files");
 
       fireEvent.click(button(view, "Uninstall all ROM files"));
       await press(button(view, "Delete every downloaded ROM file?"));
 
-      await waitFor(() => {
-        expect(vi.mocked(setLaunchOptionsConfirmed)).toHaveBeenCalledWith(11, "", undefined, expect.any(Function));
-        expect(vi.mocked(setLaunchOptionsConfirmed)).toHaveBeenCalledWith(22, "", undefined, expect.any(Function));
-      });
+      await waitFor(() => expect(view.getByTestId("status-rom-files").textContent).not.toBe("Uninstalling..."));
+      expect(vi.mocked(setLaunchOptionsConfirmed)).not.toHaveBeenCalled();
     });
 
     it("resets no launch options when no kept shortcut is bound", async () => {
@@ -589,7 +611,6 @@ describe("DataManagementPage", () => {
         success: false,
         removed_count: 2,
         errors: [{ rom_id: "9", error: "permission denied" }],
-        app_ids: [],
       });
       const view = await pageOn("rom-files");
 
@@ -904,6 +925,26 @@ describe("DataManagementPage", () => {
       expect(row.textContent).not.toContain("scan");
       expect(row.textContent).not.toContain("—");
       expect(button(view, "Scanning…").disabled).toBe(true);
+    });
+
+    it("puts the throbber beside Scanning… while the Grid images scan runs, and none once it has answered", async () => {
+      let answer: ((result: { success: boolean; candidate_count: number }) => void) | undefined;
+      vi.mocked(backend.cleanupOrphanedGridImages).mockReturnValue(
+        new Promise((resolve) => {
+          answer = resolve;
+        }),
+      );
+      const view = await pageOn("grid-images");
+      expect(throbberIn(button(view, "Scan for orphaned images"))).toBeNull();
+
+      await press(button(view, "Scan for orphaned images"));
+      expect(throbberIn(button(view, "Scanning…"))).not.toBeNull();
+
+      await act(async () => {
+        answer?.({ success: true, candidate_count: 0 });
+        await Promise.resolve();
+      });
+      expect(throbberIn(button(view, "Scan for orphaned images"))).toBeNull();
     });
 
     it("shows a dash and the retry line when the Grid images scan rejects", async () => {
@@ -1791,7 +1832,7 @@ describe("DataManagementPage", () => {
       let release: (() => void) | undefined;
       vi.mocked(backend.uninstallAllRoms).mockReturnValue(
         new Promise((resolve) => {
-          release = () => resolve({ success: true, removed_count: 3, errors: [], app_ids: [] });
+          release = () => resolve({ success: true, removed_count: 3, errors: [] });
         }),
       );
       const view = await pageOn("rom-files");

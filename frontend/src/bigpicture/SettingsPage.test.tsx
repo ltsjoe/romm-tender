@@ -1168,7 +1168,7 @@ describe("SettingsPage", () => {
       });
 
       expect(vi.mocked(backend.connectWithCredentials)).not.toHaveBeenCalled();
-      expect(result).toEqual({ success: false, message: "Enter a valid http:// or https:// server URL" });
+      expect(result).toEqual({ success: false, message: "Enter a valid http(s):// server URL" });
       expect(capturedConnection[capturedConnection.length - 1]?.status).toBe("");
     });
 
@@ -1256,7 +1256,7 @@ describe("SettingsPage", () => {
       });
 
       expect(vi.mocked(backend.connectWithToken)).not.toHaveBeenCalled();
-      expect(result).toEqual({ success: false, message: "Enter a valid http:// or https:// server URL" });
+      expect(result).toEqual({ success: false, message: "Enter a valid http(s):// server URL" });
       expect(capturedConnection[capturedConnection.length - 1]?.status).toBe("");
     });
 
@@ -1343,7 +1343,7 @@ describe("SettingsPage", () => {
       });
 
       expect(vi.mocked(backend.connectWithPairingCode)).not.toHaveBeenCalled();
-      expect(result).toEqual({ success: false, message: "Enter a valid http:// or https:// server URL" });
+      expect(result).toEqual({ success: false, message: "Enter a valid http(s):// server URL" });
       expect(capturedConnection[capturedConnection.length - 1]?.status).toBe("");
     });
 
@@ -1933,6 +1933,29 @@ describe("SettingsPage", () => {
       // answer the first one produced.
       expect(capturedController[capturedController.length - 1]?.applying).toBe(false);
       expect(capturedController[capturedController.length - 1]?.steamInputStatus).toBe("Applied");
+    });
+
+    it("says nothing on the status line while a run is in flight: the button carries the wait", async () => {
+      let release: ((r: { success: boolean; message: string }) => void) | undefined;
+      vi.mocked(backend.applySteamInputSetting).mockReturnValue(
+        new Promise((resolve) => {
+          release = resolve;
+        }),
+      );
+      renderPage();
+      await flushAsync();
+      await act(async () => {
+        capturedController[capturedController.length - 1]?.onApplyMode();
+        await Promise.resolve();
+      });
+      expect(capturedController[capturedController.length - 1]?.applying).toBe(true);
+      expect(capturedController[capturedController.length - 1]?.steamInputStatus).toBe("");
+
+      await act(async () => {
+        release?.({ success: true, message: "Applied to 3 shortcuts" });
+        await Promise.resolve();
+      });
+      expect(capturedController[capturedController.length - 1]?.steamInputStatus).toBe("Applied to 3 shortcuts");
     });
 
     it("re-arms the Apply button after a run that threw", async () => {

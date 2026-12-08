@@ -2,9 +2,10 @@ import { _resetArtworkSlotsForTests, keepArtworkTabOpen } from "../utils/artwork
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import type { MutableRefObject, SetStateAction } from "react";
 import {
-  biosFieldsFromCache,
   openingTab,
+  bindRom,
   bindRomInState,
+  refreshSaveSyncAnswer,
   refreshPanelCoreInfo,
   refreshSlotState,
   takeReadTicket,
@@ -13,11 +14,11 @@ import {
   type RomBinding,
 } from "./panelState";
 import * as backend from "../api/backend";
-import type { BiosAnswer } from "../api/backend";
 import { _resetSharedReadsForTests } from "../api/sharedReads";
 import { refreshCoreInfoInBackground } from "../utils/sectionRefresh";
 import type { CoreInfoFields } from "../utils/playSection";
-import type { CoreInfo, SaveSlotSummary } from "../types";
+import type { CoreInfo, SaveSlotSummary, SaveSyncAvailability } from "../types";
+import { coreInfo as coreInfoFixture } from "../test-utils/coreFixtures";
 
 /** A promise the test resolves by hand, so two reads of the same endpoint can be
  *  made to answer in the opposite order to the one they were issued in. */
@@ -32,7 +33,7 @@ function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
 const flush = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 
 const seqsRef = (): MutableRefObject<PanelReadSeqs> => ({
-  current: { detail: 0, saveStatus: 0, slots: 0, slotTracking: 0, bios: 0 },
+  current: { detail: 0, saveStatus: 0, slots: 0, slotTracking: 0, saveSync: 0, localSaves: 0, bios: 0 },
 });
 
 const slot = (name: string): SaveSlotSummary => ({
@@ -57,6 +58,8 @@ function basePanelState(): PanelState {
     biosReadFailed: false,
     coreInfo: null,
     saveSyncEnabled: true,
+    saveSyncAnswer: null,
+    localSaves: null,
     saveStatus: null,
     conflicts: [],
     error: false,
@@ -134,7 +137,7 @@ describe("bindRomInState", () => {
 // The panel and the play row each read this ROM's core info on every page open,
 // microtasks apart, and neither knows about the other (#1758).
 describe("core info shared with the play row's load", () => {
-  const coreInfo: CoreInfo = {
+  const coreInfo: CoreInfo = coreInfoFixture({
     active_core: "snes9x.so",
     active_core_label: "Snes9x",
     platform_core_label: null,
@@ -144,7 +147,7 @@ describe("core info shared with the play row's load", () => {
     emulator_source: { kind: "retrodeck", starts_games: true },
     platform_system: null,
     emulators: [],
-  };
+  });
 
   beforeEach(() => {
     vi.resetAllMocks();
@@ -216,7 +219,11 @@ describe("refreshSlotState", () => {
 
   it("folds a slot list and a tracking answer into the panel state", async () => {
     vi.mocked(backend.getSaveSlots).mockResolvedValue({ success: true, slots: [slot("main")], active_slot: "main" });
-    vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({ configured: true, active_slot: "main" });
+    vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({
+      configured: true,
+      active_slot: "main",
+      setup_needed: false,
+    });
 
     refreshSlotState(binding, seqsRef());
     await flush();
@@ -233,7 +240,11 @@ describe("refreshSlotState", () => {
     const earlier = deferred<Awaited<ReturnType<typeof backend.getSaveSlots>>>();
     const later = deferred<Awaited<ReturnType<typeof backend.getSaveSlots>>>();
     vi.mocked(backend.getSaveSlots).mockReturnValueOnce(earlier.promise).mockReturnValueOnce(later.promise);
-    vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({ configured: false, active_slot: null });
+    vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({
+      configured: false,
+      active_slot: null,
+      setup_needed: true,
+    });
     const seqs = seqsRef();
 
     refreshSlotState(binding, seqs);
@@ -258,9 +269,9 @@ describe("refreshSlotState", () => {
     refreshSlotState(binding, seqs);
     refreshSlotState(binding, seqs);
 
-    later.resolve({ configured: false, active_slot: null });
+    later.resolve({ configured: false, active_slot: null, setup_needed: true });
     await flush();
-    earlier.resolve({ configured: true, active_slot: "main" });
+    earlier.resolve({ configured: true, active_slot: "main", setup_needed: false });
     await flush();
 
     // The wizard-vs-tab gate: the earlier "configured" answer would put the
@@ -279,10 +290,81 @@ describe("refreshSlotState", () => {
 
     refreshSlotState(binding, seqs);
     takeReadTicket(seqs, "slots");
-    tracking.resolve({ configured: true, active_slot: "main" });
+    tracking.resolve({ configured: true, active_slot: "main", setup_needed: false });
     await flush();
 
     expect(state.slotConfirmed).toBe(true);
+  });
+});
+
+describe("refreshSaveSyncAnswer (#2149)", () => {
+  const SYNCS: SaveSyncAvailability = {
+    available: true,
+    installed: true,
+    established: true,
+    emulator_label: "mGBA",
+  };
+  const REFUSED: SaveSyncAvailability = { ...SYNCS, available: false, reason: "save_shape_unsupported", message: "m" };
+
+  beforeEach(() => {
+    vi.resetAllMocks();
+  });
+
+  it("folds nothing once the panel has been re-bound to another rom", async () => {
+    const read = deferred<SaveSyncAvailability>();
+    vi.mocked(backend.getSaveSyncAvailability).mockReturnValue(read.promise);
+    const romIdRef: MutableRefObject<number | null> = { current: 7 };
+    const setter = vi.fn();
+
+    const pending = refreshSaveSyncAnswer(
+      bindRom(7, romIdRef, () => false, setter),
+      seqsRef(),
+    );
+    romIdRef.current = 8;
+    read.resolve(REFUSED);
+    await pending;
+
+    expect(backend.getSaveSyncAvailability).toHaveBeenCalledWith(7);
+    expect(setter).not.toHaveBeenCalled();
+  });
+
+  it("keeps the newer read's answer when the earlier read answers last", async () => {
+    const earlier = deferred<SaveSyncAvailability>();
+    const later = deferred<SaveSyncAvailability>();
+    vi.mocked(backend.getSaveSyncAvailability).mockReturnValueOnce(earlier.promise).mockReturnValueOnce(later.promise);
+    let state = basePanelState();
+    const binding: RomBinding = {
+      romId: 7,
+      write: (update) => {
+        state = typeof update === "function" ? update(state) : update;
+      },
+    };
+    const seqs = seqsRef();
+
+    const first = refreshSaveSyncAnswer(binding, seqs);
+    const second = refreshSaveSyncAnswer(binding, seqs);
+    later.resolve(SYNCS);
+    await second;
+    earlier.resolve(REFUSED);
+    await first;
+
+    expect(state.saveSyncAnswer).toEqual(SYNCS);
+  });
+
+  it("holds no answer where the read fails, rather than the one from before", async () => {
+    vi.mocked(backend.getSaveSyncAvailability).mockRejectedValue(new Error("down"));
+    let state: PanelState = { ...basePanelState(), saveSyncAnswer: REFUSED };
+    const binding: RomBinding = {
+      romId: 7,
+      write: (update) => {
+        state = typeof update === "function" ? update(state) : update;
+      },
+    };
+
+    await refreshSaveSyncAnswer(binding, seqsRef());
+
+    expect(state.saveSyncAnswer).toBeNull();
+    expect(backend.debugLog).toHaveBeenCalledWith(expect.stringContaining("save sync answer error"));
   });
 });
 
@@ -296,38 +378,5 @@ describe("openingTab (#2381 device test)", () => {
     keepArtworkTabOpen(5000, "logo");
     expect(openingTab(5000)).toBe("artwork");
     expect(openingTab(6000)).toBe("info");
-  });
-});
-
-describe("biosFieldsFromCache", () => {
-  it("keeps what an answer nothing could establish carries for the tab's buttons and selector", () => {
-    const tabs = [{ emulator: "n64_libretro.so", label: "Mupen64", launching: true, requirements_met: null }];
-    const fields = biosFieldsFromCache({
-      bios_status: {
-        needs_bios: false,
-        bios_status_unknown: true,
-        files: [],
-        platform_slug: "n64",
-        deletable_count: 2,
-        server_offline: false,
-        emulator_tabs: tabs,
-      } as unknown as NonNullable<BiosAnswer["bios_status"]>,
-      bios_level: "unknown",
-      bios_label: "Unknown",
-      bios_status_unknown: true,
-    });
-
-    expect(fields?.biosLevel).toBe("unknown");
-    expect(fields?.biosStatus).toMatchObject({
-      needs_bios: false,
-      bios_status_unknown: true,
-      files: [],
-      deletable_count: 2,
-      emulator_tabs: tabs,
-    });
-  });
-
-  it("is no answer where the flag comes without a level", () => {
-    expect(biosFieldsFromCache({ bios_status: null, bios_level: null, bios_status_unknown: true })).toBeNull();
   });
 });

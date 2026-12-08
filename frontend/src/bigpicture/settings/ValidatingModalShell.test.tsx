@@ -191,10 +191,10 @@ describe("ValidatingModalShell", () => {
     expect(() => fireEvent.click(getByText("Cancel"))).not.toThrow();
   });
 
-  it("asks for horizontal traversal across the two footer buttons", () => {
-    // The buttons sit side by side, and a plain container answers to up/down —
-    // which is what this footer did on the device until it became a Focusable.
-    // Every modal using this shell inherits the answer, so it is pinned here.
+  it("lays the two footer buttons out as a row", () => {
+    // Every modal built on this shell inherits the footer's direction, so it is
+    // pinned here; happy-dom has no nav tree, so the value is what a test can
+    // read (docs/architecture/qam-panel.md, "Focus groups").
     const { getByTestId } = render(
       <ValidatingModalShell
         title="My Title"
@@ -207,7 +207,7 @@ describe("ValidatingModalShell", () => {
         {child()}
       </ValidatingModalShell>,
     );
-    expect(getByTestId("shell-footer").getAttribute("data-flow-children")).toBe("horizontal");
+    expect(getByTestId("shell-footer").getAttribute("data-flow-children")).toBe("row");
   });
   describe("Steam's own OK (Enter in a field, R2)", () => {
     const shell = (props: { submitDisabled?: boolean; dialogOKSubmits?: boolean }) => {
@@ -258,5 +258,26 @@ describe("ValidatingModalShell", () => {
       await vi.waitFor(() => expect(closeModal).toHaveBeenCalledTimes(1));
       expect(onSubmit).not.toHaveBeenCalled();
     });
+  });
+
+  it("puts the throbber beside the submit label while the submit is in flight, and nowhere else", () => {
+    const shell = (submitting: boolean) => (
+      <ValidatingModalShell
+        title="My Title"
+        error={null}
+        errorTestId="shell-error"
+        submitLabel={submitting ? "Saving…" : "Save"}
+        submitting={submitting}
+        submitDisabled={submitting}
+        onSubmit={vi.fn()}
+      >
+        {child()}
+      </ValidatingModalShell>
+    );
+    const { getByText, getAllByTestId, queryByTestId, rerender } = render(shell(true));
+    expect(getAllByTestId("spinner")).toHaveLength(1);
+    expect(getByText("Saving…").querySelector('[data-testid="spinner"]')).not.toBeNull();
+    rerender(shell(false));
+    expect(queryByTestId("spinner")).toBeNull();
   });
 });

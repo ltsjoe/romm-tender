@@ -29,10 +29,6 @@ import { hasAnySaveConflict } from "../utils/saveStatus";
 import {
   getCachedGameDetail,
   invalidateCachedGameDetail,
-  isTargetOccupied,
-  cancelDownload,
-  pauseDownload,
-  resumeDownload,
   getDownloadQueue,
   forgetDownload,
   debugLog,
@@ -41,6 +37,7 @@ import {
 import { executeRomUninstall } from "../utils/romUninstall";
 import { activateRunningApp, executeStopRunningGame } from "../utils/runningGame";
 import {
+  READY_FLASH_MS,
   formatProgress,
   getDownloadFillGradient,
   getDownloadPulseColor,
@@ -52,7 +49,11 @@ import { scrollToTop } from "../utils/scrollHelpers";
 import { getEventTarget } from "../utils/events";
 import { handleButtonDownloadFailure } from "../utils/downloadFailure";
 import { runDownloadWithAdoption } from "../utils/adoptFlow";
-import { RESUME_TARGET_OCCUPIED_TOAST } from "../utils/adoptWording";
+import { logFailure } from "../utils/backendLog";
+import { executeDownloadResume } from "../utils/downloadResume";
+import { executeDownloadCancel, executeDownloadPause } from "../utils/downloadPauseCancel";
+import { isDownloadUnderWay } from "../utils/downloadStore";
+import { downloadAnswers, downloadTakesNoPress } from "../utils/downloadPress";
 import {
   DOWNLOAD_AGAIN_LABEL,
   FILE_MISSING_LABEL,
@@ -73,7 +74,8 @@ import { handleConflicts } from "../shared/SyncConflictModal";
 import { gamepadLaunchPrompts } from "../shared/launchPrompts";
 import { showStopGameModal } from "./StopGameModal";
 import { showForgetDownloadModal } from "./ForgetDownloadModal";
-import { reloadGameDetail } from "../utils/gameDetailStore";
+import { recheckStart, reloadGameDetail } from "../utils/gameDetailStore";
+import { startFailedSentence } from "../utils/gameLaunch";
 import { markLaunchSkipped } from "../utils/launchGate";
 import { ensureTrackingConfiguredBigPicture, makeLaunchGateOps } from "../utils/launchGateOps";
 import { runGateLoop } from "../utils/launchVerdict";
@@ -85,15 +87,14 @@ import type {
   UninstallProgressEvent,
 } from "../types";
 import { detach } from "../utils/detach";
-import { setLaunchOptionsConfirmed } from "../utils/steamShortcuts";
 import {
   capturePruneLeaseAdmission,
   isPruneLeaseAdmissionCurrent,
   usePruneLeaseOwner,
-  withPruneLease,
   type PruneLeaseAdmission,
 } from "../utils/pruneLease";
-import { reconfirmLaunchOptions } from "../utils/launchOptionsReconcile";
+import { prepareStart, UNKNOWN_GAME_START } from "../utils/launchOptionsReconcile";
+import { Throbber, ThrobberLabel } from "../shared/Throbber";
 
 type PlayButtonState =
   | "loading"
@@ -126,12 +127,21 @@ interface DownloadProgress {
 
 interface CustomPlayButtonProps {
   appId: number;
+  /** Why the game's emulator cannot start it, as the page says it under the row;
+   *  Play is then disabled (#2195 D7, D21). Absent or `null`: nothing stands in its way. */
+  emulatorRefusal?: string | null;
+  /** Whether the page's check of whether the game can start is still running; Play is then grey, disabled and
+   *  spins (#2195 D32). Absent: the check is not the page's to wait for. */
+  startChecking?: boolean;
+  /** Whether that check itself went wrong (#2195 D33): Play is grey but can be pressed, and a press asks again before
+   *  it starts, saying in a notification what stands in the way, or what went wrong with the start. */
+  startCheckFailed?: boolean;
 }
 
 // S3776 is raised on the declaration line, so its NOSONAR must stay there. prettier-ignore stops
 // Prettier from relocating the trailing comment into the body (which would break the suppression).
 // prettier-ignore
-export const CustomPlayButton: FC<CustomPlayButtonProps> = ({ appId }) => { // NOSONAR(typescript:S3776) — remaining cc is the per-state render branching (download/dl_complete/uninstalling/launching/checking/syncing/conflict/play each return a distinct button shape); the gate chain now lives in runLaunchGate, not here.
+export const CustomPlayButton: FC<CustomPlayButtonProps> = ({ appId, emulatorRefusal = null, startChecking = false, startCheckFailed = false }) => { // NOSONAR(typescript:S3776) — remaining cc is the per-state render branching (download/dl_complete/uninstalling/launching/checking/syncing/conflict/play each return a distinct button shape); the gate chain now lives in runLaunchGate, not here.
   const leaseOwner = `custom-play-button:${appId}`;
   const [state, setState] = useState<PlayButtonState>("loading");
   const [romId, setRomId] = useState<number | null>(null);
@@ -173,6 +183,12 @@ export const CustomPlayButton: FC<CustomPlayButtonProps> = ({ appId }) => { // N
   const romIdRef = useRef<number | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const transitionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const downloadShown = state === "download" && actionPending && dlProgress !== null;
+  // For an answer that lands after a render.
+  const downloadShownRef = useRef(false);
+  useEffect(() => {
+    downloadShownRef.current = downloadShown;
+  });
 
   /**
    * Enter the download state, restating what the backend found on disk for this
@@ -217,7 +233,8 @@ export const CustomPlayButton: FC<CustomPlayButtonProps> = ({ appId }) => { // N
       setRomId(rid);
       romIdRef.current = rid;
       if (cached.rom_name) setRomName(cached.rom_name);
-      setNoFileOnRomm(cached.has_file_on_disk === false);
+      const answers = downloadAnswers(cached);
+      setNoFileOnRomm(answers.noFileOnRomm);
       setMissingPath(cached.installed && cached.file_missing_at ? cached.file_missing_at : null);
       if (cached.installed && cached.file_missing_at) {
         setDlProgress(null);
@@ -231,7 +248,7 @@ export const CustomPlayButton: FC<CustomPlayButtonProps> = ({ appId }) => { // N
         // previous ROM's answer says nothing about this one's location.
         setDlProgress(null);
         setActionPending(false);
-        enterDownloadState(cached.target_path_occupied === true, cached.adoption_candidate_present === true);
+        enterDownloadState(answers.targetOccupied, answers.candidatePresent);
       }
     },
     [appId],
@@ -255,25 +272,19 @@ export const CustomPlayButton: FC<CustomPlayButtonProps> = ({ appId }) => { // N
     };
   }, []);
 
-  // Rehydrate an in-flight or paused download on remount. The cached detail
-  // only knows installed-or-not, so without this a paused (or still-running)
-  // download shows a plain "Download" button — and a click would `start_download`
-  // → truncate the partial .tmp → restart from 0, discarding the paused progress
-  // the user expected to resume. Seed from the live queue so the Pause/Resume
-  // state survives navigating away and back (#1124).
-  const rehydrateInflightDownload = async (rid: number): Promise<void> => {
+  // Rehydrate an in-flight or paused download: nothing in the cached detail
+  // says a download is under way, so without this a paused one shows a plain
+  // "Download" button, whose press calls `start_download` rather than resuming
+  // it. Seeding from the live queue keeps Pause/Resume across navigating away
+  // and back.
+  // The button stays mounted when the page moves to another game, so a read that
+  // answers after its init was cleaned up is dropped: it may be the old game's.
+  const rehydrateInflightDownload = async (rid: number, stale: () => boolean): Promise<void> => {
     try {
       const queue = await getDownloadQueue();
-      // No post-await `cancelled` guard needed: React 18 no-ops a setState on an
-      // unmounted component, and a remount keeps its own state.
+      if (stale()) return;
       const entry = queue.downloads.find((d) => d.rom_id === rid);
-      if (
-        entry &&
-        (entry.status === "downloading" ||
-          entry.status === "queued" ||
-          entry.status === "paused" ||
-          entry.status === "extracting")
-      ) {
+      if (isDownloadUnderWay(entry)) {
         setActionPending(true);
         setDlProgress({
           bytesDownloaded: entry.bytes_downloaded,
@@ -307,7 +318,8 @@ export const CustomPlayButton: FC<CustomPlayButtonProps> = ({ appId }) => { // N
         setRomId(rid);
         romIdRef.current = rid;
         if (cached.rom_name) setRomName(cached.rom_name);
-        setNoFileOnRomm(cached.has_file_on_disk === false);
+        const answers = downloadAnswers(cached);
+        setNoFileOnRomm(answers.noFileOnRomm);
 
         // Seed the running overlay from the live session/running-app state so a
         // button mounted mid-session (or after a reload-adoption) shows Resume
@@ -318,7 +330,7 @@ export const CustomPlayButton: FC<CustomPlayButtonProps> = ({ appId }) => { // N
           detach(debugLog(`CustomPlayButton: -> file missing`));
           setMissingPath(cached.file_missing_at);
           enterDownloadState();
-          await rehydrateInflightDownload(rid);
+          await rehydrateInflightDownload(rid, () => cancelled);
         } else if (cached.installed) {
           // Check for conflicts from cached save status
           const hasConflict = hasAnySaveConflict(cached.save_status);
@@ -338,8 +350,8 @@ export const CustomPlayButton: FC<CustomPlayButtonProps> = ({ appId }) => { // N
           }
         } else {
           detach(debugLog(`CustomPlayButton: -> download`));
-          enterDownloadState(cached.target_path_occupied === true, cached.adoption_candidate_present === true);
-          await rehydrateInflightDownload(rid);
+          enterDownloadState(answers.targetOccupied, answers.candidatePresent);
+          await rehydrateInflightDownload(rid, () => cancelled);
         }
       } catch (e) {
         logError(`CustomPlayButton init error: ${e}`);
@@ -409,7 +421,7 @@ export const CustomPlayButton: FC<CustomPlayButtonProps> = ({ appId }) => { // N
           const announced = lastAnnouncedState;
           lastAnnouncedState = null;
           setState(announced !== null && announced.romId === romIdRef.current ? announced.state : "play");
-        }, 1100);
+        }, READY_FLASH_MS);
       },
     );
 
@@ -489,7 +501,7 @@ export const CustomPlayButton: FC<CustomPlayButtonProps> = ({ appId }) => { // N
         // resting state is Download on success, and on a failed removal
         // `handleUninstall` restores the state it captured at the press.
         if (prev === "uninstall_pending" || prev === "uninstalling") return prev;
-        // The download flash holds the button for its own 1100ms and applies
+        // The download flash holds the button for its own READY_FLASH_MS and applies
         // `announced` from `lastAnnouncedState` when it ends.
         if (prev === "dl_complete") return prev;
         if (prev === "checking" || prev === "syncing" || prev === "launching" || prev === "download") return prev;
@@ -556,14 +568,15 @@ export const CustomPlayButton: FC<CustomPlayButtonProps> = ({ appId }) => { // N
   // the global watcher and gate a start this button has already handled — run
   // the funnel for, or found to need none (the double-gate fix C1).
   //
-  // `skipReconfirm` is for a start after a check that got no answer in time:
-  // the re-confirm asks the same backend, and its timeout would stop the start
-  // the user just chose. The watcher's first-contact fallback starts the same
-  // way, without it.
+  // A start is prepared first: the backend hands the resolver's command to the
+  // launcher for this start, and without that hand-over nothing starts, so a
+  // preparation that does not come about refuses the start with its sentence
+  // (#2221 D15, D19). Bringing a running game to the front starts nothing and
+  // prepares nothing (`prepare: false`).
   const dispatchLaunch = async (
     gameId: string,
     admission: PruneLeaseAdmission,
-    { skipReconfirm = false }: { skipReconfirm?: boolean } = {},
+    { prepare = true }: { prepare?: boolean } = {},
   ) => {
     if (!isPruneLeaseAdmissionCurrent(admission)) {
       // A start this panel no longer answers for; the press it came from must
@@ -572,13 +585,11 @@ export const CustomPlayButton: FC<CustomPlayButtonProps> = ({ appId }) => { // N
       return;
     }
     setState("launching");
-    // Heal any mid-session launch_options drift on this shortcut before launch
-    // (#1150) via the shared bounded-race re-confirm. Ordinary I/O failures stay
-    // best-effort; timeout or the button's unmount cancels this launch.
-    if (romId && !skipReconfirm) {
-      const reconfirm = await reconfirmLaunchOptions(romId, appId, "CustomPlayButton", admission);
-      if (reconfirm.status === "cancelled") return;
-      if (reconfirm.status === "timeout") {
+    if (prepare && romId) {
+      const prepared = await prepareStart(romId, appId, "CustomPlayButton", admission);
+      if (prepared.status === "cancelled") return;
+      if (prepared.status === "refused") {
+        showToast(prepared.sentence);
         setState("play");
         return;
       }
@@ -601,9 +612,10 @@ export const CustomPlayButton: FC<CustomPlayButtonProps> = ({ appId }) => { // N
     const admission = capturePruneLeaseAdmission(leaseOwner);
     detach(debugLog(`CustomPlayButton: handlePlay appId=${appId} gameId=${gameId}`));
 
-    // Non-RomM / unresolved ROM — nothing to gate, launch straight through.
+    // A shortcut Tender places no game for: no start can be handed over for it,
+    // so nothing starts (#2221 D19).
     if (!romId) {
-      await dispatchLaunch(gameId, admission);
+      showToast(UNKNOWN_GAME_START);
       return;
     }
 
@@ -620,18 +632,27 @@ export const CustomPlayButton: FC<CustomPlayButtonProps> = ({ appId }) => { // N
       detach(
         debugLog(`CustomPlayButton: appId=${appId} already running — skipping pre-launch sync [${running.diagnostics}]`),
       );
-      await dispatchLaunch(gameId, admission);
+      await dispatchLaunch(gameId, admission, { prepare: false });
       return;
     }
     detach(debugLog(`CustomPlayButton: appId=${appId} not running — running the launch gate [${running.diagnostics}]`));
 
-    // The press shows "checking" until the verdict is acted on, and the pre-launch
-    // sync flips it to "syncing"; an unexpected throw while acting on the verdict
-    // (from a prompt's modal helper or launch dispatch) would otherwise leave the
-    // button frozen there. The watcher never traps the user's game (bare relaunch);
-    // the Play-button equivalent is to reset the button to "play".
+    // An unexpected throw while acting on the verdict (from a prompt's modal
+    // helper or launch dispatch) would otherwise leave the button on its
+    // throbber, so the button is reset to "play".
     setState("checking");
     try {
+      // The page could not tell whether the game can start, so the press asks
+      // again. Its answer is the page's check succeeding: the page shows it, and
+      // what stands in the way is said and the start goes no further.
+      if (startCheckFailed) {
+        const refusal = await recheckStart(appId, romId);
+        if (refusal !== null) {
+          showToast(refusal);
+          setState("play");
+          return;
+        }
+      }
       const ops = makeLaunchGateOps(romId, {
         tag: "CustomPlayButton",
         toastSyncResult: true,
@@ -639,13 +660,14 @@ export const CustomPlayButton: FC<CustomPlayButtonProps> = ({ appId }) => { // N
         ensureTrackingConfigured: () => ensureTrackingConfiguredBigPicture(romId),
         confirmCoreChange: gamepadLaunchPrompts.confirmCoreChange,
         confirmUncheckedStartingSource: gamepadLaunchPrompts.confirmUncheckedSource,
+        askSyncWait: gamepadLaunchPrompts.askSyncWait,
       });
       // `dispatchLaunch` marks the skip-set, so no launch from here is gated
       // again by the watcher. A migration block needs no message: the page
       // already shows it.
       await runGateLoop(appId, romId, ops, {
         prompts: gamepadLaunchPrompts,
-        launch: (options) => dispatchLaunch(gameId, admission, options),
+        launch: () => dispatchLaunch(gameId, admission),
         onDeclined: () => setState("play"),
         onMigrationBlocked: () => setState("play"),
         onConflictCancelled: () => setState("conflict"),
@@ -654,7 +676,8 @@ export const CustomPlayButton: FC<CustomPlayButtonProps> = ({ appId }) => { // N
         onRetry: () => setState("checking"),
       });
     } catch (e) {
-      detach(debugLog(`CustomPlayButton: handlePlay unexpected error — resetting to play: ${e}`));
+      logError(`CustomPlayButton: Play's launch check of romId=${romId} threw — resetting to play: ${e}`);
+      if (startCheckFailed) showToast(startFailedSentence(e));
       setState("play");
     }
   };
@@ -702,11 +725,10 @@ export const CustomPlayButton: FC<CustomPlayButtonProps> = ({ appId }) => { // N
 
   // Stop the running game. Steam's overlay ends it in Gaming Mode, but in
   // Desktop Mode that overlay does not open over a Flatpak game, so this is the
-  // way out there. The backend owns the kill — it resolves the flatpak
-  // instance's host processes and runs a single-stop-request → grace → force
-  // ladder (`services/game_process.py`). The `romId` is what tells it WHICH instance:
-  // RetroDECK can have several live at once (a second game, ES-DE opened on its
-  // own), and only the one running this ROM may be signalled.
+  // way out there. The backend owns the kill — it finds the processes Steam
+  // started for the shortcut and runs a single-stop-request → grace → force
+  // ladder (`services/game_process.py`). The `romId` is what tells it WHICH game:
+  // several can run at once, and only this one may be signalled.
   const handleStopGame = async () => {
     await executeStopRunningGame({
       appId,
@@ -727,7 +749,7 @@ export const CustomPlayButton: FC<CustomPlayButtonProps> = ({ appId }) => { // N
     showContextMenu(
       <Menu label="Game Actions">
         <MenuItem key="stop" tone="destructive" disabled={stopPending} onClick={() => detach(handleStopGame())}>
-          {stopPending ? "Stopping..." : "Stop Game"}
+          <ThrobberLabel busy={stopPending}>{stopPending ? "Stopping..." : "Stop Game"}</ThrobberLabel>
         </MenuItem>
       </Menu>,
       getEventTarget(e),
@@ -743,11 +765,11 @@ export const CustomPlayButton: FC<CustomPlayButtonProps> = ({ appId }) => { // N
 
   const handleDownload = async () => {
     if (!romId || actionPending) return;
+    const rid = romId;
     await runDownloadWithAdoption({
-      romId,
+      romId: rid,
       romName,
       pageSawCandidate: candidatePresent,
-      leaseOwner,
       logContext: "CustomPlayButton",
       dialogs: {
         showExisting: showAdoptExistingModal,
@@ -762,72 +784,43 @@ export const CustomPlayButton: FC<CustomPlayButtonProps> = ({ appId }) => { // N
         setCandidatePresent,
         onAdopted: () => setState("play"),
       },
-    });
+    }).catch((e: unknown) => logFailure("CustomPlayButton", "run the download press for", rid, e));
   };
 
-  // Cancel an in-flight download. Fire-and-forget: the backend emits a
-  // cancelled download_progress frame that the progress listener reacts to
-  // (resets to "download"). The inline .catch keeps the click non-throwing.
   const handleCancelDownload = () => {
     if (romId == null) return;
-    detach(cancelDownload(romId).catch(() => {}));
+    const rid = romId;
+    detach(
+      executeDownloadCancel(rid, "CustomPlayButton", () => {
+        if (rid !== romIdRef.current || !downloadShownRef.current) return;
+        setActionPending(false);
+        setDlProgress(null);
+      }),
+    );
   };
 
-  // Pause an in-flight (resumable) download. Fire-and-forget: the backend
-  // freezes the transfer and emits a "paused" download_progress frame the
-  // listener reacts to (sets dlProgress.paused). .catch keeps the click safe.
   const handlePause = () => {
     if (romId == null) return;
-    detach(pauseDownload(romId).catch(() => {}));
+    detach(executeDownloadPause(romId, "CustomPlayButton"));
   };
 
-  // Resume a paused download. The success path is fire-and-forget — the backend
-  // re-begins the transfer from the partial .tmp and emits "downloading" frames
-  // the listener reacts to (clears the paused flag). A REFUSAL has to be said out
-  // loud: a resume can be turned down (content appeared at the game's location
-  // while it sat paused, or a version switch stranded this target), and a silent
-  // refusal leaves the user pressing a button that does nothing, with Cancel —
-  // which discards the transferred bytes — as their only way out.
+  // Resume a paused download; `executeDownloadResume` says why when it is refused.
   const handleResume = () => {
     if (romId == null) return;
-    detach(
-      resumeDownload(romId)
-        .then((result) => {
-          if (result.success) return;
-          showToast(
-            isTargetOccupied(result)
-              ? RESUME_TARGET_OCCUPIED_TOAST
-              : result.message || "Couldn't resume the download",
-          );
-        })
-        .catch(() => showToast("Couldn't resume the download — is RomM server running?")),
-    );
+    detach(executeDownloadResume(romId, "CustomPlayButton"));
   };
 
   /**
    * Run a forget of this ROM's install record and, once the backend has answered
-   * success, reset the shortcut's launch command under the removal's lease and
-   * announce the ROM as not installed — the reset `executeRomUninstall` makes after
-   * an uninstall, for the reason given there.
+   * success, announce the ROM as not installed, as `executeRomUninstall` does
+   * after an uninstall.
    */
-  const removeInstallRecord = async <R extends { success: boolean; prune_lease_token?: string }>(
+  const removeInstallRecord = async <R extends { success: boolean }>(
     rid: number,
     remove: () => Promise<R>,
-    context: string,
   ): Promise<R> => {
-    const admission = capturePruneLeaseAdmission(leaseOwner);
     const result = await remove();
     if (result.success) {
-      await withPruneLease(
-        result.prune_lease_token,
-        context,
-        async (signal) => {
-          if (signal.aborted) return;
-          await setLaunchOptionsConfirmed(appId, "").catch(() => false);
-        },
-        leaseOwner,
-        admission,
-      );
       globalThis.dispatchEvent(new CustomEvent("romm_rom_uninstalled", { detail: { rom_id: rid } }));
     }
     return result;
@@ -844,13 +837,7 @@ export const CustomPlayButton: FC<CustomPlayButtonProps> = ({ appId }) => { // N
     setState("uninstall_pending");
     detach(debugLog(`CustomPlayButton: uninstalling romId=${romId}`));
     try {
-      const removed = await executeRomUninstall({
-        romId,
-        appId,
-        romName,
-        leaseOwner,
-        tag: "CustomPlayButton",
-      });
+      const removed = await executeRomUninstall({ romId, romName, leaseOwner, tag: "CustomPlayButton" });
       if (removed) {
         // Dark pulse transition before showing Download button
         setState("uninstalling");
@@ -877,7 +864,7 @@ export const CustomPlayButton: FC<CustomPlayButtonProps> = ({ appId }) => { // N
     forgetPendingRef.current = true;
     setForgetPending(true);
     try {
-      const result = await removeInstallRecord(rid, () => forgetDownload(rid), "Forget download");
+      const result = await removeInstallRecord(rid, () => forgetDownload(rid));
       showToast(result.success ? downloadForgottenToast(romName) : forgetRefusedToast(result));
       if (!result.success && result.reason === "file_present") {
         // The file is back, so the page leaves the missing state now rather
@@ -1078,9 +1065,12 @@ export const CustomPlayButton: FC<CustomPlayButtonProps> = ({ appId }) => { // N
   // Running overlay (#1313) — top precedence over install/conflict/download. The
   // green Resume button brings the live session to front via `handleResumeGame`;
   // a chevron beside it opens the Stop Game action, which confirms and then has
-  // the backend terminate the emulator. No Uninstall entry here — uninstalling a
-  // running game is a footgun. On a stranded panel the chevron goes: Stop Game is
-  // its only entry, and it could only say that it cannot stop the game.
+  // the backend terminate the emulator. While that stop is in flight the chevron
+  // is not disabled, unlike extraction's: its menu must still open on the item
+  // that says the stop is under way (docs/architecture/qam-panel.md, "Waiting").
+  // No Uninstall entry here — uninstalling a running game is a footgun. On a
+  // stranded panel the chevron goes: Stop Game is its only entry, and it could
+  // only say that it cannot stop the game.
   if (isRunning) {
     return (
       <Focusable
@@ -1118,15 +1108,19 @@ export const CustomPlayButton: FC<CustomPlayButtonProps> = ({ appId }) => { // N
             }}
             onClick={(e: MouseEvent) => showRunningActionsMenu(e)}
           >
-            <svg width="12" height="8" viewBox="0 0 12 8" fill="none" xmlns="http://www.w3.org/2000/svg">
-              <path
-                d="M1 1.5L6 6.5L11 1.5"
-                stroke="currentColor"
-                strokeWidth="2"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
-            </svg>
+            {stopPending ? (
+              <Throbber size="22px" />
+            ) : (
+              <svg width="12" height="8" viewBox="0 0 12 8" fill="none" xmlns="http://www.w3.org/2000/svg">
+                <path
+                  d="M1 1.5L6 6.5L11 1.5"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+            )}
           </DialogButton>
         )}
       </Focusable>
@@ -1148,30 +1142,29 @@ export const CustomPlayButton: FC<CustomPlayButtonProps> = ({ appId }) => { // N
 
   if (state === "download") {
     const t = dlProgress && dlProgress.totalBytes > 0 ? dlProgress.bytesDownloaded / dlProgress.totalBytes : 0;
-    const downloading = actionPending && dlProgress;
-    const paused = downloading ? dlProgress.paused : false;
-    const resumable = downloading ? dlProgress.resumable : false;
+    const paused = downloadShown ? dlProgress.paused : false;
+    const resumable = downloadShown ? dlProgress.resumable : false;
     // Post-transfer ZIP unpack for a multi-file ROM — bytes climb 0→100 again
     // over the uncompressed total. Not cancellable: the right-side action is a
     // disabled throbber rather than the cancel X / Pause-Resume chevron.
-    const extracting = downloading ? dlProgress.extracting : false;
+    const extracting = downloadShown ? dlProgress.extracting : false;
 
     // Fill color shifts from blue to green as download progresses. Extraction
     // begins right after the transfer hit 100% green, so it keeps the solid
     // green fill for visual continuity.
-    const fillColor = getDownloadFillGradient(t, { extracting, downloading: Boolean(downloading) });
+    const fillColor = getDownloadFillGradient(t, { extracting, downloading: downloadShown });
 
     // Pulse color shifts from blue to green with progress; a paused download
     // freezes to a dim amber so the whole group reads as "halted, not running".
     // Extraction holds the green pulse — it just finished the transfer.
-    const pulseColor = getDownloadPulseColor(t, { paused, extracting, downloading: Boolean(downloading) });
+    const pulseColor = getDownloadPulseColor(t, { paused, extracting, downloading: downloadShown });
 
     let dlLabel: string;
     if (extracting) {
       dlLabel = `Extracting… ${Math.round(t * 100)}%`;
     } else if (paused) {
       dlLabel = "Paused";
-    } else if (downloading) {
+    } else if (downloadShown) {
       dlLabel = formatProgress(dlProgress.bytesDownloaded, dlProgress.totalBytes);
     } else if (actionPending) {
       dlLabel = "Starting...";
@@ -1202,44 +1195,42 @@ export const CustomPlayButton: FC<CustomPlayButtonProps> = ({ appId }) => { // N
 
     // Unfilled portion: darker shade of the current fill color. Extraction
     // keeps a dim green base (the transfer just completed green).
-    const baseBg = getDownloadBaseBackground(t, { isOffline, extracting, downloading: Boolean(downloading) });
+    const baseBg = getDownloadBaseBackground(t, { isOffline, extracting, downloading: downloadShown });
 
     // While a download is actively running, the main button shares the row
     // with a right-side action section (the cancel X or a Pause/Resume
     // dropdown). Square off its right edge so it butts cleanly against that
-    // section; idle/starting keeps the full pill radius. The pulse animation
+    // section; idle/starting keeps its 2px radius on every corner. The pulse animation
     // lives on the container (romm-dl-active-group) so it spans the whole
     // control — button + action — as one cohesive pulsing group.
-    // Only the idle Download action is blocked: a vanished bound ROM cannot be
-    // fetched, so offering it can only produce the not_found toast. The button
-    // stays visible rather than disappearing, matching how the picker shows a
-    // vanished version dimmed instead of hiding it. An in-flight download keeps
-    // its controls — that is a different action and out of scope.
-    const downloadBlockedByVanished = boundVanished && !downloading && !paused && !extracting;
-    // Nothing to download either: RomM holds no file for the ROM. An in-flight
-    // download keeps its controls, for the same reason as above.
-    const downloadBlockedByNoFile = noFileOnRomm && !downloading && !paused && !extracting;
+    // A vanished bound ROM cannot be fetched, so offering it can only produce
+    // the not_found toast, and a ROM RomM holds no file for has nothing to
+    // download. The button stays visible rather than disappearing, matching how
+    // the picker shows a vanished version dimmed instead of hiding it. A download
+    // in flight keeps its cancel and pause, which are presses of their own.
+    const downloadRefused = (pending: boolean) =>
+      downloadTakesNoPress({ offline: isOffline, pending, boundVanished, noFileOnRomm });
     const downloadBtn = (
       <DialogButton
         // romm-btn-download-idle carries the blue hover/focus highlight, which is
         // only correct for the idle/starting button (blue base). The active button
         // (downloading/paused/extracting) omits it so its dark baseBg + green fill
         // aren't repainted blue when focused — the rehydrated-paused device bug.
-        className={[appActionButtonClasses?.PlayButton, "romm-btn-download", !downloading && "romm-btn-download-idle"]
+        className={[appActionButtonClasses?.PlayButton, "romm-btn-download", !downloadShown && "romm-btn-download-idle"]
           .filter(Boolean)
           .join(" ")}
         style={{
           ...mainBtnStyle,
-          borderRadius: downloading ? "2px 0 0 2px" : "2px",
+          borderRadius: downloadShown ? "2px 0 0 2px" : "2px",
           background: baseBg,
         }}
         onClick={() => {
           detach(handleDownload());
         }}
-        disabled={actionPending || isOffline || downloadBlockedByVanished || downloadBlockedByNoFile}
+        disabled={downloadRefused(actionPending)}
       >
         {/* Progress fill bar — kept at its frozen width while paused. */}
-        {downloading && (
+        {downloadShown && (
           <div
             className="romm-dl-fill"
             style={{
@@ -1248,11 +1239,13 @@ export const CustomPlayButton: FC<CustomPlayButtonProps> = ({ appId }) => { // N
             }}
           />
         )}
-        <span className="romm-dl-label">{dlLabel}</span>
+        <span className="romm-dl-label">
+          <ThrobberLabel busy={!downloadShown && Boolean(actionPending)}>{dlLabel}</ThrobberLabel>
+        </span>
       </DialogButton>
     );
 
-    if (missingPath !== null && !downloading && !actionPending) {
+    if (missingPath !== null && !downloadShown && !actionPending) {
       // The Play button's shape — a split of main action and chevron — so the
       // play row keeps its height and its stats their width. The note sits out
       // of the flow, under the button, so it adds no height either.
@@ -1274,9 +1267,11 @@ export const CustomPlayButton: FC<CustomPlayButtonProps> = ({ appId }) => { // N
                 detach(handleDownload());
               }}
               onFocus={scrollToTop}
-              disabled={forgetPending || isOffline || downloadBlockedByVanished || downloadBlockedByNoFile}
+              disabled={downloadRefused(forgetPending)}
             >
-              <span className="romm-dl-label">{missingMainLabel}</span>
+              <span className="romm-dl-label">
+                <ThrobberLabel busy={forgetPending}>{missingMainLabel}</ThrobberLabel>
+              </span>
             </DialogButton>
             <DialogButton
               className="romm-btn-dropdown"
@@ -1284,11 +1279,7 @@ export const CustomPlayButton: FC<CustomPlayButtonProps> = ({ appId }) => { // N
               title={FILE_MISSING_LABEL}
               style={{ ...dropdownArrowStyle, background: dropdownBg, color: "#fff" }}
               onClick={(e: MouseEvent) =>
-                showMissingDownloadMenu(
-                  e,
-                  missingPath,
-                  forgetPending || isOffline || downloadBlockedByVanished || downloadBlockedByNoFile,
-                )
+                showMissingDownloadMenu(e, missingPath, downloadRefused(forgetPending))
               }
               onFocus={scrollToTop}
               disabled={forgetPending}
@@ -1326,7 +1317,7 @@ export const CustomPlayButton: FC<CustomPlayButtonProps> = ({ appId }) => { // N
       );
     }
 
-    if (!downloading) {
+    if (!downloadShown) {
       // Idle ("Download") or "Starting..." — single full-width button, no action.
       return (
         <Focusable ref={containerRef} className={appActionButtonClasses?.PlayButtonContainer} style={btnContainerStyle}>
@@ -1441,9 +1432,11 @@ export const CustomPlayButton: FC<CustomPlayButtonProps> = ({ appId }) => { // N
           disabled
         >
           <span className="romm-dl-label">
-            {uninstallProgress
-              ? `Uninstalling ${uninstallProgress.removed}/${uninstallProgress.total}`
-              : "Uninstalling..."}
+            <ThrobberLabel busy>
+              {uninstallProgress
+                ? `Uninstalling ${uninstallProgress.removed}/${uninstallProgress.total}`
+                : "Uninstalling..."}
+            </ThrobberLabel>
           </span>
         </DialogButton>
       </Focusable>
@@ -1465,7 +1458,7 @@ export const CustomPlayButton: FC<CustomPlayButtonProps> = ({ appId }) => { // N
   }
 
   if (state === "checking") {
-    return renderThrobberButton("Checking saves...");
+    return renderThrobberButton("Preparing...");
   }
 
   if (state === "syncing") {
@@ -1492,10 +1485,39 @@ export const CustomPlayButton: FC<CustomPlayButtonProps> = ({ appId }) => { // N
     );
   }
 
-  // state === "play"
-  const playBg = isOffline
-    ? "linear-gradient(to right, #6b7b6b 0%, #5a6a5a 60%)"
-    : "linear-gradient(to right, #70d61d 0%, #01a75b 60%)";
+  // state === "play", while the page's check runs: grey and disabled, with the
+  // throbber the other checking states show.
+  if (startChecking) {
+    return (
+      <Focusable ref={containerRef} className={appActionButtonClasses?.PlayButtonContainer} style={btnContainerStyle}>
+        <DialogButton
+          className={[appActionButtonClasses?.PlayButton, "romm-btn-play", "romm-start-checking"]
+            .filter(Boolean)
+            .join(" ")}
+          style={{
+            ...mainBtnStyle,
+            borderRadius: "2px",
+            background: "linear-gradient(to right, #6b7b6b 0%, #5a6a5a 60%)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            gap: "8px",
+          }}
+          onFocus={scrollToTop}
+          disabled
+        >
+          <span className={`${appActionButtonClasses?.Throbber || ""} romm-throbber`.trim()} />
+          <span>Checking...</span>
+        </DialogButton>
+      </Focusable>
+    );
+  }
+
+  // state === "play"; grey, still pressable, where the page's check went wrong.
+  const playBg =
+    isOffline || startCheckFailed
+      ? "linear-gradient(to right, #6b7b6b 0%, #5a6a5a 60%)"
+      : "linear-gradient(to right, #70d61d 0%, #01a75b 60%)";
   const dropdownBg = isOffline
     ? "linear-gradient(to right, #5a6a5a, #4d5d4d)"
     : "linear-gradient(to right, #4da636, #3f8a2b)";
@@ -1508,7 +1530,12 @@ export const CustomPlayButton: FC<CustomPlayButtonProps> = ({ appId }) => { // N
       style={btnContainerStyle}
     >
       <DialogButton
-        className={[appActionButtonClasses?.PlayButton, "romm-btn-play", isOffline && "romm-offline"]
+        className={[
+          appActionButtonClasses?.PlayButton,
+          "romm-btn-play",
+          isOffline && "romm-offline",
+          startCheckFailed && "romm-start-check-failed",
+        ]
           .filter(Boolean)
           .join(" ")}
         style={{
@@ -1522,6 +1549,8 @@ export const CustomPlayButton: FC<CustomPlayButtonProps> = ({ appId }) => { // N
           detach(handlePlay());
         }}
         onFocus={scrollToTop}
+        disabled={emulatorRefusal !== null}
+        {...(emulatorRefusal === null ? {} : { title: emulatorRefusal })}
       >
         Play
       </DialogButton>

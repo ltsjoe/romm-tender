@@ -40,6 +40,7 @@ if TYPE_CHECKING:
     from services.saves.rom_info import RomInfoService
     from services.saves.save_transfer import SaveTransfer
     from services.saves.sync_engine import MatrixOutcome, SyncEngine
+    from services.saves.sync_engine.matrix import MatrixExecutor
 
 
 @dataclass(frozen=True)
@@ -49,7 +50,8 @@ class StatusServiceConfig:
     Holds the live ``settings.json`` dict (save-sync enabled toggle), the
     Unit-of-Work factory (the transactional seam over the SQLite
     repositories), the peer save sub-services (sync_engine, whose
-    ``live_device_id`` answers the device id, and rom_info), the
+    ``live_device_id`` answers the device id, the matrix executor whose
+    decisions the status reads without carrying them out, and rom_info), the
     Protocol-typed RomM adapter and retry strategy, the backend's
     event loop, the standard-library logger, the ``DebugLogger`` seam, the
     per-ROM active-core resolver, the event emitter used to push background
@@ -61,6 +63,7 @@ class StatusServiceConfig:
     settings: dict[str, Any]
     uow_factory: UnitOfWorkFactory
     sync_engine: SyncEngine
+    matrix: MatrixExecutor
     rom_info: RomInfoService
     romm_api: RommSaveApi
     retry: RetryStrategy
@@ -81,6 +84,7 @@ class StatusService:
         self._settings = config.settings
         self._uow_factory = config.uow_factory
         self._sync_engine = config.sync_engine
+        self._matrix = config.matrix
         self._rom_info = config.rom_info
         self._romm_api = config.romm_api
         self._retry = config.retry
@@ -126,7 +130,7 @@ class StatusService:
                 f"_get_save_status_io({rom_id}): conflict {outcome.filename} "
                 f"server_save_id={action.server_save.get('id')}"
             )
-            conflict_entry = self._sync_engine.build_sync_conflict_entry(
+            conflict_entry = self._matrix.build_sync_conflict_entry(
                 rom_id, outcome.filename, action.server_save, outcome.local_path, outcome.local_hash
             )
         return status_entry, conflict_entry
@@ -153,7 +157,7 @@ class StatusService:
         present — a multi-file slot (e.g. Saturn ``.bkr``/``.bcr``/``.smpc``,
         #908) yields one local outcome per component file, and the status view
         surfaces a row + any conflict for each so its ``conflicts`` array
-        matches ``do_sync_rom_saves``. ``all_filenames`` is every distinct
+        matches ``MatrixExecutor.sync_rom_saves``'s. ``all_filenames`` is every distinct
         canonical target filename the slot resolves to (one per outcome), used
         to detect a multi-file save (#908 guard).
         """
@@ -161,7 +165,7 @@ class StatusService:
         server_only_outcomes: list[MatrixOutcome] = []
         baseline_adopted = False
         all_filenames: list[str] = []
-        for outcome in self._sync_engine.iter_matrix_outcomes(
+        for outcome in self._matrix.iter_matrix_outcomes(
             server_in_slot,
             save_state=save_state,
             device_id=device_id,
@@ -214,7 +218,7 @@ class StatusService:
           surface each file's status, server attribution, and any conflict.
           A multi-file slot (e.g. Saturn ``.bkr``/``.bcr``/``.smpc``, #908)
           yields one row per component file, so a conflict on any component
-          surfaces in ``conflicts``, as it does in ``do_sync_rom_saves``. The
+          surfaces in ``conflicts``, as it does in ``MatrixExecutor.sync_rom_saves``. The
           status then agrees with what a sync would do.
         - No local file but the slot has server saves: surface the newest
           server save as a single "ready to download" row. The canonical
@@ -290,7 +294,7 @@ class StatusService:
                 own_upload_ids = working_state.own_upload_ids
 
             # Surface a row (and any conflict) for every local component file so a
-            # multi-file slot's status matches ``do_sync_rom_saves`` — a conflict on
+            # multi-file slot's status matches ``MatrixExecutor.sync_rom_saves`` — a conflict on
             # the 2nd/3rd component (e.g. Saturn .bcr/.smpc) must still surface as a
             # conflict, not be dropped by reporting only the first file (#908).
             chosen_outcomes = local_outcomes
@@ -317,29 +321,19 @@ class StatusService:
         last_sync_check_at = save_state.last_sync_check_at if save_state else None
 
         # Save sync disabled → suppress the conflict signal at the source. The
-        # SAVES tab that would resolve a conflict is hidden while disabled, so a
-        # surfaced conflict is one the user has no UI to clear (#1056). Who reads
+        # SAVES tab offers no conflict resolution while disabled, so a surfaced
+        # conflict is one the user has no UI to clear (#1056). Who reads
         # ``conflicts``: docs/architecture/save-file-sync-architecture.md.
         if not save_sync_enabled(self._settings):
             conflicts = []
 
-        # When saves go to the content dir, override the display with a clear
-        # "not supported" status — no local files were probed, so the normal
-        # computation would report a misleading "No saves" (#239).
-        if savefiles_in_content_dir:
-            save_sync_display = {
-                "status": "none",
-                "label": "Save sync off — saves in content dir",
-                "last_sync_check_at": None,
-            }
-        else:
-            save_sync_display = asdict(
-                compute_save_sync_display(
-                    file_statuses,
-                    last_sync_check_at,
-                    server_query_failed=server_query_failed,
-                )
+        save_sync_display = asdict(
+            compute_save_sync_display(
+                file_statuses,
+                last_sync_check_at,
+                server_query_failed=server_query_failed,
             )
+        )
 
         return {
             "rom_id": rom_id,
@@ -353,14 +347,18 @@ class StatusService:
             "save_sync_display": save_sync_display,
             "server_query_failed": server_query_failed,
             # Why the query failed, as a :func:`classify_error` slug (None when
-            # it didn't). Additive alongside the flag, per CLAUDE.md's
-            # partial-success carve-out — do NOT collapse this into the
+            # it didn't). Additive alongside the flag, per the partial-success
+            # carve-out in .claude/rules/endpoints.md — do NOT collapse this into the
             # canonical ``{success, reason, message}``: the response is a full
             # payload the UI renders, and the binary ``success`` would erase
             # that. The flag stays the "we lack the server's view" signal that
             # drives ``status="unknown"``; this slug only says why, so a
             # definitive 404 stops being reported as an offline server (#1570).
             "server_query_reason": server_query_reason,
+            # Any slot's save, whether or not this device has a row for it: a
+            # game not on this device, a game whose saves are refused and a save
+            # in another slot have none. False says nothing where the query failed.
+            "server_has_saves": bool(server_saves),
             # Interim #908 guard: a slot whose current save spans >1 distinct
             # file (e.g. Saturn .bkr/.bcr/.smpc) is an N-file *set*, not a
             # single file with a version history. Per-version rollback would
@@ -402,15 +400,14 @@ class StatusService:
 
         The additive ``savefiles_in_content_dir: bool`` flag is ``True``
         where a save Tender could otherwise sync sits beside the ROM
-        (``SaveAnswer.in_content_directory``): local probing is skipped and
-        the display reads "Save sync off", while playtime / device_id stay
-        intact.
+        (``SaveAnswer.in_content_directory``): local probing is skipped, while
+        playtime / device_id stay intact.
 
         The save-answer reading, the directory follow it feeds (for an installed
         ROM) and the ``rom_save_sync_states`` read-modify-write (the
         baseline-adopt write in ``_get_save_status_io``) run under the per-ROM
         sync lock (``SyncEngine.rom_lock(rom_id)``), so they cannot interleave
-        with a concurrent ``do_sync_rom_saves`` and lose that sync's update. The
+        with a concurrent ``MatrixExecutor.sync_rom_saves`` and lose that sync's update. The
         server-saves network fetch stays outside the lock.
         """
         rom_id = int(rom_id)

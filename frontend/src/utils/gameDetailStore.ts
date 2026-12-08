@@ -29,6 +29,7 @@ import {
   debugLog,
   getBiosStatus,
   getCachedGameDetail,
+  getDownloadSize,
   getPlatformCoreInfo,
   getSaveStatus,
   invalidateCachedGameDetail,
@@ -37,9 +38,15 @@ import {
   updateBiosLinks,
 } from "../api/backend";
 import { getRomMetadataShared } from "../api/sharedReads";
-import type { DownloadCompleteEvent, SaveStatus, SaveSyncDisplay } from "../types";
+import type { CoreInfo, DownloadCompleteEvent, SaveStatus, SaveSyncDisplay } from "../types";
 import type { RommDataChangedDetail } from "../types/events";
+import { coreChangeIsFor } from "./coreChangedEvent";
 import { detach } from "./detach";
+import { gameStartRefusal, pickPointerFor, type PickSurface } from "./emulatorStart";
+import { startCheckFailureSentence } from "./gameLaunch";
+import { LOCAL_CALL_LIMIT_MS } from "./launchGate";
+import { showToast } from "./toast";
+import { withTimeout } from "./withTimeout";
 import {
   applySaveSyncDisplay,
   extractBiosInfo,
@@ -64,11 +71,15 @@ export interface GameDetailState extends BiosInfoFields, CoreInfoFields {
   romId: number | null;
   romName: string;
   platformSlug: string;
+  /** The folder RomM keeps the game's platform in, which the firmware calls are
+   *  addressed by beside the slug; absent or `""` until a sync has recorded it. */
+  platformFolder?: string;
+  platformName: string;
   installed: boolean;
   /** The path an install record names whose file and folder are both gone, else `null`. */
   fileMissingAt: string | null;
-  /** Server-reported ROM size in bytes, or `null` when unknown. */
-  fsSizeBytes: number | null;
+  /** What a download would fetch, in bytes, read live for a ROM not installed; `null` until it lands or when unknown. */
+  downloadSizeBytes: number | null;
   saveSyncEnabled: boolean;
   /** The last save status read for this ROM, `null` until one lands. Carries the
    *  conflicts and slot detail the saves surfaces need; the resolved display
@@ -76,12 +87,8 @@ export interface GameDetailState extends BiosInfoFields, CoreInfoFields {
   saveStatus: SaveStatus | null;
   saveSyncStatus: "synced" | "pending" | "conflict" | "none" | null; // NOSONAR(typescript:S4323) — inline union inside GameDetailState; extracting an alias adds indirection for no reuse benefit.
   saveSyncLabel: string;
-  /** The emulator writes this game's saves beside the game file, so they can't
-   *  be synced. Read off the local machine, so it is populated even while RomM
-   *  is unreachable. `null` from re-enabling save sync until the status read
-   *  that follows answers, so a read that fails leaves nothing asserted rather
-   *  than the answer from before sync was switched off. */
-  savefilesInContentDir: boolean | null;
+  /** What a time-ago `saveSyncLabel` was worded from, so a surface that stays open can word it again; else `null`. */
+  saveSyncCheckedAt: string | null;
   raId: number | null;
   achievementEarned: number;
   achievementTotal: number;
@@ -91,14 +98,16 @@ const DEFAULT_STATE: GameDetailState = {
   romId: null,
   romName: "",
   platformSlug: "",
+  platformFolder: "",
+  platformName: "",
   installed: false,
   fileMissingAt: null,
-  fsSizeBytes: null,
+  downloadSizeBytes: null,
   saveSyncEnabled: false,
   saveStatus: null,
   saveSyncStatus: null,
   saveSyncLabel: "",
-  savefilesInContentDir: false,
+  saveSyncCheckedAt: null,
   raId: null,
   achievementEarned: 0,
   achievementTotal: 0,
@@ -110,10 +119,15 @@ const DEFAULT_STATE: GameDetailState = {
   emulators: [],
   emulatorDataAvailable: true,
   emulatorDataReason: null,
+  emulatorDataSystem: null,
   emulatorSource: null,
   emulatorPlatformSystem: null,
   platformCoreLabel: null,
   hasGameOverride: false,
+  emulatorStart: null,
+  gameLaunch: null,
+  startCheck: { state: "checking" },
+  vanishedPick: null,
 };
 
 type BiosStatusResult = Awaited<ReturnType<typeof getBiosStatus>>;
@@ -303,22 +317,30 @@ async function loadDetail(appId: number, entry: Entry): Promise<void> {
 
     let saveSyncStatus: GameDetailState["saveSyncStatus"] = null;
     let saveSyncLabel = "";
+    let saveSyncCheckedAt: string | null = null;
     if (cached.save_sync_enabled && cached.save_sync_display) {
       saveSyncStatus = cached.save_sync_display.status;
       saveSyncLabel = resolveSaveSyncLabel(cached.save_sync_display);
+      saveSyncCheckedAt = cached.save_sync_display.last_sync_check_at;
     }
 
     write((prev) => ({
       ...prev,
       romId,
+      // The page's check runs again below (#2195 D32).
+      startCheck: { state: "checking" },
       romName: cached.rom_name || "",
       platformSlug: cached.platform_slug || "",
+      platformFolder: cached.platform_fs_slug || "",
+      platformName: cached.platform_name || "",
       installed: cached.installed ?? false,
       fileMissingAt: cached.file_missing_at ?? null,
-      fsSizeBytes: cached.fs_size_bytes ?? null,
+      // Read live below; an answer about the ROM shown before must not stand.
+      downloadSizeBytes: null,
       saveSyncEnabled: cached.save_sync_enabled ?? false,
       saveSyncStatus,
       saveSyncLabel,
+      saveSyncCheckedAt,
       raId: cached.ra_id ?? null,
       // Keep the last-known count when the re-derived cache has no achievement
       // summary (e.g. a version switch during an offline window, where the
@@ -347,7 +369,7 @@ async function loadDetail(appId: number, entry: Entry): Promise<void> {
 
     const staleFields = cached.stale_fields ?? [];
 
-    // Shared with the info panel's own metadata read for this ROM — see
+    // Shared with the page's other metadata read for this ROM — see
     // `api/sharedReads.ts`.
     if (staleFields.includes("metadata")) {
       getRomMetadataShared(romId).catch((e) => debugLog(`Background metadata fetch error: ${e}`));
@@ -368,10 +390,18 @@ async function loadDetail(appId: number, entry: Entry): Promise<void> {
       refreshBiosInBackground(romId, cancelled, writeForRom);
     }
 
+    // The space a download needs is what it fetches, which only RomM's ROM
+    // detail states (#2732 D1); a failed read leaves it unknown.
+    if (!cached.installed) detach(refreshDownloadSize(romId, cancelled, writeForRom));
+
     // Core info is sourced from its OWN path (#923), independent of BIOS status,
     // and keyed on rom_id so the active core reflects a per-game DB override
     // (epic #945).
-    refreshCoreInfoInBackground(romId, cancelled, writeForRom);
+    // It is also the page's check of whether the game can start (#2195 D32):
+    // a read that fails or gets no answer in time is said in a notification.
+    refreshCoreInfoInBackground(romId, cancelled, writeForRom, (e) => {
+      failStartCheck(writeForRom, e);
+    });
   } catch (e) {
     // Shared by the mount load and the version-switch re-derive — a failed cache
     // load leaves every subscribed surface stale either way, so surface at warn
@@ -385,6 +415,20 @@ async function loadDetail(appId: number, entry: Entry): Promise<void> {
       entry.loadFailed = true;
       scheduleFailedLoadRetry(appId, entry);
     }
+  }
+}
+
+async function refreshDownloadSize(
+  romId: number,
+  cancelled: () => boolean,
+  write: Dispatch<SetStateAction<GameDetailState>>,
+): Promise<void> {
+  try {
+    const answer = await getDownloadSize(romId);
+    if (cancelled() || isEndpointFailure(answer)) return;
+    write((prev) => ({ ...prev, downloadSizeBytes: answer.size_bytes }));
+  } catch (e) {
+    detach(debugLog(`Background download size read error: ${e}`));
   }
 }
 
@@ -487,12 +531,12 @@ function applySaveStatus(entry: Entry, generation: number, status: SaveStatus): 
     saveStatus: status,
     saveSyncStatus,
     saveSyncLabel,
-    savefilesInContentDir: status.savefiles_in_content_dir === true,
+    saveSyncCheckedAt: status.save_sync_display?.last_sync_check_at ?? null,
   }));
 }
 
 /** Record a save-sync display a surface already knows to be true about `romId` —
- *  the "Just now" after a manual sync, the "No saves" after a local delete —
+ *  a manual sync's fresh time, the "No saves" after a local delete —
  *  without waiting for a round-trip to confirm it. Refused once the entry has
  *  moved on to another ROM: every caller reaches this after an await, so a
  *  version switch landing in that window would otherwise put a display on the
@@ -508,6 +552,7 @@ export function noteSaveSyncDisplay(appId: number, romId: number, display: SaveS
     ...prev,
     saveSyncStatus: display.status,
     saveSyncLabel: resolveSaveSyncLabel(display),
+    saveSyncCheckedAt: display.last_sync_check_at,
   }));
 }
 
@@ -519,24 +564,25 @@ export function noteSaveSyncDisplay(appId: number, romId: number, display: SaveS
  * resolver's reading of the machine.
  */
 async function updateLinksOnOpen(appId: number, entry: Entry): Promise<void> {
-  const { romId, platformSlug } = entry.state;
-  if (!romId || !platformSlug || _entries.get(appId) !== entry) return;
+  const { romId, platformSlug, platformFolder } = entry.state;
+  if (!romId || !platformSlug || !platformFolder || _entries.get(appId) !== entry) return;
   try {
-    const result = await updateBiosLinks(platformSlug, romId);
+    const result = await updateBiosLinks(platformSlug, platformFolder, romId);
     if (result.success && result.placed + result.removed > 0) await refreshBiosStatus(appId);
   } catch (e) {
     detach(debugLog(`gameDetailStore: BIOS link update error: ${e}`));
   }
 }
 
-/** Re-read the BIOS answer after a press on the BIOS tab that went through — a
- *  download, a delete, a Replace… — and after a link update that changed
- *  something. Leaves
- *  what is shown alone when the read fails, when it reports no BIOS need, or
- *  when a version switch re-keyed the entry while the read was open. Nothing
- *  done to firmware removes a requirement, which is the emulator's own demand —
- *  it fills one, empties one, or reveals one the cache had not seen — so this
- *  path adopts a refreshed answer and never clears one. */
+/** Re-read the BIOS answer after a firmware action that went through — a
+ *  download, a delete, or a Replace… on a BIOS view — and after a link update
+ *  that changed something. Leaves what is shown alone when the read fails, when
+ *  `bios_status_unknown` is true, when it reports no BIOS need, or when a
+ *  version switch re-keys the entry while the read is open. Nothing done to
+ *  firmware removes a requirement, which is the emulator's own demand — it
+ *  fills one, empties one, or reveals one the cache had not seen — so this
+ *  path adopts a refreshed answer and never clears one.
+ */
 export async function refreshBiosStatus(appId: number): Promise<void> {
   const entry = _entries.get(appId);
   const romId = entry?.state.romId;
@@ -546,6 +592,33 @@ export async function refreshBiosStatus(appId: number): Promise<void> {
   const biosInfo = extractBiosInfo(refreshed);
   if (!biosInfo?.biosNeeded) return;
   writerForRom(entry, generation, romId)((prev) => ({ ...prev, ...biosInfo }));
+}
+
+/** Mark the page's check of whether the game can start as failed, and say what went wrong (#2195 D32). */
+function failStartCheck(write: Dispatch<SetStateAction<GameDetailState>>, e: unknown): void {
+  logError(`gameDetailStore: the check of whether the game can start failed: ${e}`);
+  const why = startCheckFailureSentence(e);
+  write((prev) => ({ ...prev, startCheck: { state: "failed", why } }));
+  showToast(why);
+}
+
+/**
+ * A core read run again for the ROM a page shows is the page's check of
+ * whether the game can start run again (#2195 D32): it is checking until the
+ * read lands, and a read that fails or gets no answer within
+ * {@link LOCAL_CALL_LIMIT_MS} is failed and said, then rejects with its error.
+ */
+async function checkStart(
+  write: Dispatch<SetStateAction<GameDetailState>>,
+  read: Promise<CoreInfo>,
+): Promise<CoreInfo> {
+  write((prev) => ({ ...prev, startCheck: { state: "checking" } }));
+  try {
+    return await withTimeout(read, LOCAL_CALL_LIMIT_MS);
+  } catch (e) {
+    failStartCheck(write, e);
+    throw e;
+  }
 }
 
 /**
@@ -570,13 +643,13 @@ export async function refreshCoreAndBios(appId: number): Promise<void> {
   const romId = entry?.state.romId;
   if (!entry || !romId) return;
   const generation = entry.generation;
-  const core = getPlatformCoreInfo(romId);
+  const core = checkStart(writerForRom(entry, generation, romId), getPlatformCoreInfo(romId));
   // The new emulator wants its files at its own places: its links are placed
   // from the store before the requirement is read again, and nothing is
   // downloaded.
-  if (entry.state.platformSlug) {
+  if (entry.state.platformSlug && entry.state.platformFolder) {
     try {
-      await updateBiosLinks(entry.state.platformSlug, romId);
+      await updateBiosLinks(entry.state.platformSlug, entry.state.platformFolder, romId);
     } catch (e) {
       detach(debugLog(`gameDetailStore: BIOS link update error: ${e}`));
     }
@@ -593,6 +666,34 @@ export async function refreshCoreAndBios(appId: number): Promise<void> {
     ...biosInfo,
   }));
   invalidateCachedGameDetail(appId);
+}
+
+/**
+ * Ask again, at a press on Play, whether the ROM `romId` on the page for
+ * `appId` can start, after the page's own check went wrong.
+ *
+ * An answer IS the page's check succeeding: it is folded into the entry showing
+ * that ROM as answered — so the page shows what stands in the way, or lets the
+ * game start — and the reason it cannot start is returned, `null` where nothing
+ * stands in its way. A read that fails or gets no answer in time writes
+ * nothing, and answers `null`: the press goes ahead. `surface` selects how a
+ * choosable alternative is worded ({@link pickPointerFor}).
+ */
+export async function recheckStart(
+  appId: number,
+  romId: number,
+  surface: PickSurface = "menu",
+): Promise<string | null> {
+  let info: CoreInfo;
+  try {
+    info = await withTimeout(getPlatformCoreInfo(romId), LOCAL_CALL_LIMIT_MS);
+  } catch (e) {
+    logError(`gameDetailStore: the check at the press failed too (allowing the start): ${e}`);
+    return null;
+  }
+  const entry = _entries.get(appId);
+  if (entry) writerForRom(entry, entry.generation, romId)((prev) => ({ ...prev, ...extractCoreInfo(info) }));
+  return gameStartRefusal(info, pickPointerFor(surface, info.emulators, info.active_core_label));
 }
 
 /** Re-read the cached detail after something invalidated it. A re-read is a new
@@ -619,10 +720,6 @@ async function handleSaveSyncSettingsChange(
   detail: Extract<RommDataChangedDetail, { type: "save_sync_settings" }>,
 ): Promise<void> {
   if (!detail.save_sync_enabled) {
-    // Only the sync-derived display is cleared. `savefilesInContentDir` stays as
-    // read: it describes where the emulator writes this game's saves, which the
-    // setting does not change, and each surface decides for itself whether the
-    // fact is worth showing while sync is off.
     writerFor(
       entry,
       entry.generation,
@@ -631,10 +728,11 @@ async function handleSaveSyncSettingsChange(
       saveSyncEnabled: false,
       saveSyncStatus: null,
       saveSyncLabel: "",
+      saveSyncCheckedAt: null,
     }));
     return;
   }
-  writerFor(entry, entry.generation)((prev) => ({ ...prev, saveSyncEnabled: true, savefilesInContentDir: null }));
+  writerFor(entry, entry.generation)((prev) => ({ ...prev, saveSyncEnabled: true }));
   await refreshSaveStatus(appId).catch(() => null);
 }
 
@@ -668,11 +766,13 @@ async function handleCoreChange(entry: Entry): Promise<void> {
   //
   // Same user action as refreshCoreAndBios, so the same answer to a BIOS read
   // that failed: the core half still folds, and the shown level stands rather
-  // than the whole fold being lost to the handler's catch (#1693).
-  const [coreInfo, biosResult] = await Promise.all([
-    getPlatformCoreInfo(romId),
-    getBiosStatus(romId).catch(() => UNKNOWN_BIOS_STATUS),
-  ]);
+  // than the whole fold being lost to the handler's catch (#1693). Both reads
+  // are in flight together; they are awaited one after the other rather than
+  // through Promise.all, under which the panel's test environment reports the
+  // core read's rejection as unhandled though the handler's catch takes it.
+  const bios = getBiosStatus(romId).catch(() => UNKNOWN_BIOS_STATUS);
+  const coreInfo = await checkStart(writerForRom(entry, generation, romId), getPlatformCoreInfo(romId));
+  const biosResult = await bios;
   const biosInfo = extractBiosInfo(biosResult);
   writerForRom(
     entry,
@@ -779,7 +879,7 @@ function attachListeners(appId: number, entry: Entry): () => void {
               await handleSaveSyncSettingsChange(appId, entry, detail);
               break;
             case "core_changed":
-              await handleCoreChange(entry);
+              if (coreChangeIsFor(detail, entry.state.platformFolder)) await handleCoreChange(entry);
               break;
             case "emulator_sources":
               await handleEmulatorSourcesChange(appId, entry);
@@ -795,8 +895,8 @@ function attachListeners(appId: number, entry: Entry): () => void {
               break;
             case "rom_adopted":
               // Adoption writes an install record without a download, so no
-              // `download_complete` fires — but `installed` and `fs_size_bytes`
-              // changed just the same and the cached detail must be dropped.
+              // `download_complete` fires — but `installed` changed just the
+              // same and the cached detail must be dropped.
               if (reloadTriggeredBy(entry, detail.rom_id)) await reloadDetail(appId, entry);
               break;
           }
@@ -809,7 +909,7 @@ function attachListeners(appId: number, entry: Entry): () => void {
   globalThis.addEventListener("romm_data_changed", onDataChanged);
 
   // Install-state reactivity (#1395): a download or an uninstall changes
-  // `installed` + `fs_size_bytes`, so the cached detail is dropped first and the
+  // `installed`, so the cached detail is dropped first and the
   // whole entry re-derived — reading it back inside the 3s TTL would return the
   // pre-change state.
   const onDownloadComplete = addEventListener<DownloadCompleteEvent>("download_complete", (evt) => {

@@ -17,13 +17,12 @@ or transfers saves — but a switch *away* from a downloaded version whose local
 saves the stranding verdict holds
 (``domain/save_stranding.py::stranding_verdict``) is soft-blocked so the user
 can sync first; an explicit ``allow_stranded`` override honours "switch
-anyway". A switch back onto a still-installed version re-bakes that install's
-full Steam ``launch_options`` (the frontend writes it onto the shortcut);
-switching to an uninstalled version returns the empty placeholder (ADR-0009).
-The group is resolved by ``sibling_group_key`` over the migration-010 index;
-the server view comes from ``get_rom_simple(bound).sibling_roms``. Server I/O
-and the relaunch resolver run outside the Unit of Work (ADR-0006) — read/close,
-then fetch/resolve, then a short write UoW. The liveness request narrows the
+anyway". The shortcut's launch options are its appId and do not change; the
+next start asks for the bound version's command. The group is resolved by
+``sibling_group_key`` over the migration-010 index; the server view comes from
+``get_rom_simple(bound).sibling_roms``. Server I/O
+runs outside the Unit of Work (ADR-0006) — read/close, then fetch, then a short
+write UoW. The liveness request narrows the
 race but cannot transact with RomM and SQLite as one unit.
 """
 
@@ -41,8 +40,8 @@ from domain.rom import Rom
 from domain.rom_file import NO_FILE_ON_ROMM_MESSAGE, NoFileOnRomm, has_file_on_romm
 from domain.save_stranding import STRANDING_NONE
 from domain.shortcut_data import extract_version_metadata
-from domain.sibling_group import compute_sibling_group_key, target_in_sibling_group
-from domain.sibling_resolution import AUTO_REGION, fs_name_stem, resolve_group_representative
+from domain.sibling_group import compute_sibling_group_key, target_bound_elsewhere, target_in_sibling_group
+from domain.sibling_resolution import fs_name_stem
 from domain.version_metadata import VersionMetadata
 from lib.errors import NamedRefused, Refused, RommNotFoundError
 
@@ -55,7 +54,6 @@ if TYPE_CHECKING:
         ConflictRules,
         ReachabilityProbeFn,
         RommRomReader,
-        RomRelaunchItemReader,
         SaveDriftProbeFn,
         UnitOfWorkFactory,
     )
@@ -65,6 +63,9 @@ _NOT_IN_GROUP_MESSAGE = (
     "This version's metadata match conflicts with this game's — fix the match in RomM to switch to it."
 )
 _VERSION_VANISHED_MESSAGE = "This version is no longer available on RomM."
+_BOUND_ELSEWHERE_MESSAGE = (
+    "This version is on another shortcut of this game — switch that shortcut to another version first."
+)
 
 
 class VersionVanished(NamedRefused):
@@ -84,13 +85,11 @@ class VersionSwitchServiceConfig:
     """Frozen wiring bundle handed to ``VersionSwitchService.__init__``.
 
     Carries the runtime infrastructure (event loop, logger, clock), the SQLite
-    Unit-of-Work factory (to resolve a sibling group and move its binding), the
-    RomM ROM reader (the live ``sibling_roms`` view + per-sibling detail), and the
-    live settings dict (read for ``preferred_region`` when ranking the default).
+    Unit-of-Work factory (to resolve a sibling group and move its binding) and
+    the RomM ROM reader (the live ``sibling_roms`` view + per-sibling detail).
     ``drift_probe`` reports whether the currently-bound version's local saves
     would be stranded (the save-stranding gate); ``reachability_probe``
-    supplies the ``server_reachable`` hint on that refusal; ``relaunch_resolver``
-    re-bakes a switched-onto install's full launch command; ``active_downloads``
+    supplies the ``server_reachable`` hint on that refusal; ``active_downloads``
     reports the rom ids currently downloading so a switch is refused while any
     group member has an active download (#1298). ``conflict_rules`` are what
     the ``switch_version`` endpoint's use case checks at its entry and takes its
@@ -102,17 +101,15 @@ class VersionSwitchServiceConfig:
     clock: Clock
     uow_factory: UnitOfWorkFactory
     romm_api: RommRomReader
-    settings: dict[str, Any]
     drift_probe: SaveDriftProbeFn
     reachability_probe: ReachabilityProbeFn
-    relaunch_resolver: RomRelaunchItemReader
     active_downloads: ActiveDownloadRomIdsFn
     conflict_rules: ConflictRules
 
 
 @dataclass(frozen=True)
 class _MemberView:
-    """A local sibling row projected to what the picker + the default ranking need."""
+    """A local sibling row projected to what the picker needs."""
 
     rom_id: int
     name: str
@@ -124,6 +121,7 @@ class _MemberView:
     is_main_sibling: bool
     installed: bool
     has_file: bool
+    bound_elsewhere: bool
 
 
 @dataclass(frozen=True)
@@ -131,14 +129,22 @@ class _LocalGroup:
     """The local view of a bound ROM's sibling group (captured in one read UoW)."""
 
     bound_rom_id: int
+    app_id: int
     group_key: str | None
     platform_slug: str
-    preferred_region: str
     members: list[_MemberView] = field(default_factory=list)
 
     @property
     def member_ids(self) -> set[int]:
         return {m.rom_id for m in self.members}
+
+
+@dataclass(frozen=True)
+class _StubLocalRow:
+    """What the local row of a server-only stub holds for its picker entry."""
+
+    group_key: str | None
+    shortcut_app_id: int | None
 
 
 @dataclass(frozen=True)
@@ -159,6 +165,7 @@ class _SwitchContext:
     bound_label: str
     group_key: str | None
     platform_slug: str
+    platform_folder: str | None
     target_is_local: bool
     target_group_key: str | None
     target_app_id: int | None
@@ -180,10 +187,8 @@ class VersionSwitchService:
         self._clock = config.clock
         self._uow_factory = config.uow_factory
         self._romm_api = config.romm_api
-        self._settings = config.settings
         self._drift_probe = config.drift_probe
         self._reachability_probe = config.reachability_probe
-        self._relaunch_resolver = config.relaunch_resolver
         self._active_downloads = config.active_downloads
         self._rules = config.conflict_rules
 
@@ -198,7 +203,7 @@ class VersionSwitchService:
         server-query verdict, including the single-row shape. A multi-version
         result has one entry per version with ``rom_id`` / ``label`` / ``name`` /
         the version dimensions and the ``synced`` / ``installed`` / ``active`` /
-        ``is_default`` / ``switchable`` / ``vanished`` markers. Local rows always appear; the
+        ``is_default`` / ``switchable`` / ``vanished`` / ``hidden`` markers. Local rows always appear; the
         server's ``sibling_roms`` add any not-yet-synced versions
         (``synced: False``). ``switchable`` is the same membership authority
         ``switch_version`` decides by (:func:`target_in_sibling_group`): a RomM
@@ -237,8 +242,9 @@ class VersionSwitchService:
                 local,
                 server_only_stubs=[],
                 detail_by_id={},
-                stub_local_group_keys={},
+                stub_local_rows={},
                 vanished_ids=vanished_ids,
+                hidden_ids=await self._read_hidden_ids(),
                 live_main_flags={},
                 bound_vanished=True,
                 server_query_failed=False,
@@ -249,8 +255,9 @@ class VersionSwitchService:
                 local,
                 server_only_stubs=[],
                 detail_by_id={},
-                stub_local_group_keys={},
+                stub_local_rows={},
                 vanished_ids=set(),
+                hidden_ids=frozenset(),
                 live_main_flags={},
                 bound_vanished=False,
                 server_query_failed=True,
@@ -262,15 +269,16 @@ class VersionSwitchService:
         vanished_ids = await self._probe_vanished(suspect_ids)
         server_only_stubs = [s for s in stubs if int(s["id"]) not in local.member_ids]
         detail_by_id = await self._fetch_stub_details(server_only_stubs)
-        stub_local_group_keys = await self._loop.run_in_executor(
-            None, self._read_stub_local_group_keys, [int(s["id"]) for s in server_only_stubs]
+        stub_local_rows = await self._loop.run_in_executor(
+            None, self._read_stub_local_rows, [int(s["id"]) for s in server_only_stubs]
         )
         return self._build_version_list(
             local,
             server_only_stubs=server_only_stubs,
             detail_by_id=detail_by_id,
-            stub_local_group_keys=stub_local_group_keys,
+            stub_local_rows=stub_local_rows,
             vanished_ids=vanished_ids,
+            hidden_ids=await self._read_hidden_ids(),
             live_main_flags=self._live_main_flags(local.bound_rom_id, bound_detail, stubs),
             bound_vanished=False,
             server_query_failed=False,
@@ -327,15 +335,20 @@ class VersionSwitchService:
             self._logger.warning(f"Version list: liveness probe failed open for rom {rom_id}: {e}")
         return False
 
+    async def _read_hidden_ids(self) -> frozenset[int]:
+        """Every ROM the user hid in RomM, asked once per list (#2502 D5); empty where the answer cannot be read."""
+        return await self._loop.run_in_executor(None, self._romm_api.read_hidden_rom_ids) or frozenset()
+
     async def _fetch_stub_details(self, stubs: list[dict[str, Any]]) -> dict[int, dict[str, Any]]:
         """Fetch each server-only sibling's full dims concurrently (best-effort).
 
-        The picker's default badge ranks over the WHOLE group, so a not-yet-synced
-        sibling needs its ``regions`` / ``revision`` / ``tags`` to rank correctly —
-        the slim ``sibling_roms`` stub carries only its id, its names and its
-        ``is_main_sibling``. Groups are small (RomM caps siblings low), so the
-        extra reads fan out on the executor. A failed fetch is skipped rather
-        than failing the whole call.
+        The slim ``sibling_roms`` stub carries only its id, its names and,
+        where RomM states it, its ``is_main_sibling``, so a not-yet-synced
+        sibling's dimensions, its file verdict and its metadata ids for the
+        membership judgment come from its detail, and so does its default flag
+        where the stub states none (the detail's ``rom_user``). Groups are small
+        (RomM caps siblings low), so the extra reads fan out on the executor. A
+        failed fetch is skipped rather than failing the whole call.
         """
         if not stubs:
             return {}
@@ -377,38 +390,41 @@ class VersionSwitchService:
                     is_main_sibling=r.is_main_sibling,
                     installed=uow.rom_installs.get(r.rom_id) is not None,
                     has_file=r.has_file_on_disk,
+                    bound_elsewhere=target_bound_elsewhere(target_app_id=r.shortcut_app_id, app_id=app_id),
                 )
                 for r in rows
             ]
             return _LocalGroup(
                 bound_rom_id=bound.rom_id,
+                app_id=app_id,
                 group_key=group_key,
                 platform_slug=bound.platform_slug,
-                preferred_region=self._settings.get("preferred_region", AUTO_REGION),
                 members=members,
             )
 
-    def _read_stub_local_group_keys(self, stub_ids: list[int]) -> dict[int, str | None]:
-        """Local ``sibling_group_key`` for each server-only stub id that IS local.
+    def _read_stub_local_rows(self, stub_ids: list[int]) -> dict[int, _StubLocalRow]:
+        """The local row's group key and shortcut for each server-only stub id that IS local.
 
         A server-only stub was excluded from the bound group's members, but it may
         still be a locally-synced ROM under a DIFFERENT group key — RomM's
         ``sibling_roms`` bridges two local groups when they share a lower-priority
         metadata id (see :func:`target_in_sibling_group`). An id present in the
-        returned map has such a local row (its group key); an absent id has no
-        local row (a genuine not-yet-synced sibling). The picker uses this to mark
-        the cross-group rows non-switchable so ``switch_version`` never rejects a
-        row the user could click. Read in its own short UoW after the server fetch.
+        returned map has such a local row; an absent id has no local row (a
+        genuine not-yet-synced sibling). The picker uses this to mark the
+        cross-group rows non-switchable so ``switch_version`` never rejects a row
+        the user could click, and, under a bound row with no group key, to mark a
+        stub from its local row (#2502 D6). Read in its own short UoW after the
+        server fetch.
         """
         if not stub_ids:
             return {}
         with self._uow_factory() as uow:
-            keys: dict[int, str | None] = {}
+            rows: dict[int, _StubLocalRow] = {}
             for rom_id in stub_ids:
                 row = uow.roms.get(rom_id)
                 if row is not None:
-                    keys[rom_id] = row.sibling_group_key
-            return keys
+                    rows[rom_id] = _StubLocalRow(group_key=row.sibling_group_key, shortcut_app_id=row.shortcut_app_id)
+            return rows
 
     def _build_version_list(
         self,
@@ -416,8 +432,9 @@ class VersionSwitchService:
         *,
         server_only_stubs: list[dict[str, Any]],
         detail_by_id: dict[int, dict[str, Any]],
-        stub_local_group_keys: dict[int, str | None],
+        stub_local_rows: dict[int, _StubLocalRow],
         vanished_ids: set[int],
+        hidden_ids: frozenset[int],
         live_main_flags: Mapping[int, bool],
         bound_vanished: bool,
         server_query_failed: bool,
@@ -430,14 +447,31 @@ class VersionSwitchService:
         single authority (:func:`target_in_sibling_group`) that ``switch_version``
         also decides by, so a listed row the switch would reject is rendered
         non-switchable rather than a dead-end. ``vanished`` is independent of
-        membership: retained rows keep their switchable verdict but are excluded
-        from default ranking; the picker refuses a switch to them, and
-        ``switch_version`` refuses one that still 404s (``version_vanished``).
-        ``no_file`` marks a version RomM holds no file for — the stored column for
-        a local row, the fetched detail for a server-only one. It is never the
-        default either, and ``switch_version`` refuses a switch to it unless it is
-        installed (``no_file_on_romm``). A single-version group renders no picker
-        while preserving its bound/server verdicts.
+        membership: retained rows keep their switchable verdict; the picker
+        refuses a switch to them, and ``switch_version`` refuses one that still
+        404s (``version_vanished``). ``no_file`` marks a version RomM holds no file
+        for — the stored column for a local row, the fetched detail for a
+        server-only one — and ``switch_version`` refuses a switch to it unless it is
+        installed (``no_file_on_romm``). ``bound_elsewhere`` marks a version another
+        shortcut of the game is on, by :func:`target_bound_elsewhere`, the rule
+        ``switch_version`` refuses such a target by; it says nothing about
+        membership, so ``switchable`` stays the membership verdict. ``hidden``
+        marks a version in *hidden_ids*, the ROMs the user hid in RomM; it
+        refuses nothing, since a hidden version of a game with a visible one
+        keeps the game's shortcut (#2502 D1). A single-version group renders no
+        picker while preserving its bound/server verdicts.
+
+        ``is_default`` is RomM's default-version flag and nothing else: each
+        version's ``is_main_sibling`` as *live_main_flags* states it, else what
+        was known before — a local member's stored flag, a server-only stub's
+        fetched detail. Every version whose flag is set carries it, whether it is
+        gone, has no file, is on another shortcut or sits in another group, and
+        no version does where RomM holds no default; Tender's own ranking never
+        stands in, since a label under RomM's name is RomM's. The live flags are
+        not written back to the stored rows: this read persists nothing it
+        learns, its liveness verdicts included, and leaves each row's flag to
+        whatever writes the row — a library sync, or the persist of a
+        server-only switch target.
         """
         entries: list[dict[str, Any]] = [
             {
@@ -451,7 +485,10 @@ class VersionSwitchService:
                 "synced": True,
                 "installed": m.installed,
                 "vanished": m.rom_id in vanished_ids,
+                "hidden": m.rom_id in hidden_ids,
                 "no_file": not m.has_file,
+                "bound_elsewhere": m.bound_elsewhere,
+                "is_default": live_main_flags.get(m.rom_id, m.is_main_sibling),
                 # Members share the bound key by construction (iter_by_group_key),
                 # so they are always switchable — routed through the shared
                 # predicate to keep a single authority.
@@ -465,14 +502,14 @@ class VersionSwitchService:
             for m in local.members
         ]
         entries += [
-            self._server_only_entry(stub, local, detail_by_id, stub_local_group_keys) for stub in server_only_stubs
+            self._server_only_entry(stub, local, detail_by_id, stub_local_rows, live_main_flags, hidden_ids)
+            for stub in server_only_stubs
         ]
 
         if len(entries) <= 1:
             bound_version = entries[0] if entries and entries[0]["rom_id"] == local.bound_rom_id else None
             if bound_version is not None:
                 bound_version["active"] = True
-                bound_version["is_default"] = not (bound_version["vanished"] or bound_version["no_file"])
             return {
                 "multi_version": False,
                 "server_query_failed": server_query_failed,
@@ -480,15 +517,8 @@ class VersionSwitchService:
                 "bound_version": bound_version,
             }
 
-        default_candidate_ids = {
-            e["rom_id"] for e in entries if e["switchable"] and not e["vanished"] and not e["no_file"]
-        }
-        default_rom_id = self._resolve_default(
-            local, server_only_stubs, detail_by_id, default_candidate_ids, live_main_flags
-        )
         for e in entries:
             e["active"] = e["rom_id"] == local.bound_rom_id
-            e["is_default"] = e["rom_id"] == default_rom_id
         return {
             "multi_version": True,
             "versions": entries,
@@ -501,9 +531,11 @@ class VersionSwitchService:
         stub: dict[str, Any],
         local: _LocalGroup,
         detail_by_id: dict[int, dict[str, Any]],
-        stub_local_group_keys: dict[int, str | None],
+        stub_local_rows: dict[int, _StubLocalRow],
+        live_main_flags: Mapping[int, bool],
+        hidden_ids: frozenset[int],
     ) -> dict[str, Any]:
-        """Build one server-only stub's picker entry (``synced: False`` + switchable verdict).
+        """Build one server-only stub's picker entry: ``synced: False`` unless its row marks it, and ``switchable``.
 
         A stub already synced under a (possibly different) local key is judged by key
         equality (#1359); a never-synced stub is judged by canonical compatibility
@@ -511,11 +543,20 @@ class VersionSwitchService:
         absent-or-equal (its raw ``detail`` carries those ids), so a conflicting match
         is listed but not switchable (#1360). A missing detail (a transient fetch
         miss) can't be judged → non-switchable.
+
+        Under a bound row with no group key, which accepts any target, a stub
+        with a local row is marked from that row: ``synced``, and
+        ``bound_elsewhere`` where another shortcut is on it, the rule the switch
+        refuses it by (#2502 D6). Under a keyed bound row such a stub sits in
+        another group, which the switch refuses ``not_in_group`` first, so it is
+        left unmarked.
         """
         rom_id = int(stub["id"])
         detail = detail_by_id.get(rom_id)
         meta = extract_version_metadata(detail) if detail is not None else {}
-        target_is_local = rom_id in stub_local_group_keys
+        local_row = stub_local_rows.get(rom_id)
+        target_is_local = local_row is not None
+        marked_from_row = local_row is not None and local.group_key is None
         return {
             "rom_id": rom_id,
             "name": (detail.get("name") if detail else None) or stub.get("name") or "",
@@ -524,85 +565,25 @@ class VersionSwitchService:
             "languages": list(meta.get("languages") or []),
             "revision": str(meta.get("revision") or ""),
             "tags": list(meta.get("tags") or []),
-            "synced": False,
+            "synced": marked_from_row,
             "installed": False,
             # Presence in the bound ROM's current direct sibling response is a
             # positive server statement, so a server-only stub is live.
             "vanished": False,
+            "hidden": rom_id in hidden_ids,
             "no_file": not has_file_on_romm(detail if detail is not None else stub),
+            "bound_elsewhere": marked_from_row
+            and local_row is not None
+            and target_bound_elsewhere(target_app_id=local_row.shortcut_app_id, app_id=local.app_id),
+            "is_default": live_main_flags.get(rom_id, bool(meta.get("is_main_sibling"))),
             "switchable": target_in_sibling_group(
                 bound_group_key=local.group_key,
-                target_group_key=stub_local_group_keys.get(rom_id) if target_is_local else None,
+                target_group_key=local_row.group_key if local_row is not None else None,
                 target_ids=None if target_is_local else detail,
                 target_is_local=target_is_local,
                 target_is_server_sibling=True,
             ),
         }
-
-    def _resolve_default(
-        self,
-        local: _LocalGroup,
-        server_only_stubs: list[dict[str, Any]],
-        detail_by_id: dict[int, dict[str, Any]],
-        candidate_ids: set[int],
-        live_main_flags: Mapping[int, bool],
-    ) -> int | None:
-        """The version the resolution chain would pick as the group's default.
-
-        Runs :func:`resolve_group_representative` with EMPTY installed/binding
-        filters, so the badge marks the *natural* default — RomM's
-        ``is_main_sibling`` else the 1G1R + preferred-region ranking — independent
-        of which version is currently bound (marking that would be circular with
-        the ``active`` flag). Ranks only over the caller's candidates: switchable,
-        live versions with a file on RomM. A cross-group RomM sibling, a retained
-        vanished row and a version RomM holds no file for must not win the Default
-        badge. Each version's ``is_main_sibling`` is the one *live_main_flags*
-        states for it; a version it leaves out keeps what was known before — a
-        local member its stored flag, a server-only stub its fetched detail's;
-        a stub with no fetched detail ranks with only its label and the flag the
-        stub states, if any. The live flags are not written back to the stored
-        rows, although that would make them fresher: this read persists nothing
-        it learns, its liveness verdicts included, and leaves each row's flag to
-        whatever writes the row — a library sync, or the persist of a
-        server-only switch target. Returns ``None`` when no candidate remains or
-        the chain cannot decide, so the badge is simply absent rather than the
-        call failing.
-        """
-        ranking: list[dict[str, Any]] = [
-            {
-                "rom_id": m.rom_id,
-                "is_main_sibling": live_main_flags.get(m.rom_id, m.is_main_sibling),
-                "regions": m.regions,
-                "revision": m.revision,
-                "tags": m.tags,
-                "fs_name_no_ext": m.label,
-            }
-            for m in local.members
-            if m.rom_id in candidate_ids
-        ]
-        for stub in server_only_stubs:
-            rom_id = int(stub["id"])
-            if rom_id not in candidate_ids:
-                continue
-            detail = detail_by_id.get(rom_id)
-            meta = extract_version_metadata(detail) if detail is not None else {}
-            ranking.append(
-                {
-                    "rom_id": rom_id,
-                    "is_main_sibling": live_main_flags.get(rom_id, bool(meta.get("is_main_sibling"))),
-                    "regions": list(meta.get("regions") or []),
-                    "revision": str(meta.get("revision") or ""),
-                    "tags": list(meta.get("tags") or []),
-                    "fs_name_no_ext": stub.get("fs_name_no_ext") or stub.get("name") or "",
-                }
-            )
-        try:
-            return resolve_group_representative(
-                ranking, installed_rom_ids=set(), bound_rom_ids=set(), preferred_region=local.preferred_region
-            )
-        except (ValueError, KeyError) as e:
-            self._logger.warning(f"Version list: default resolution failed: {e}")
-            return None
 
     # ── switch_version ───────────────────────────────────────────────────
 
@@ -627,14 +608,11 @@ class VersionSwitchService:
         an offline switch stays fast. Saves are never deleted or transferred.
 
         On success returns
-        ``{success: True, rom_id, target_installed, launch_options, app_id}``:
-        ``launch_options`` is the target install's full Steam launch command when it
-        is downloaded (the frontend writes it onto the shortcut), or ``""`` for an
-        uninstalled target (the ADR-0009 placeholder). Guards, each a raised
+        ``{success: True, rom_id, target_installed, app_id}``. Guards, each a raised
         refusal: unknown appId → ``not_found``; any group member has an active
         download → ``download_in_progress`` (cancel it first); target outside the
-        group → ``not_in_group``; target bound to a *different* shortcut
-        (grandfathered duplicate, ADR-0021 §5) → ``bound_elsewhere``; a target RomM
+        group → ``not_in_group``; target bound to a *different* shortcut of the
+        game, which would be left with no version → ``bound_elsewhere``; a target RomM
         holds no file for that is not installed here → :class:`NoFileOnRomm`, read
         from the stored column for a local target and from the fetched detail for a
         server-only one; a server-only target whose detail the aggregate rejects →
@@ -662,11 +640,8 @@ class VersionSwitchService:
             raise Refused("download_in_progress", "Cancel the running download first.")
 
         if target_rom_id == ctx.bound_rom_id:
-            # Already the active version — a harmless no-op. Re-bake its launch
-            # command so the shortcut heals even on this path (uniform shape).
-            launch_options = await self._resolve_launch_options(ctx.bound_rom_id, ctx.bound_installed)
-            await self._record_applied_launch_options(ctx.bound_rom_id, launch_options)
-            return self._switch_success(ctx.bound_rom_id, ctx.bound_installed, launch_options, app_id)
+            # Already the active version — a harmless no-op, answered in the same shape.
+            return self._switch_success(ctx.bound_rom_id, ctx.bound_installed, app_id)
 
         if ctx.target_is_local:
             return await self._switch_to_local_target(app_id, target_rom_id, allow_stranded, ctx)
@@ -699,7 +674,13 @@ class VersionSwitchService:
             raise Refused("not_in_group", _NOT_IN_GROUP_MESSAGE)
 
         return await self._loop.run_in_executor(
-            None, self._persist_and_bind, target_dict, app_id, ctx.platform_slug, ctx.group_key
+            None,
+            self._persist_and_bind,
+            target_dict,
+            app_id,
+            ctx.platform_slug,
+            ctx.group_key,
+            ctx.platform_folder,
         )
 
     async def _switch_to_local_target(
@@ -715,8 +696,8 @@ class VersionSwitchService:
             target_is_server_sibling=False,
         ):
             raise Refused("not_in_group", _NOT_IN_GROUP_MESSAGE)
-        if ctx.target_app_id is not None and ctx.target_app_id != app_id:
-            raise Refused("bound_elsewhere", f"Version {target_rom_id} is already used by another shortcut.")
+        if target_bound_elsewhere(target_app_id=ctx.target_app_id, app_id=app_id):
+            raise Refused("bound_elsewhere", _BOUND_ELSEWHERE_MESSAGE)
         if not ctx.target_playable:
             raise NoFileOnRomm(NO_FILE_ON_ROMM_MESSAGE)
         await self._refuse_stranding_saves(ctx, allow_stranded)
@@ -771,65 +752,24 @@ class VersionSwitchService:
         )
 
     async def _switch_local(self, app_id: int, target_rom_id: int, group_key: str | None) -> dict[str, Any]:
-        """Rebind a local target (TOCTOU re-check in the write UoW), then re-bake.
+        """Rebind a local target (TOCTOU re-check in the write UoW).
 
         The write UoW re-verifies the SQLite facts (group membership,
         bound-elsewhere) against the fresh rows so a download or rebind that
         landed since the pre-write reads decides, and reports whether the target
-        is downloaded. The relaunch resolver runs *after* the write UoW closes (it
-        opens its own — the nested ``BEGIN IMMEDIATE`` would deadlock).
+        is downloaded.
         """
         target_installed = await self._loop.run_in_executor(
             None, self._rebind_local_io, app_id, target_rom_id, group_key
         )
-        launch_options = await self._resolve_launch_options(target_rom_id, target_installed)
-        await self._record_applied_launch_options(target_rom_id, launch_options)
-        return self._switch_success(target_rom_id, target_installed, launch_options, app_id)
-
-    async def _record_applied_launch_options(self, rom_id: int, launch_options: str) -> None:
-        """Record *launch_options* as ``rom_id``'s applied shortcut state (#1383).
-
-        A version switch moves the binding and the frontend writes the resolved
-        launch command onto the (sticky) shortcut, so recording it keeps the next
-        sync from re-touching the now-correct shortcut. Sixth of the six
-        recorded-state writer sites. Runs its own short write UoW on the executor,
-        outside any open UoW.
-        """
-        await self._loop.run_in_executor(None, self._record_applied_launch_options_io, rom_id, launch_options)
-
-    def _record_applied_launch_options_io(self, rom_id: int, launch_options: str) -> None:
-        with self._uow_factory() as uow:
-            rom = uow.roms.get(int(rom_id))
-            if rom is None:
-                return
-            rom.record_applied_launch_options(launch_options)
-            uow.roms.set_applied_launch_options(int(rom_id), rom.applied_launch_options)
-
-    async def _resolve_launch_options(self, rom_id: int, installed: bool) -> str:
-        """Resolve the full Steam launch command for a just-bound installed ROM.
-
-        Returns ``""`` for an uninstalled ROM (the ADR-0009 placeholder). For an
-        installed ROM the relaunch resolver (a UoW-opening seam, run on the
-        executor outside any open UoW) composes the command. A ``None`` from an
-        installed, freshly-bound ROM is an unexpected resolver miss — logged
-        loudly and downgraded to ``""`` so the committed rebind still succeeds
-        rather than faking a failure.
-        """
-        if not installed:
-            return ""
-        item = await self._loop.run_in_executor(None, self._relaunch_resolver.relaunch_item_for_rom, rom_id)
-        if item is None:
-            self._logger.error(f"Version switch: relaunch resolve returned nothing for installed rom {rom_id}")
-            return ""
-        return item.get("launch_options", "")
+        return self._switch_success(target_rom_id, target_installed, app_id)
 
     @staticmethod
-    def _switch_success(rom_id: int, installed: bool, launch_options: str, app_id: int) -> dict[str, Any]:
+    def _switch_success(rom_id: int, installed: bool, app_id: int) -> dict[str, Any]:
         return {
             "success": True,
             "rom_id": rom_id,
             "target_installed": installed,
-            "launch_options": launch_options,
             "app_id": app_id,
         }
 
@@ -851,6 +791,7 @@ class VersionSwitchService:
                 bound_label=fs_name_stem(bound.fs_name),
                 group_key=group_key,
                 platform_slug=bound.platform_slug,
+                platform_folder=bound.platform_fs_slug,
                 target_is_local=target_local is not None,
                 target_group_key=target_local.sibling_group_key if target_local is not None else None,
                 target_app_id=target_local.shortcut_app_id if target_local is not None else None,
@@ -882,8 +823,7 @@ class VersionSwitchService:
         facts against the fresh rows inside the write transaction — group
         membership and bound-elsewhere — so the committed decision is consistent.
         Raises a ``not_in_group`` or ``bound_elsewhere`` refusal before it writes
-        anything, or returns whether the target is downloaded; the caller resolves
-        the launch command outside this UoW (the relaunch resolver opens its own).
+        anything, or returns whether the target is downloaded.
 
         In the same UoW it forgets the target's cover record and hand-over by
         :func:`domain.artwork_slot_outcome.binding_forgets_cover_record`: the
@@ -902,8 +842,8 @@ class VersionSwitchService:
                 target_is_server_sibling=False,
             ):
                 raise Refused("not_in_group", _NOT_IN_GROUP_MESSAGE)
-            if target.shortcut_app_id is not None and target.shortcut_app_id != app_id:
-                raise Refused("bound_elsewhere", f"Version {target_rom_id} is already used by another shortcut.")
+            if target_bound_elsewhere(target_app_id=target.shortcut_app_id, app_id=app_id):
+                raise Refused("bound_elsewhere", _BOUND_ELSEWHERE_MESSAGE)
             previous_app_id = target.shortcut_app_id
             target.bind_shortcut(app_id)
             uow.roms.save(target)
@@ -914,7 +854,12 @@ class VersionSwitchService:
             return uow.rom_installs.get(target_rom_id) is not None
 
     def _persist_and_bind(
-        self, target_dict: dict[str, Any], app_id: int, fallback_platform: str, bound_group_key: str | None
+        self,
+        target_dict: dict[str, Any],
+        app_id: int,
+        fallback_platform: str,
+        bound_group_key: str | None,
+        fallback_folder: str | None,
     ) -> dict[str, Any]:
         """Persist a server-only target (server-derived facts) and bind it.
 
@@ -922,10 +867,10 @@ class VersionSwitchService:
         extraction, binds it to ``app_id`` (the repository's collision-unbind
         clears the old representative), and returns the switch success. A
         server-only target has no ``rom_installs`` row, so it is never installed —
-        ``target_installed`` is ``False`` and ``launch_options`` the empty
-        placeholder. Siblings share a platform, so the bound group's
+        ``target_installed`` is ``False``. Siblings share a platform, so the bound group's
         ``platform_slug`` backstops a detail that omits it (``Rom.synced`` requires
-        a non-empty slug). A detail that the aggregate rejects (bad id, no
+        a non-empty slug), and its ``fs_slug`` (*fallback_folder*) one that
+        omits ``platform_fs_slug``. A detail that the aggregate rejects (bad id, no
         resolvable slug) fails ``invalid_target`` — the target is a sibling, but
         its server payload can't become a local row.
 
@@ -946,12 +891,8 @@ class VersionSwitchService:
                 synced_at=self._clock.now().isoformat(),
                 igdb_id=target_dict.get("igdb_id"),
                 version=VersionMetadata.from_mapping(meta, sibling_group_key=bound_group_key),
-                # Carry the server-reported size like the other available
-                # server-derived facts above (#1395) so a switch to a server-only
-                # sibling shows its download size immediately, not only after the
-                # next sync backfills it.
-                fs_size_bytes=target_dict.get("fs_size_bytes"),
                 has_file_on_disk=has_file_on_romm(target_dict),
+                platform_fs_slug=target_dict.get("platform_fs_slug") or fallback_folder,
             )
         except (ValueError, KeyError) as e:
             self._logger.warning(f"Version switch: could not build target row: {e}")
@@ -961,12 +902,6 @@ class VersionSwitchService:
                 f"Version {target_rom_id}'s server details could not be turned into a local version.",
             ) from e
         rom.bind_shortcut(app_id)
-        # A server-only target is never installed, so its shortcut carries the
-        # empty placeholder — record that applied state so the next sync skips it
-        # (#1383). Same write UoW as the bind (this whole method runs on the
-        # executor, no UoW open on entry).
-        rom.record_applied_launch_options("")
         with self._uow_factory() as uow:
             uow.roms.save(rom)
-            uow.roms.set_applied_launch_options(rom.rom_id, rom.applied_launch_options)
-        return self._switch_success(rom.rom_id, False, "", app_id)
+        return self._switch_success(rom.rom_id, False, app_id)

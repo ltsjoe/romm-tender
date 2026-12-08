@@ -61,7 +61,7 @@ class TestToEventPayload:
         assert "new_shortcut_count" not in payload
 
     def test_virtual_type_defaults_to_none_and_stays_off_the_wire(self):
-        """virtual_type is reporter-internal (#1539): defaults None, never in the payload."""
+        """virtual_type is internal to the run finalizer (#1539): defaults None, never in the payload."""
         unit = WorkUnit(type="collection", id="7", name="Faves", slug="", rom_count=4, collection_kind="standard")
         assert unit.virtual_type is None
         assert "virtual_type" not in unit.to_event_payload()
@@ -79,6 +79,20 @@ class TestToEventPayload:
         assert unit.virtual_type == "franchise"
         # Still internal — the sync_plan / sync_apply_unit payload carries only kind.
         assert "virtual_type" not in unit.to_event_payload()
+
+
+class TestAnUnknownRomCount:
+    """#2761 D5: a platform whose listing gave no count is planned at 0, and the plan sends no count for it."""
+
+    def test_it_is_planned_at_zero_and_the_plan_carries_no_count(self):
+        unit = WorkUnit(type="platform", id=1, name="GBA", slug="gba", rom_count=None)
+
+        assert (unit.planned_count(), unit.estimated_items(), unit.to_event_payload()["rom_count"]) == (0, 0, None)
+
+    def test_a_known_count_is_planned_as_it_is(self):
+        unit = WorkUnit(type="platform", id=1, name="GBA", slug="gba", rom_count=7)
+
+        assert (unit.planned_count(), unit.to_event_payload()["rom_count"]) == (7, 7)
 
 
 class TestEstimatedItems:

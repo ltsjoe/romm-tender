@@ -45,7 +45,7 @@ class FakeRomRepository:
                     other.unbind_shortcut()
         stored = copy.deepcopy(rom)
         # Mirror SqliteRomRepository.save(): the pin-only columns
-        # (emulator_override / selected_disc / applied_launch_options / chosen_sgdb_id /
+        # (emulator_override / selected_disc / shortcut_applied / chosen_sgdb_id /
         # artwork_checked_at) are EXCLUDED
         # from the sync UPSERT, so a re-save preserves the existing row's values
         # rather than overwriting them from the (fresh, default-None) incoming Rom.
@@ -56,7 +56,7 @@ class FakeRomRepository:
         if existing is not None:
             stored.emulator_override = existing.emulator_override
             stored.selected_disc = existing.selected_disc
-            stored.applied_launch_options = existing.applied_launch_options
+            stored.shortcut_applied = existing.shortcut_applied
             stored.chosen_sgdb_id = existing.chosen_sgdb_id
             stored.artwork_checked_at = existing.artwork_checked_at
         self._roms[rom.rom_id] = stored
@@ -67,8 +67,8 @@ class FakeRomRepository:
     def iter_all(self) -> Iterator[Rom]:
         return iter([copy.deepcopy(rom) for rom in self._roms.values()])
 
-    def iter_by_platform(self, platform_slug: str) -> Iterator[Rom]:
-        return iter([copy.deepcopy(rom) for rom in self._roms.values() if rom.platform_slug == platform_slug])
+    def iter_by_platform_folder(self, platform_folder: str) -> Iterator[Rom]:
+        return iter([copy.deepcopy(rom) for rom in self._roms.values() if rom.platform_fs_slug == platform_folder])
 
     def iter_by_group_key(self, group_key: str) -> Iterator[Rom]:
         # Mirrors the SQLite ``WHERE sibling_group_key = ?``: NULL never compares
@@ -90,20 +90,18 @@ class FakeRomRepository:
     def count_bound(self) -> int:
         return sum(1 for rom in self._roms.values() if rom.shortcut_app_id is not None)
 
-    def get_bound_platform_slugs(self) -> set[str]:
+    def get_bound_platform_folders(self) -> set[str]:
         return {
-            rom.platform_slug for rom in self._roms.values() if rom.platform_slug and rom.shortcut_app_id is not None
+            rom.platform_fs_slug
+            for rom in self._roms.values()
+            if rom.platform_fs_slug and rom.shortcut_app_id is not None
         }
 
-    def set_emulator_override(self, rom_id: int, label: str | None) -> None:
+    def set_emulator_override(self, rom_id: int, label: str | None, source: str | None = "retrodeck") -> None:
         rom = self._roms.get(rom_id)
         if rom is not None:
             rom.emulator_override = label
-
-    def get_all_emulator_overrides(self) -> dict[int, str]:
-        return {
-            rom_id: rom.emulator_override for rom_id, rom in self._roms.items() if rom.emulator_override is not None
-        }
+            rom.emulator_override_source = source
 
     def set_selected_disc(self, rom_id: int, filename: str | None) -> None:
         rom = self._roms.get(rom_id)
@@ -120,19 +118,14 @@ class FakeRomRepository:
         if rom is not None:
             rom.artwork_checked_at = checked_at
 
-    def set_applied_launch_options(self, rom_id: int, launch_options: str | None) -> None:
+    def set_shortcut_applied(self, rom_id: int, applied: bool) -> None:
         rom = self._roms.get(rom_id)
         if rom is not None:
-            rom.applied_launch_options = launch_options
+            rom.shortcut_applied = applied
 
-    def clear_all_applied_launch_options(self) -> None:
+    def clear_all_shortcut_applied(self) -> None:
         for rom in self._roms.values():
-            rom.applied_launch_options = None
-
-    def set_fs_size_bytes(self, rom_id: int, size: int | None) -> None:
-        rom = self._roms.get(rom_id)
-        if rom is not None:
-            rom.fs_size_bytes = size
+            rom.shortcut_applied = False
 
     def _snapshot(self) -> dict[int, Rom]:
         return copy.deepcopy(self._roms)

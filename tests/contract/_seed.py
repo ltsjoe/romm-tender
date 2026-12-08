@@ -15,11 +15,12 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from typing import TYPE_CHECKING, Any
 
 from domain.platform_sync_state import PlatformSyncState
 from domain.rom import Rom
-from domain.rom_install import RomInstall
+from domain.rom_install import InstallOrigin, RomInstall
 from domain.rom_save_sync_state import RomSaveSyncState
 from domain.sync_run import SyncRun, SyncRunStatus
 from domain.version_metadata import VersionMetadata
@@ -46,6 +47,7 @@ def seed_rom(
     rom_id: int,
     *,
     platform_slug: str = "gba",
+    platform_folder: str | None = None,
     shortcut_app_id: int | None = BIND_TO_ROM_ID,
 ) -> None:
     """Seed a ``Rom`` registry row (the FK anchor for per-ROM child writes).
@@ -57,7 +59,8 @@ def seed_rom(
     Unbound is ``NULL``, never ``0``: the ``003`` partial unique index is
     ``WHERE shortcut_app_id IS NOT NULL`` and ADR-0007 reads NULL as the unbound
     state, so a literal ``0`` would still be a binding — one that no bound-row
-    read would skip.
+    read would skip. ``platform_folder`` is the platform's folder in RomM; the
+    seeded platforms keep it equal to their slug unless one is given.
     """
     with harness.uow_factory() as uow:
         uow.roms.save(
@@ -68,6 +71,7 @@ def seed_rom(
                 fs_name=f"rom-{rom_id}",
                 shortcut_app_id=rom_id if shortcut_app_id == BIND_TO_ROM_ID else shortcut_app_id,
                 synced_at="2026-01-01T00:00:00",
+                platform_fs_slug=platform_folder or platform_slug,
             )
         )
 
@@ -123,7 +127,7 @@ def seed_platform_stamp(
     """
     with harness.uow_factory() as uow:
         uow.platform_sync_state.save(
-            PlatformSyncState.stamp(platform_slug=platform_slug, at=completed_at, rom_count=rom_count)
+            PlatformSyncState.stamp(platform_folder=platform_slug, at=completed_at, rom_count=rom_count)
         )
 
 
@@ -134,6 +138,7 @@ def seed_install(
     system: str = "gba",
     platform_slug: str = "gba",
     file_name: str = "game.gba",
+    fetched_size_bytes: int | None = None,
 ) -> str:
     """Seed a ``RomInstall`` (seeds the ``Rom`` FK first). Returns the file path."""
     seed_rom(harness, rom_id, platform_slug=platform_slug)
@@ -147,6 +152,8 @@ def seed_install(
                 platform_slug=platform_slug,
                 system=system,
                 installed_at="2026-01-01T00:00:00",
+                fetched_size_bytes=fetched_size_bytes,
+                origin=InstallOrigin.DOWNLOADED,
             )
         )
     return file_path
@@ -172,7 +179,7 @@ def seed_group_member(
     self-bound ROM), this sets ``sibling_group_key`` and takes an explicit
     ``shortcut_app_id`` so a version-switch / #1298 supersede contract test can
     build a real multi-version group (bound representative / unbound install /
-    grandfathered separate shortcut). Returns the install file path when
+    a sibling bound to another shortcut). Returns the install file path when
     ``installed`` (its stem is the save-file basename the drift/sync discovery
     derives — ``find_save_files`` keys off the install path, not the roms row),
     else ``None``.
@@ -182,6 +189,7 @@ def seed_group_member(
             Rom.synced(
                 rom_id=rom_id,
                 platform_slug=platform_slug,
+                platform_fs_slug=platform_slug,
                 name=name or f"rom-{rom_id}",
                 fs_name=name or f"rom-{rom_id}",
                 shortcut_app_id=shortcut_app_id,
@@ -205,6 +213,7 @@ def seed_group_member(
                 platform_slug=platform_slug,
                 system=system,
                 installed_at="2026-01-01T00:00:00",
+                origin=InstallOrigin.DOWNLOADED,
             )
         )
     return file_path
@@ -276,13 +285,14 @@ def seed_server_save(harness: ContractHarness, **kwargs: Any) -> dict[str, Any]:
 
 # A minimal, real-shaped es_systems.xml: one ``gba`` system with an mGBA
 # default (first %CORE_RETROARCH% command) and a VBA Next alternative — two
-# bakeable libretro cores a core-selection contract test can pin/clear between.
+# libretro cores a core-selection contract test can pin/clear between.
 _DEFAULT_ES_SYSTEMS_XML = """\
 <?xml version="1.0"?>
 <systemList>
   <system>
     <name>gba</name>
     <path>%ROMPATH%/gba</path>
+    <extension>.gba .GBA .7z .7Z .zip .ZIP</extension>
     <command label="mGBA">%EMULATOR_RETROARCH% -L %CORE_RETROARCH%/mgba_libretro.so %ROM%</command>
     <command label="VBA Next">%EMULATOR_RETROARCH% -L %CORE_RETROARCH%/vba_next_libretro.so %ROM%</command>
   </system>
@@ -375,12 +385,53 @@ def seed_es_systems(harness: ContractHarness, xml: str | None = None) -> None:
     and the RetroDECK marker rides along because a catalogue is only ever read
     through a detected installation. The default seeds a single ``gba`` system
     with an mGBA default and a VBA Next alternative.
+
+    RetroArch and every core the catalogue names are laid down with it
+    (:func:`_seed_retroarch`), because whether a libretro entry is installed is
+    the resolver's answer too, and without them none would be.
     """
     seed_retrodeck_marker(harness)
+    catalogue = xml if xml is not None else _DEFAULT_ES_SYSTEMS_XML
     dest = os.path.join(_systems_linux_dir(harness), "es_systems.xml")
     os.makedirs(os.path.dirname(dest), exist_ok=True)
     with open(dest, "w") as f:
-        f.write(xml if xml is not None else _DEFAULT_ES_SYSTEMS_XML)
+        f.write(catalogue)
+    _seed_retroarch(harness, catalogue)
+
+
+# ES-DE's custom find-rules layer, which wins over the bundled one name by name:
+# RetroArch's own rules go here, so a test's bundled es_find_rules.xml
+# (seed_es_find_rules) never has to repeat them.
+_RETROARCH_FIND_RULES_XML = """\
+<?xml version="1.0"?>
+<ruleList>
+  <emulator name="RETROARCH">
+    <rule type="staticpath"><entry>/app/retrodeck/components/retroarch/retroarch</entry></rule>
+  </emulator>
+  <core name="RETROARCH">
+    <rule type="corepath"><entry>/var/config/retroarch/cores</entry></rule>
+  </core>
+</ruleList>
+"""
+
+_CORE_RE = re.compile(r"%CORE_RETROARCH%/([\w-]+_libretro\.so)")
+
+
+def _seed_retroarch(harness: ContractHarness, catalogue: str) -> None:
+    """Lay down RetroArch, its find rules and every core *catalogue* names, so the resolver finds each."""
+    config = os.path.dirname(os.path.dirname(_retrodeck_marker_path(harness)))
+    _write(os.path.join(config, "ES-DE", "custom_systems", "es_find_rules.xml"), _RETROARCH_FIND_RULES_XML)
+    _write(
+        os.path.join(_flatpak_files_dir(harness), "retrodeck", "components", "retroarch", "retroarch"), "#!/bin/sh\n"
+    )
+    for core in set(_CORE_RE.findall(catalogue)):
+        _write(os.path.join(config, "retroarch", "cores", core), "")
+
+
+def _write(path: str, text: str) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write(text)
 
 
 def seed_retrodeck_not_set_up(harness: ContractHarness) -> None:
@@ -395,10 +446,10 @@ def seed_retrodeck_not_set_up(harness: ContractHarness) -> None:
 
 
 def seed_es_find_rules(harness: ContractHarness, xml: str) -> None:
-    """Write ``es_find_rules.xml`` beside the seeded ``es_systems.xml``.
+    """Write the bundled ``es_find_rules.xml`` beside the seeded ``es_systems.xml``.
 
-    The sandbox-launcher probe (``resolve_sandbox_launcher``) and the standalone
-    existence probe both read this file, which ES-DE ships in the same
+    The resolver's launch lookup reads it to say whether a standalone emulator
+    is installed and where its launcher lies; ES-DE ships it in the same
     per-flavor ``systems/`` dir as its catalogue.
     """
     dest = os.path.join(_systems_linux_dir(harness), "es_find_rules.xml")
@@ -410,10 +461,10 @@ def seed_es_find_rules(harness: ContractHarness, xml: str) -> None:
 def seed_component_launcher(harness: ContractHarness, component: str) -> str:
     """Create a bundled RetroDECK component launcher; return its SANDBOX path.
 
-    Lays down the on-disk launcher under the flatpak files tree so the existence
-    probe treats the standalone emulator as installed, and returns the
+    Lays down the on-disk launcher under the flatpak files tree so the resolver
+    states the standalone emulator startable, and returns the
     ``/app/retrodeck/components/<component>/component_launcher.sh`` sandbox path —
-    the value ``resolve_sandbox_launcher`` returns and the direct bake carries.
+    the launcher the resolver states.
     """
     host = os.path.join(_flatpak_files_dir(harness), "retrodeck", "components", component, "component_launcher.sh")
     os.makedirs(os.path.dirname(host), exist_ok=True)

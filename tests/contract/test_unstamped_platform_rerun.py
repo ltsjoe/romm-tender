@@ -31,7 +31,7 @@ def _orchestrator(harness):
 
 
 def _dispatcher(harness):
-    return harness.app.services.sync_service._chunk_dispatcher
+    return harness.app.services.sync_service._orchestrator._unit_applier._chunk_dispatcher
 
 
 def _ack_with(bindings):
@@ -59,17 +59,17 @@ def _seed_library(harness) -> None:
         "platform_name": "N64",
         "platform_slug": "n64",
     }
-    harness.settings["enabled_platforms"] = {"1": True}
+    harness.settings["enabled_platforms"] = {"n64": True}
 
 
 async def _run_sync(harness, run_id: str) -> None:
     assert harness.app.services.sync_service._box.try_begin_run(run_id, kind=SyncRunKind.APPLY) is True
-    await _orchestrator(harness)._do_sync_per_unit()
+    await _orchestrator(harness)._do_sync_per_unit(preferred_region="auto")
 
 
 async def _drain_apply(harness, tries: int = 5000) -> None:
     for _ in range(tries):
-        if harness.app.services.sync_service._sync_state is SyncState.IDLE:
+        if harness.app.services.sync_service._box.sync_state is SyncState.IDLE:
             return
         await asyncio.sleep(0.001)
     raise AssertionError("sync_apply_delta's background apply task never finished")

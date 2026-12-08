@@ -11,7 +11,8 @@ pinned method by method, the receiver-shaped narrowing that keeps unrelated
 two-deep calls out, and the documented blind spots — including the asymmetric
 one: a write NAMED like a read passes in silence, which the gate's own texts
 have to say out loud. A gate whose advertised reach outruns its real one is
-worse than none, because the register quotes the advert.
+worse than none, because the register
+(``docs/architecture/invariants/library-sync.md``) quotes the advert.
 """
 
 from __future__ import annotations
@@ -42,9 +43,8 @@ _EXPECTED_READS = frozenset(
         "count",
         "count_bound",
         "get",
-        "get_all_emulator_overrides",
         "get_all_for_rom",
-        "get_bound_platform_slugs",
+        "get_bound_platform_folders",
         "get_by_app_id",
         "get_cache_epoch",
         "get_folders",
@@ -54,7 +54,7 @@ _EXPECTED_READS = frozenset(
         "has_any",
         "iter_all",
         "iter_by_group_key",
-        "iter_by_platform",
+        "iter_by_platform_folder",
         "iter_page",
         "iter_pending_sessions",
         "iter_recent",
@@ -64,7 +64,7 @@ _EXPECTED_READS = frozenset(
 _EXPECTED_WRITES = frozenset(
     {
         "clear",
-        "clear_all_applied_launch_options",
+        "clear_all_shortcut_applied",
         "delete",
         "delete_for_rom",
         "delete_intersecting",
@@ -73,12 +73,11 @@ _EXPECTED_WRITES = frozenset(
         "revoke_skip",
         "save",
         "set",
-        "set_applied_launch_options",
         "set_artwork_checked_at",
         "set_chosen_sgdb_id",
         "set_emulator_override",
-        "set_fs_size_bytes",
         "set_selected_disc",
+        "set_shortcut_applied",
     }
 )
 
@@ -137,8 +136,8 @@ class TestWritesAreFlagged:
     def test_flags_setters_and_clears_and_replace_all(self, scan):
         findings = scan(
             "def go(uow):\n"
-            "    uow.roms.set_applied_launch_options(1, '')\n"
-            "    uow.roms.clear_all_applied_launch_options()\n"
+            "    uow.roms.set_shortcut_applied(1, True)\n"
+            "    uow.roms.clear_all_shortcut_applied()\n"
             "    uow.platform_sync_state.clear()\n"
             "    uow.firmware_cache.replace_all([])\n"
             "    uow.kv_config.set('k', 'v')\n"
@@ -174,9 +173,8 @@ class TestReadsAreNotFlagged:
             "def go(uow):\n"
             "    uow.roms.get(1)\n"
             "    uow.roms.get_by_app_id(2)\n"
-            "    uow.roms.get_all_emulator_overrides()\n"
             "    uow.roms.iter_all()\n"
-            "    uow.roms.iter_by_platform('n64')\n"
+            "    uow.roms.iter_by_platform_folder('n64')\n"
             "    uow.roms.iter_by_group_key('k')\n"
             "    uow.roms.count()\n"
             "    uow.rom_metadata.iter_page(0, 10)\n"
@@ -265,6 +263,12 @@ class TestTables:
         )
         assert {name for name in methods if check._is_read(name)} == _EXPECTED_READS
 
+    def test_the_library_views_are_declared_read_only(self):
+        # ``test_the_real_module_is_clean`` scans only what the table declares,
+        # so without this entry views.py would go unchecked and every test
+        # would stay green.
+        assert "backend/services/library/views.py" in check.READ_ONLY_MODULES
+
     def test_the_pinned_partition_covers_both_directions(self):
         # Guards the assertion above against a vacuous pass: neither half may be
         # empty, and no name may sit in both.
@@ -275,6 +279,8 @@ class TestTables:
 
 class TestReadShapedWriteBlindSpot:
     """The asymmetry the docstring and the register entry both state.
+
+    The entry is in ``docs/architecture/invariants/library-sync.md``.
 
     A read named outside the shapes fails loud (safe); a WRITE named like a read
     passes in silence. These two pin the direction so the texts cannot claim the

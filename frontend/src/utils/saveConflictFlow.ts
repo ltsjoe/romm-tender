@@ -67,16 +67,27 @@ export type ConflictResolveOutcome = { ok: true; toast: string } | { ok: false; 
  * Resolve one conflict with the user's chosen side. Never throws: a refusal or a
  * throw comes back as `{ ok: false }`, already logged.
  *
- * - Keep Local → the backend POSTs the local save to the server (overwrite=true)
+ * - Keep Local → the backend makes the local save the server's: it uploads it (overwrite=true), or adopts the
+ *   server copy where the contents already match
  * - Use Server → the backend downloads the server save over the local one
+ *
+ * `beforeStart` is true only for a conflict the launch check found, before the
+ * game starts: anywhere else the backend refuses a game that is running.
  */
 export async function resolveOneConflict(
   conflict: SyncConflict,
   action: SyncConflictAction,
+  beforeStart = false,
 ): Promise<ConflictResolveOutcome> {
   const call = `resolveSyncConflict(${conflict.rom_id}, ${conflict.filename}, ${action})`;
   try {
-    const result = await resolveSyncConflict(conflict.rom_id, conflict.filename, conflict.server_save_id, action);
+    const result = await resolveSyncConflict(
+      conflict.rom_id,
+      conflict.filename,
+      conflict.server_save_id,
+      action,
+      beforeStart,
+    );
     if (!result.success) {
       if (result.reason === "stale_conflict") {
         logError(`${call} stale: ${result.message ?? ""}`);
@@ -90,7 +101,7 @@ export async function resolveOneConflict(
       ok: true,
       toast:
         action === "keep_local"
-          ? "Conflict resolved — kept your local save (uploaded to server)."
+          ? "Conflict resolved — kept your local save."
           : "Conflict resolved — used the server save · your local was backed up.",
     };
   } catch (e) {

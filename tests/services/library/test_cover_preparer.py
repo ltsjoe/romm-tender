@@ -1,7 +1,7 @@
 """Tests for CoverPreparer — one work unit's covers, made ready before the apply.
 
 The preparer is reached through the library façade
-(``library.sync._cover_preparer``) so every test drives the same
+(``library.cover_preparer``) so every test drives the same
 instance the orchestrator holds, over the shared state box the cancel signal
 lands on.
 
@@ -29,21 +29,20 @@ import pytest
 from domain.sync_diff import BIND_ROM_ID_KEY
 from domain.sync_state import SyncState
 from domain.work_unit import WorkUnit
-from tests.services.library._helpers import _fake_wait_set_event, _seed_platform, _seed_rom_row, _use_fake_romm
+from tests.services.library._helpers import _fake_wait_set_event, _seed_platform, _seed_rom_row
 
 
 class TestDownloadArtworkDelegation:
     """Tests for _download_artwork."""
 
     @pytest.mark.asyncio
-    async def test_delegates_to_artwork_manager(self, library):
+    async def test_delegates_to_artwork_manager(self, make_library):
         """When _artwork is bound, the call is forwarded with progress + cancel hooks."""
         fake_download = AsyncMock(return_value={1: "/path/a.png", 2: "/path/b.png"})
-        library.sync._cover_preparer._artwork = MagicMock()
-        library.sync._cover_preparer._artwork.download_artwork = fake_download
+        library = make_library(artwork=MagicMock(download_artwork=fake_download))
 
         roms = [{"id": 1, "name": "A"}, {"id": 2, "name": "B"}]
-        result = await library.sync._cover_preparer._download_artwork(roms, progress_step=3, progress_total_steps=7)
+        result = await library.cover_preparer._download_artwork(roms, progress_step=3, progress_total_steps=7)
 
         assert result == {1: "/path/a.png", 2: "/path/b.png"}
         fake_download.assert_called_once()
@@ -58,13 +57,12 @@ class TestDownloadArtworkDelegation:
         assert is_cancelling() is True
 
     @pytest.mark.asyncio
-    async def test_forwards_unit_label_to_artwork(self, library):
+    async def test_forwards_unit_label_to_artwork(self, make_library):
         """The unit display name is threaded through as the cover-progress label."""
         fake_download = AsyncMock(return_value={})
-        library.sync._cover_preparer._artwork = MagicMock()
-        library.sync._cover_preparer._artwork.download_artwork = fake_download
+        library = make_library(artwork=MagicMock(download_artwork=fake_download))
 
-        await library.sync._cover_preparer._download_artwork(
+        await library.cover_preparer._download_artwork(
             [{"id": 1, "name": "A"}], progress_step=1, progress_total_steps=1, label="Game Boy Advance"
         )
 
@@ -79,11 +77,11 @@ class TestAttachUnitCoverPaths:
     to it and how its answer is distributed, not what it fetches.
     """
 
-    _UNIT = WorkUnit(type="platform", id=1, name="N64", slug="n64", rom_count=3)
+    _UNIT = WorkUnit(type="platform", id=1, name="N64", slug="n64", platform_folder="n64", rom_count=3)
 
     @staticmethod
     def _preparer(library, cover_paths):
-        preparer = library.sync._cover_preparer
+        preparer = library.cover_preparer
         preparer._download_artwork = AsyncMock(return_value=cover_paths)
         return preparer
 
@@ -159,7 +157,7 @@ class TestAttachUnitCoverPaths:
         """When ArtworkService applied a different source than the ROM's fresh
         ``path_cover`` — the #1450 ``url_cover`` fallback — the accumulator's value
         is what the commit persists."""
-        preparer = library.sync._cover_preparer
+        preparer = library.cover_preparer
 
         async def download(_roms, *, applied_sources: dict[int, str], **_kwargs):
             applied_sources[10] = "https://cdn.example/fallback.png"
@@ -188,9 +186,8 @@ class TestCoverRefreshPass:
 
     @staticmethod
     def _apply_setup(library, fake_romm_api):
-        _use_fake_romm(library, fake_romm_api)
-        library.sync._cover_preparer._download_artwork = AsyncMock(return_value={})
-        library.sync._chunk_dispatcher._wait_for_unit_complete = _fake_wait_set_event
+        library.cover_preparer._download_artwork = AsyncMock(return_value={})
+        library.chunk_dispatcher._wait_for_unit_complete = _fake_wait_set_event
         library.sync._box.sync_state = SyncState.RUNNING
         library.sync._box.current_sync_id = "run-cover"
 
@@ -205,11 +202,12 @@ class TestCoverRefreshPass:
         return Path(library.artwork._cover_cache_dir) / f"{rom_id}.png"
 
     @pytest.mark.asyncio
-    async def test_changed_cover_on_delta_skipped_rom_rides_first_chunk(self, library, fake_romm_api, emit):
+    async def test_changed_cover_on_delta_skipped_rom_rides_first_chunk(self, make_library, fake_romm_api, emit):
         # rom 10 is content-unchanged (delta-skipped: no shortcut emitted) but its
         # server cover source changed. The pass re-downloads the cache, persists
         # the fresh fingerprint, and the {rom_id, app_id} entry rides chunk 0 so
         # the frontend re-applies the tile.
+        library = make_library(romm_api=fake_romm_api)
         self._apply_setup(library, fake_romm_api)
         _seed_platform(
             fake_romm_api,
@@ -219,12 +217,12 @@ class TestCoverRefreshPass:
             roms=[{"id": 10, "name": "Keep", "fs_name": "keep.z64", "path_cover_large": self._NEW}],
         )
         fake_romm_api.download_payloads[f"cover:{self._NEW}"] = b"fresh cover bytes"
-        library.settings["enabled_platforms"] = {"1": True}
+        library.settings["enabled_platforms"] = {"n64": True}
         _seed_rom_row(
             library, 10, app_id=1010, platform_slug="n64", name="Keep", fs_name="keep.z64", cover_source=self._OLD
         )
 
-        await library.sync._orchestrator._do_sync_per_unit()
+        await library.sync._orchestrator._do_sync_per_unit(preferred_region="auto")
 
         events = self._apply_unit_events(emit)
         assert len(events) == 1
@@ -236,9 +234,10 @@ class TestCoverRefreshPass:
             assert uow.roms.get(10).cover_source == self._NEW
 
     @pytest.mark.asyncio
-    async def test_null_fingerprint_adopts_without_refresh_entry(self, library, fake_romm_api, emit):
+    async def test_null_fingerprint_adopts_without_refresh_entry(self, make_library, fake_romm_api, emit):
         # A pre-#1386 row (fingerprint NULL) with an existing cache file adopts
         # the fresh fingerprint silently: no download, no refresh entry.
+        library = make_library(romm_api=fake_romm_api)
         self._apply_setup(library, fake_romm_api)
         _seed_platform(
             fake_romm_api,
@@ -247,13 +246,13 @@ class TestCoverRefreshPass:
             slug="n64",
             roms=[{"id": 10, "name": "Keep", "fs_name": "keep.z64", "path_cover_large": self._NEW}],
         )
-        library.settings["enabled_platforms"] = {"1": True}
+        library.settings["enabled_platforms"] = {"n64": True}
         _seed_rom_row(library, 10, app_id=1010, platform_slug="n64", name="Keep", fs_name="keep.z64", cover_source=None)
         cache = self._cache_file(library, 10)
         cache.parent.mkdir(parents=True, exist_ok=True)
         cache.write_bytes(b"pre-existing cache")
 
-        await library.sync._orchestrator._do_sync_per_unit()
+        await library.sync._orchestrator._do_sync_per_unit(preferred_region="auto")
 
         events = self._apply_unit_events(emit)
         assert len(events) == 1
@@ -264,9 +263,10 @@ class TestCoverRefreshPass:
             assert uow.roms.get(10).cover_source == self._NEW
 
     @pytest.mark.asyncio
-    async def test_refreshes_ride_only_the_first_chunk(self, library, fake_romm_api, monkeypatch, emit):
+    async def test_refreshes_ride_only_the_first_chunk(self, make_library, fake_romm_api, monkeypatch, emit):
         # Four changed items at chunk size 2 → two chunks; rom 1's cover also
         # changed. The refresh entry rides chunk 0 only; chunk 1 carries [].
+        library = make_library(romm_api=fake_romm_api)
         from services.library import chunk_dispatcher
 
         self._apply_setup(library, fake_romm_api)
@@ -286,7 +286,7 @@ class TestCoverRefreshPass:
                 for i in range(1, 5)
             ],
         )
-        library.settings["enabled_platforms"] = {"1": True}
+        library.settings["enabled_platforms"] = {"n64": True}
         for i in range(1, 5):
             # Old names → every item classifies "changed" and is emitted.
             _seed_rom_row(
@@ -299,7 +299,7 @@ class TestCoverRefreshPass:
                 cover_source=self._OLD if i == 1 else None,
             )
 
-        await library.sync._orchestrator._do_sync_per_unit()
+        await library.sync._orchestrator._do_sync_per_unit(preferred_region="auto")
 
         events = self._apply_unit_events(emit)
         assert len(events) == 2
@@ -307,9 +307,10 @@ class TestCoverRefreshPass:
         assert events[1]["cover_refreshes"] == []
 
     @pytest.mark.asyncio
-    async def test_headroom_clips_refresh_list_before_emit(self, library, fake_romm_api, emit):
+    async def test_headroom_clips_refresh_list_before_emit(self, make_library, fake_romm_api, emit):
         # A live RSS reading leaves headroom for exactly ONE transient cover after
         # the (empty) chunk's own cost: two refreshes clip to one — never a pause.
+        library = make_library(romm_api=fake_romm_api)
         from domain.session_budget import CLIFF_KB, COVER_TRANSIENT_KB
 
         self._apply_setup(library, fake_romm_api)
@@ -326,7 +327,7 @@ class TestCoverRefreshPass:
                 {"id": 2, "name": "B", "fs_name": "b.z64", "path_cover_large": "/b.png?ts=2026-07-11 12:00:00"},
             ],
         )
-        library.settings["enabled_platforms"] = {"1": True}
+        library.settings["enabled_platforms"] = {"n64": True}
         _seed_rom_row(
             library, 1, app_id=1001, platform_slug="n64", name="A", fs_name="a.z64", cover_source="/a.png?ts=old"
         )
@@ -334,7 +335,7 @@ class TestCoverRefreshPass:
             library, 2, app_id=1002, platform_slug="n64", name="B", fs_name="b.z64", cover_source="/b.png?ts=old"
         )
 
-        await library.sync._orchestrator._do_sync_per_unit()
+        await library.sync._orchestrator._do_sync_per_unit(preferred_region="auto")
 
         events = self._apply_unit_events(emit)
         assert len(events) == 1, "the refreshes must never pause the run"
@@ -348,13 +349,12 @@ class TestCoverRefreshPass:
     # ── delegation ───────────────────────────────────────────────
 
     @pytest.mark.asyncio
-    async def test_refresh_delegates_to_artwork_manager(self, library):
+    async def test_refresh_delegates_to_artwork_manager(self, make_library):
         fake_refresh = AsyncMock(return_value=[{"rom_id": 1, "app_id": 10}])
-        library.sync._cover_preparer._artwork = MagicMock()
-        library.sync._cover_preparer._artwork.refresh_changed_covers = fake_refresh
+        library = make_library(artwork=MagicMock(refresh_changed_covers=fake_refresh))
 
         registry = {"1": {"app_id": 10, "cover_source": "/old.png?ts=1"}}
-        result = await library.sync._cover_preparer.refresh_changed_covers(
+        result = await library.cover_preparer.refresh_changed_covers(
             [{"id": 1, "name": "A"}], registry, progress_step=3, progress_total_steps=7, label="N64"
         )
 

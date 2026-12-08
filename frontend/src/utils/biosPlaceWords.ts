@@ -13,8 +13,21 @@
  * Library, "BIOS files").
  */
 
-import type { BiosFileStatus, BiosKeptLink, StoreOnly } from "../types";
-import { sourceName } from "./emulatorSourceWording";
+import type {
+  AnsweringSource,
+  BiosFileStatus,
+  BiosStatus,
+  BiosKeptLink,
+  PlatformSystemAnswer,
+  PlatformSystemReason,
+  StoreOnly,
+} from "../types";
+import {
+  emulatorDataReasonSentence,
+  isPlatformSystemReason,
+  PLATFORM_SYSTEM_FACTS,
+  sourceName,
+} from "./emulatorSourceWording";
 
 /** The fields the lines are read off — both surfaces' row shapes carry them. */
 export type PlaceRow = Pick<
@@ -46,16 +59,9 @@ export interface RowAttempt {
 
 /**
  * The lines under one requirement row. *emulator* names the emulator the row
- * is shown for, which the missing-folder line asks the reader to start;
- * *platformName* names a platform by its slug, where the surface knows the
- * name, for the line about another platform's store copy.
+ * is shown for, which the missing-folder line asks the reader to start.
  */
-export function biosPlaceLines(
-  row: PlaceRow,
-  emulator: string | null,
-  attempt: RowAttempt = {},
-  platformName: (slug: string) => string = (slug) => slug,
-): string[] {
+export function biosPlaceLines(row: PlaceRow, emulator: string | null, attempt: RowAttempt = {}): string[] {
   const lines: string[] = [];
   // A folder declaration is a row of its own only while nothing lies in it and
   // no library file is recognised for it.
@@ -79,7 +85,7 @@ export function biosPlaceLines(
     // there — a file, or another platform's link — is not worded.
     lines.push(`${emulator ?? "The emulator"} is not installed here, so Tender links nothing for it.`);
   } else {
-    lines.push(...linkLines(row, platformName));
+    lines.push(...linkLines(row));
   }
   if (attempt.linkFailure) lines.push(`Could not place a link at ${row.local_path}: ${attempt.linkFailure}`);
   if (attempt.damaged) lines.push(DOWNLOAD_DAMAGED);
@@ -87,12 +93,12 @@ export function biosPlaceLines(
   return lines;
 }
 
-function linkLines(row: PlaceRow, platformName: (slug: string) => string): string[] {
+function linkLines(row: PlaceRow): string[] {
   switch (row.link) {
     case "not_linked":
       return ["In Tender's firmware store, not linked here yet"];
     case "linked_elsewhere":
-      return [`Linked to Tender's copy for ${row.linked_for_name ?? platformName(row.linked_for ?? "")}`];
+      return [`Linked to Tender's copy for ${row.linked_for_name ?? ""}`];
     case "occupied":
       if (row.satisfied === false) return ["Another file lies here, and the emulator does not accept it"];
       return row.satisfied === null ? ["Another file lies here; it could not be checked"] : [];
@@ -100,6 +106,9 @@ function linkLines(row: PlaceRow, platformName: (slug: string) => string): strin
       return [];
   }
 }
+
+/** A library row's line while the resolver's identification of its file is still out. */
+export const IDENTIFYING = "Checking…";
 
 /** What the resolver's identification said about a library file, as the page holds it. */
 export type Identification = "checking" | "unknown" | readonly string[];
@@ -111,7 +120,7 @@ export type Identification = "checking" | "unknown" | readonly string[];
  */
 export function libraryRowLines(row: PlaceRow, identification: Identification | undefined): string[] {
   const lines: string[] = [];
-  if (identification === "checking") lines.push("Checking…");
+  if (identification === "checking") lines.push(IDENTIFYING);
   else if (Array.isArray(identification)) {
     lines.push(identification.length > 0 ? `Recognised as ${identification.join(", ")}` : "Not recognised");
   }
@@ -119,19 +128,73 @@ export function libraryRowLines(row: PlaceRow, identification: Identification | 
   return lines;
 }
 
-/** The one sentence above the table where a download lands in the store and is linked nowhere. */
+/** What the store-only line names beside its reason: the source that answered and the platform's system there. */
+export interface StoreOnlyAnswer {
+  source: AnsweringSource | null;
+  platformSystem: PlatformSystemAnswer | null;
+}
+
+const KEPT = "Downloads are kept in Tender's firmware store and linked";
+
+// The answer a caller that knows neither the source nor the platform system hands over.
+const NO_ANSWER: StoreOnlyAnswer = { source: null, platformSystem: null };
+
+/**
+ * What a game's store-only line is worded from: the BIOS answer's own platform system and answering source, the core
+ * read's standing in for each one the BIOS answer does not carry.
+ */
+export function storeOnlyAnswerOf(
+  bios: Pick<BiosStatus, "emulator_source" | "platform_system">,
+  core: StoreOnlyAnswer,
+): StoreOnlyAnswer {
+  return {
+    source: bios.emulator_source ?? core.source,
+    platformSystem: bios.platform_system ?? core.platformSystem,
+  };
+}
+
+// When each reason's files are linked, after the fact it states (PLATFORM_SYSTEM_FACTS): a `Record` so that a reason
+// added to {@link PlatformSystemReason} must be worded here.
+const LINKED_ONCE: Record<PlatformSystemReason, string> = {
+  no_platform_system: "once it has one",
+  platform_unmatched: "once it can",
+  platform_pairs_contradict: "once they agree",
+  platform_system_not_here: "once it is",
+  platform_system_off: "once it is switched on",
+  platform_systems_several: "into none of them",
+};
+
+/**
+ * The one sentence above the table where a download lands in the store and is linked nowhere, or `null` where it
+ * may be linked: the emulator the resolver does not cover, no emulator source, every source switched off (the files
+ * linked once a source is switched on), the platform's own reason where the source that answered has no one system
+ * for it, or — where the source that would answer was not asked — that reason's own sentence, then that the files
+ * are linked once the platform's system is known.
+ */
 export function storeOnlySentence(
   storeOnly: StoreOnly | null | undefined,
   emulator: string | null,
   platform: string,
+  answer: StoreOnlyAnswer = NO_ANSWER,
 ): string | null {
   if (storeOnly === "unsupported") {
-    return `${emulator ?? "This emulator"} is not supported yet. Downloads are kept in Tender's firmware store and linked once it is.`;
+    return `${emulator ?? "This emulator"} is not supported yet. ${KEPT} once it is.`;
   }
   if (storeOnly === "no_source") {
-    return `No emulator source is set up for ${platform}. Downloads are kept in Tender's firmware store and linked once one is.`;
+    return `No emulator source is set up for ${platform}. ${KEPT} once one is.`;
   }
-  return null;
+  if (storeOnly === null || storeOnly === undefined) return null;
+  if (isPlatformSystemReason(storeOnly)) {
+    const fact = answer.platformSystem === null ? null : PLATFORM_SYSTEM_FACTS[storeOnly](answer.platformSystem);
+    return fact === null ? null : `${fact}. ${KEPT} ${LINKED_ONCE[storeOnly]}.`;
+  }
+  if (storeOnly === "switched_off") {
+    return `${emulatorDataReasonSentence(storeOnly, null)} ${KEPT} once a source is switched on.`;
+  }
+  // The backend names no source only for no_source and switched_off above; any other reason needs it.
+  if (answer.source === null) return null;
+  const why = emulatorDataReasonSentence(storeOnly, answer.source, answer.platformSystem);
+  return `${why} ${KEPT} once the platform's system is known.`;
 }
 
 /**

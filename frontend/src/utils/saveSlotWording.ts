@@ -9,15 +9,34 @@
 
 import { isEndpointFailure } from "../api/backend";
 import { displaySlot, formatSaveTimeAgo } from "./saveHelpers";
-import type { StrandedVersion } from "./saveSlotFlow";
+import type { SlotSwitchPurpose, StrandedVersion } from "./saveSlotFlow";
 import type {
   CopySaveToSlotStatus,
   EndpointFailure,
+  ListFileVersionsResult,
   RollbackStatus,
   SlotDeleteInfo,
   SyncConflict,
   WireReason,
 } from "../types";
+
+export const VERSIONS_OFFLINE_TEXT = "Offline — versions unavailable";
+
+export const NO_OLDER_VERSIONS_TEXT = "No older versions available";
+
+export const NO_SAVES_IN_SLOT_TEXT = "No saves in this slot";
+
+export const NEW_SAVE_SLOT_TITLE = "New Save Slot";
+
+export const CANNOT_BE_UNDONE = "This cannot be undone.";
+
+/** The desktop Saves card's prompt while slot tracking is unconfirmed and no slot is active — the card has no setup
+ *  wizard, so it points at the two presses that confirm a slot. */
+export const NO_ACTIVE_SLOT_SETUP_PROMPT =
+  "Save sync isn't set up for this game yet. Create a slot with + New Slot, or activate an existing one, to start syncing.";
+
+export const SLOT_SWITCHING_OFFLINE_NOTICE =
+  "RomM is offline — slot switching is disabled until the server is reachable. This prevents save sync conflicts.";
 
 /** The toast for a restore refused as unsupported — the backend's own explanation where it gave one. */
 export function unsupportedRestoreMessage(result: Extract<RollbackStatus, { status: "unsupported" }>): string {
@@ -71,7 +90,7 @@ export function copyToSlotFeedback(
     case "target_slot_busy":
       return {
         kind: "toast",
-        message: `Slot '${displaySlot(targetSlot)}' has newer changes on another device — sync it first, then copy again.`,
+        message: `Slot '${displaySlot(targetSlot)}' has newer changes from another device. Nothing was copied — activate that slot first, then copy again.`,
       };
     case "preflight_failed":
       return {
@@ -179,7 +198,8 @@ export function strandedVersionNotice({ name, stranding }: StrandedVersion): str
 
 /**
  * Error message for a switchSlot failure: a known reason's own wording, the
- * backend's explanation for `save_shape_unsupported`, and `fallback` otherwise.
+ * backend's explanation for `save_shape_unsupported` and `game_running`, and
+ * `fallback` otherwise.
  */
 export function switchSlotFailureMessage(
   reason: string | undefined,
@@ -198,25 +218,68 @@ export function switchSlotFailureMessage(
   if (reason === "savefiles_in_content_dir") {
     return "Can't switch — this game's saves are written beside the game file";
   }
-  if (reason === "save_shape_unsupported" && message) {
+  if (reason === "backup_failed") {
+    return "Can't switch — a save couldn't be moved to .romm-backup, nothing was moved";
+  }
+  if (reason === "backup_folder_unusable") {
+    return "Can't switch — the .romm-backup folder can't take backups, nothing was moved";
+  }
+  if ((reason === "save_shape_unsupported" || reason === "game_running") && message) {
     return message;
   }
   return fallback;
 }
 
 /**
- * Error message for a failed switch into a new slot. `not_installed` has a
- * sentence of its own rather than {@link switchSlotFailureMessage}'s, whose
- * "Can't switch" names an action New Slot's reader did not take.
+ * Error message for a failed switch into a new slot. A reason whose
+ * {@link switchSlotFailureMessage} sentence starts "Can't switch" gets one of
+ * its own here, since that names an action New Slot's reader did not take; a
+ * running game is worded by the backend's `message`.
  */
-export function createSlotFailureMessage(reason: WireReason): string {
-  if (reason === "pending_uploads" || reason === "server_unreachable") {
+export function createSlotFailureMessage(reason: WireReason, message?: string): string {
+  if (reason === "pending_uploads") {
     return switchSlotFailureMessage(reason);
+  }
+  if (reason === "game_running" && message) {
+    return message;
+  }
+  if (reason === "server_unreachable") {
+    return "Can't create a slot — RomM server is not reachable";
   }
   if (reason === "not_installed") {
     return "Can't create a slot — download the game first";
   }
+  if (reason === "backup_failed") {
+    return "Can't create a slot — a save couldn't be moved to .romm-backup, nothing was moved";
+  }
+  if (reason === "backup_folder_unusable") {
+    return "Can't create a slot — the .romm-backup folder can't take backups, nothing was moved";
+  }
   return "Failed to create slot";
+}
+
+/**
+ * The sentence for a switch that stopped partway, or `null` for any other
+ * failure: `switch_incomplete` switched the slot and downloaded only part of
+ * it, `switch_stopped` kept the previous slot after moving `setAside` into
+ * `.romm-backup`. A new slot has nothing to download, so only `switch_stopped`
+ * is worded by `purpose`.
+ */
+export function partialSlotSwitchMessage(
+  reason: WireReason,
+  setAside: readonly string[],
+  purpose: SlotSwitchPurpose,
+): string | null {
+  if (reason === "switch_incomplete") {
+    return "Switched slots, but not every save of the new slot downloaded. Sync Save Files to finish.";
+  }
+  if (reason === "switch_stopped") {
+    return (
+      `The slot wasn't ${purpose === "create" ? "created" : "switched"}: a save couldn't be moved to .romm-backup. ` +
+      `Already moved there: ${setAside.join(", ")}.`
+    );
+  }
+  return null;
 }
 
 export const SWITCH_SLOT_ERROR_MESSAGE = "An error occurred while switching slots";
@@ -224,6 +287,11 @@ export const SWITCH_SLOT_ERROR_MESSAGE = "An error occurred while switching slot
 export const CREATE_SLOT_ERROR_MESSAGE = "An error occurred while creating the slot";
 
 export const SLOT_DELETE_INFO_ERROR_MESSAGE = "Failed to load slot info";
+
+/** What an inactive slot reads where its saves could not be read; *message* is the endpoint's answer, where it gave one. */
+export function slotSavesUnreadMessage(message?: string): string {
+  return message ? `Couldn't load this slot's saves: ${message}` : "Couldn't load this slot's saves.";
+}
 
 export const DELETE_SLOT_ERROR_MESSAGE = "An error occurred while deleting the slot";
 
@@ -251,5 +319,66 @@ export function formatSlotDeleteLines(info: SlotDeleteInfo): string[] {
 
 /** Build the multi-line confirmation description for deleting a slot. */
 export function formatSlotDeleteDescription(info: SlotDeleteInfo): string {
-  return [...formatSlotDeleteLines(info), "This cannot be undone."].join("\n\n");
+  return [...formatSlotDeleteLines(info), CANNOT_BE_UNDONE].join("\n\n");
+}
+
+export const LEGACY_SLOT_NOTE =
+  "Saves uploaded to RomM without a slot. RomM keeps them as a manual archive and never syncs them between devices.";
+
+export const COPY_TO_SLOT_DESCRIPTION =
+  "Copies this save into the chosen slot, which becomes the active slot. The original save is kept.";
+
+export const COPY_TO_SLOT_EMPTY_TARGETS = "No other slots yet — create one below.";
+
+/**
+ * The line that says what the last-known slot list is. It carries no date on
+ * purpose: nothing on the device records when the slot listing was last
+ * refreshed, and the nearest timestamp (the ROM's last sync check) moves on
+ * its own — it would date these numbers with a moment that is usually much
+ * newer.
+ */
+export const LAST_KNOWN_SLOTS_STALE_NOTE =
+  "Slots as RomM last reported them — counts and times are from that answer, not from now.";
+
+export function multiFileSaveHeading(count: number): string {
+  return `Files in this save (${count})`;
+}
+
+export function multiFileSaveNote(count: number): string {
+  return `This save spans ${count} files. Per-version rollback isn't available for multi-file saves yet.`;
+}
+
+/**
+ * Error line shown when loading a file's previous versions fails (`null` when
+ * the call threw). Distinguishes answered server errors from unreachable RomM.
+ */
+export function versionHistoryLoadError(
+  result: Exclude<ListFileVersionsResult, { status: "ok" | "multi_file_unsupported" }> | null,
+): string {
+  if (result?.status === "not_found") {
+    // The server answered — blaming the connection here would be a lie.
+    return "RomM couldn't find this game's save data.";
+  }
+  if (result?.status === "romm_refused") {
+    return `Couldn't load the versions: ${result.message}`;
+  }
+  if (result?.status === "device_not_registered") {
+    return "This device could not be registered with RomM. Tap retry.";
+  }
+  return "Couldn't reach RomM. Tap retry.";
+}
+
+export const RESTORE_CONFIRM_ERROR_TOAST = "Couldn't confirm the restore.";
+
+export const COPY_SAVE_ERROR_TOAST = "Couldn't copy the save. Check your connection and try again.";
+
+export const DELETE_LOCAL_SAVES_TITLE = "Delete Local Saves";
+
+export const DELETE_LOCAL_SAVES_DESCRIPTION =
+  "This will delete local save files for this game. Make sure saves are synced to RomM first — the next sync will re-download them from the server.";
+
+export const DELETE_LOCAL_SAVES_ERROR_TOAST = "Failed to delete saves";
+
+export function connectingToRommText(label: string, progress: { attempt: number; maxAttempts: number } | null): string {
+  return progress ? `${label}… (attempt ${progress.attempt}/${progress.maxAttempts})` : `${label}…`;
 }

@@ -91,14 +91,14 @@ _ARGS: dict[str, tuple[Any, ...]] = {
     "connect_with_pairing_code": ("https://server.example", "code", False),
     "connect_with_token": ("https://server.example", "token", False),
     "copy_save_to_slot": (41, 7, "default"),
-    "delete_bios_file": ("n64", "pifdata.bin"),
+    "delete_bios_file": ("n64", "n64", "pifdata.bin"),
     "delete_local_saves": (41,),
-    "delete_platform_bios": ("n64",),
+    "delete_platform_bios": ("n64", "n64"),
     "delete_platform_saves": ("n64",),
     "delete_slot": (41, "default"),
-    "download_all_firmware": ("n64", None),
-    "download_platform_firmware_file": ("n64", "pifdata.bin"),
-    "download_required_firmware": ("n64", None),
+    "download_all_firmware": ("n64", "n64", None),
+    "download_platform_firmware_file": ("n64", "n64", "pifdata.bin"),
+    "download_required_firmware": ("n64", "n64", None),
     "fetch_cover_base64": (41,),
     "finalize_game_session": (41,),
     "forget_download": (41,),
@@ -106,9 +106,9 @@ _ARGS: dict[str, tuple[Any, ...]] = {
     "get_artwork_game": (41,),
     "get_artwork_slot_candidates": (41, "logo", 0),
     "get_artwork_slots": (41, _APP_ID),
-    "get_installed_relaunch_options": (),
+    "get_bound_launch_options": (),
     "get_prune_preview": (_PRUNE_PREVIEW_REQUEST,),
-    "get_rom_relaunch_options": (41,),
+    "prepare_game_start": (41,),
     "get_save_slots": (41,),
     "get_save_status": (41,),
     "get_sgdb_artwork_base64": (41, 0),
@@ -126,16 +126,17 @@ _ARGS: dict[str, tuple[Any, ...]] = {
     "remove_all_shortcuts": (),
     "remove_platform_shortcuts": ("n64",),
     "remove_rom": (41,),
-    "replace_bios_file": ("n64", "/retrodeck/bios/pifdata.bin"),
+    "replace_bios_file": ("n64", "n64", "/retrodeck/bios/pifdata.bin"),
     "report_removal_results": ([], None),
     "report_sgdb_slot_artwork": (41, "grid", "set", 7, 12, "ab"),
+    "report_sync_removals": ([], []),
     "report_unit_results": ({}, "run", "unit", 0),
     "resolve_sync_conflict": (41, "Game.srm", 7, "keep_local"),
     "resume_download": (41,),
     "save_collection_sync": ("7", "standard", True),
     "save_collections_sync": (["7"], "standard", True),
     "save_custom_headers": ([],),
-    "save_platform_sync": (7, True),
+    "save_platform_sync": ("snes", True),
     "save_server_url": ("https://server.example", False),
     "save_shortcut_icon": (_APP_ID, 41),
     "saves_rollback_to_version": (41, "default", 7),
@@ -143,7 +144,7 @@ _ARGS: dict[str, tuple[Any, ...]] = {
     "set_all_platforms_sync": (True,),
     "set_artwork_slot_automatic": (41, "logo"),
     "set_game_core": (41, "core"),
-    "set_system_core": ("n64", ""),
+    "set_system_core": ("n64", "n64", ""),
     "sign_out": (),
     "start_download": (41, False, None, None, False),
     "start_prune": (_START_PRUNE_REQUEST,),
@@ -156,7 +157,7 @@ _ARGS: dict[str, tuple[Any, ...]] = {
     "sync_rom_saves": (41,),
     "test_connection": (),
     "uninstall_all_roms": (),
-    "update_bios_links": ("n64", None),
+    "update_bios_links": ("n64", "n64", None),
     "update_save_sync_settings": (_SAVE_SYNC_SETTINGS,),
     "use_recorded_tender_folder": ("/run/media/deck/SD/Tender",),
 }
@@ -185,8 +186,7 @@ PRUNE_ACTIVE = (
     "get_artwork_game",
     "get_artwork_slot_candidates",
     "get_artwork_slots",
-    "get_installed_relaunch_options",
-    "get_rom_relaunch_options",
+    "get_bound_launch_options",
     "get_save_slots",
     "get_save_status",
     "get_sgdb_artwork_base64",
@@ -195,6 +195,7 @@ PRUNE_ACTIVE = (
     "keep_artwork_current",
     "migrate_retrodeck_files",
     "pre_launch_sync",
+    "prepare_game_start",
     "reconcile_playtime",
     "reconcile_shortcuts",
     "record_session_start",
@@ -206,6 +207,7 @@ PRUNE_ACTIVE = (
     "remove_rom",
     "report_removal_results",
     "report_sgdb_slot_artwork",
+    "report_sync_removals",
     "report_unit_results",
     "resolve_sync_conflict",
     "resume_download",
@@ -329,8 +331,21 @@ def _assert_migration_refusal(result: dict[str, Any]) -> None:
     assert "blocked_by_migration" not in result
 
 
-def _assert_update_refusal(result: dict[str, Any]) -> None:
-    assert result == {"success": False, "reason": "blocked_by_update", "message": _UPDATE_MESSAGE}
+# The keys a save-sync endpoint's refusal carries beside the shape.
+_SYNC_KEYS: dict[str, dict[str, int]] = {
+    "pre_launch_sync": {"synced": 0},
+    "sync_rom_saves": {"synced": 0},
+    "sync_all_saves": {"synced": 0, "conflicts": 0},
+}
+
+
+def _assert_update_refusal(result: dict[str, Any], endpoint: str) -> None:
+    assert result == {
+        "success": False,
+        "reason": "blocked_by_update",
+        "message": _UPDATE_MESSAGE,
+        **_SYNC_KEYS.get(endpoint, {}),
+    }
 
 
 async def _until_entered(entered: asyncio.Event, running: asyncio.Task[Any]) -> None:
@@ -369,7 +384,7 @@ async def test_a_held_cleanup_refuses_the_endpoint(harness, endpoint):
 async def test_an_update_in_progress_refuses_the_endpoint(harness, endpoint):
     hold_update_in_progress(harness)
 
-    _assert_update_refusal(await _call(harness, endpoint))
+    _assert_update_refusal(await _call(harness, endpoint), endpoint)
 
 
 @pytest.mark.parametrize("endpoint", MIGRATION)
@@ -444,7 +459,7 @@ async def test_an_update_in_progress_answers_before_every_other_condition(harnes
     hold_sync_in_flight(harness)
     hold_prune_active(harness)
 
-    _assert_update_refusal(await _call(harness, endpoint))
+    _assert_update_refusal(await _call(harness, endpoint), endpoint)
 
 
 @pytest.mark.parametrize("endpoint", sorted(set(MIGRATION) & set(PRUNE_ACTIVE)))

@@ -63,6 +63,7 @@ from bootstrap import (
     wire_services,
 )
 from domain.app_directories import AppDirectories
+from domain.emulator_pick import StoredPick
 from domain.identity import MIN_ROMM_VERSION, PACKAGE_NAME, VERSION
 from domain.session_budget import EFFECTIVE_CEILING_KB
 from domain.sync_run_kind import SyncRunKind
@@ -84,6 +85,7 @@ from services.metadata import MetadataService
 from services.playtime import PlaytimeService
 from services.prune import PruneService
 from services.prune_leases import PruneLeaseService
+from services.ps3_folder_naming import Ps3FolderNamingService
 from services.saves import SaveService
 from services.shortcut_artwork import ShortcutArtworkService
 from services.shortcut_file import ShortcutFileService
@@ -96,6 +98,8 @@ from services.version_switch import VersionSwitchService
 
 if TYPE_CHECKING:
     from lib.conflict_rules import ConflictRuleSet
+    from services.platform_refiling import PlatformRefiling
+    from services.platform_systems import PlatformSystemService
 
 _GAVEL = GavelNativeAdapter()
 
@@ -197,8 +201,8 @@ class TestBootstrap:
         result = _bootstrap_for(tmp_path)
         reader = result.callbacks.platform_core_reader
         assert reader.get_platform_core("snes") is None
-        result.stores.settings["platform_cores"]["snes"] = "bsnes"
-        assert reader.get_platform_core("snes") == "bsnes"
+        result.stores.settings["platform_cores"]["snes"] = {"label": "bsnes", "source": "retrodeck"}
+        assert reader.get_platform_core("snes") == StoredPick("bsnes", "retrodeck")
 
     def test_state_bundle_carries_only_settings(self, tmp_path):
         """Post-cutover (#784) ``StateBundle`` holds only the live settings dict.
@@ -311,6 +315,45 @@ class TestTheCacheRootAndTheDataRootStayApart:
             assert services.artwork_service._cover_cache_dir.startswith(directories.cache_dir)
             roots = {a["safe_root"] for a in result.adapters.prune_artifacts.recovery_artifacts([7])}
             assert roots == {directories.cache_dir}
+        finally:
+            loop.close()
+
+    def test_both_pick_writers_share_one_picks_writer_and_the_refiling_keeps_through_the_platform_system(
+        self, tmp_path
+    ):
+        """Both write the per-platform picks from threads of their own; one lock keeps them apart (#2452 D7)."""
+        result = _bootstrap_for(tmp_path)
+        loop = asyncio.new_event_loop()
+        services = wire_services(
+            WiringConfig(
+                adapters=result.adapters,
+                stores=result.stores,
+                runtime=RuntimeBundle(
+                    loop=loop,
+                    logger=logging.getLogger("test"),
+                    emit=AsyncMock(),
+                    clock=result.runtime_adapters.clock,
+                    uuid_gen=result.runtime_adapters.uuid_gen,
+                    sleeper=result.runtime_adapters.sleeper,
+                    hostname_provider=result.runtime_adapters.hostname_provider,
+                    machine_id_provider=result.runtime_adapters.machine_id_provider,
+                    steam=FakeSteamInterface(),
+                    panel_connected=lambda: False,
+                ),
+                callbacks=result.callbacks,
+                min_required_version=MIN_ROMM_VERSION,
+                directories=_directories_at(tmp_path),
+                launcher=result.launcher,
+                update_source=_UPDATE_SOURCE,
+                installer_environment=(),
+            )
+        )
+
+        try:
+            platform_systems = cast("PlatformSystemService", services.core_service._platform_systems)
+            refiling = cast("PlatformRefiling", platform_systems._refiling)
+            assert services.core_service._platform_picks is refiling._platform_picks
+            assert refiling._listing_keeper() is platform_systems
         finally:
             loop.close()
 
@@ -487,7 +530,7 @@ class TestBootstrapReadsOnlySettingsAtTheOldestVersionOrNewer:
         path.write_text(json.dumps(content))
         return path
 
-    def test_a_file_at_version_13_loads_unchanged(self, tmp_path, caplog):
+    def test_a_file_at_version_13_loads_with_its_settings_kept_and_its_picks_given_no_source(self, tmp_path, caplog):
         content = {
             "version": 13,
             "romm_url": "https://romm.example",
@@ -495,14 +538,22 @@ class TestBootstrapReadsOnlySettingsAtTheOldestVersionOrNewer:
             "enabled_collections": {"standard": {"1": True}, "smart": {}, "virtual": {"v": True}},
             "default_slot": "slot-a",
             "log_level": "debug",
+            "platform_cores": {"snes": "bsnes"},
         }
         path = self._seed(tmp_path, content)
 
         with caplog.at_level(logging.WARNING):
             result = _bootstrap_for(tmp_path)
 
-        assert {key: result.stores.settings[key] for key in content} == content
-        assert {key: json.loads(path.read_text())[key] for key in content} == content
+        expected = {
+            **content,
+            "version": 15,
+            "enabled_platforms": {},
+            "enabled_platform_ids": {"3": True},
+            "platform_cores": {"snes": {"label": "bsnes", "source": "retrodeck"}},
+        }
+        assert {key: result.stores.settings[key] for key in expected} == expected
+        assert {key: json.loads(path.read_text())[key] for key in expected} == expected
         assert not [r for r in caplog.records if "settings.json" in r.getMessage()]
 
     @pytest.mark.parametrize(
@@ -523,8 +574,10 @@ class TestBootstrapReadsOnlySettingsAtTheOldestVersionOrNewer:
         with caplog.at_level(logging.WARNING):
             result = _bootstrap_for(tmp_path / "old")
 
-        assert result.stores.settings == fresh
-        assert json.loads(path.read_text()) == fresh
+        # The platforms are those of an installation that never touched a toggle (#2452 D29).
+        expected = {**fresh, "enabled_platform_ids": {}}
+        assert result.stores.settings == expected
+        assert json.loads(path.read_text()) == expected
         warnings = [r for r in caplog.records if "settings.json" in r.getMessage()]
         assert len(warnings) == 1
         assert warnings[0].levelno == logging.WARNING
@@ -657,7 +710,6 @@ class TestWireServices:
             ),
             "platform_core_reader": FakePlatformCoreReader(),
             "m3u_support": MagicMock(return_value=True),
-            "sandbox_launcher": MagicMock(return_value=None),
             "system_extensions": MagicMock(return_value=frozenset()),
             "system_known": MagicMock(return_value=None),
             "list_rom_dir_files": MagicMock(return_value=[]),
@@ -720,6 +772,8 @@ class TestWireServices:
                 journal=FakeJournal(),
                 downscale_icon=deps["downscale_icon"],
                 tender_logo=deps["tender_logo"],
+                start_commands=MagicMock(),
+                start_handover=None,
             ),
             stores=StateBundle(
                 settings=deps["settings"],
@@ -740,7 +794,6 @@ class TestWireServices:
                 retrodeck_folders=deps["retrodeck_folders"],
                 platform_core_reader=deps["platform_core_reader"],
                 m3u_support=deps["m3u_support"],
-                sandbox_launcher=deps["sandbox_launcher"],
                 system_extensions=deps["system_extensions"],
                 system_known=deps["system_known"],
                 list_rom_dir_files=deps["list_rom_dir_files"],
@@ -822,9 +875,10 @@ class TestWireServices:
     def test_returns_expected_services(self, tmp_path):
         deps = self._make_deps(tmp_path)
         result = wire_services(self._make_config(deps))
-        assert len(fields(result)) == 37
+        assert len(fields(result)) == 39
         assert all(getattr(result, field.name) is not None for field in fields(result))
         assert isinstance(result.prune_conflicts, PruneConflicts)
+        assert isinstance(result.ps3_folder_naming_service, Ps3FolderNamingService)
         assert isinstance(result.core_service, CoreService)
         assert isinstance(result.emulator_sources_service, EmulatorSourcesService)
         assert isinstance(result.tender_folder_service, TenderFolderService)
@@ -880,11 +934,11 @@ class TestWireServices:
         deps["loop"].close()
 
     def test_pending_sync_binding_observes_library_rebinds(self, tmp_path):
-        """ArtworkService/SgdbService see live LibraryService._pending_sync rebinds.
+        """ArtworkService/SteamGridService see live rebinds of the state box's ``pending_sync``.
 
         Regression for #349: the bootstrap binding must defer the read so
-        post-bind reassignments of ``_pending_sync`` (e.g., line 417 of
-        library.py after a sync diff) are visible to consumers.
+        post-bind reassignments of ``pending_sync`` (the chunk dispatcher
+        rebinds it for every unit it applies) are visible to consumers.
         """
         deps = self._make_deps(tmp_path)
         result = wire_services(self._make_config(deps))
@@ -892,8 +946,8 @@ class TestWireServices:
         artwork_service = result.artwork_service
         sgdb_service = result.sgdb_service
 
-        # Producer rebinds _pending_sync to a fresh dict (mirrors sync_apply_delta).
-        sync_service._pending_sync = {42: {"name": "Game", "platform_name": "N64"}}
+        # Producer rebinds pending_sync to a fresh dict.
+        sync_service._box.pending_sync = {42: {"name": "Game", "platform_name": "N64"}}
 
         assert artwork_service._get_pending_sync() == {42: {"name": "Game", "platform_name": "N64"}}
         assert sgdb_service._get_pending_sync() == {42: {"name": "Game", "platform_name": "N64"}}
@@ -905,7 +959,7 @@ class TestWireServices:
 
         result = wire_services(self._make_config(deps))
 
-        assert result.sync_service._orchestrator._launcher_exe == deps["launcher"].path
+        assert result.sync_service._orchestrator._unit_applier._launcher_exe == deps["launcher"].path
         deps["loop"].close()
 
     def test_migration_service_receives_the_firmware_resolver(self, tmp_path):

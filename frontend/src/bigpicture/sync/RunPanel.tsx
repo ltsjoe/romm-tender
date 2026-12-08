@@ -43,6 +43,7 @@ import { ButtonRow, FLAT_BUTTON, GREEN, MUTED, Muted, SECONDARY_FONT, SectionTit
 import { FOCUS_RING_REACH, ScrollRegion } from "../layout/ScrollRegion";
 import { InlineBar, PaneRow, TableHeader, TableRow } from "./paneTable";
 import type { SyncPageState } from "./useSyncPage";
+import { ThrobberLabel } from "../../shared/Throbber";
 
 /** Unit, what is happening to it, what it produced. */
 const RUN_COLUMNS = "minmax(0, 1.2fr) minmax(0, 1fr) minmax(0, 1fr)";
@@ -125,14 +126,14 @@ function unitOutcome(unit: RunUnit): string {
  *
  * `predictedSkip` is a plan-time prediction and never the run's verdict
  * (ADR-0023), so it is worded as an expectation. The new-shortcut count is what
- * the reader is waiting on where the plan carried one; a collection or an older
- * backend carries none, and then the unit's ROM count is what can honestly be
- * said about it.
+ * the reader is waiting on where the plan carried one above zero
+ * (`SyncPlanUnit.new_shortcut_count` says when it carries none), and otherwise
+ * the unit's ROM count, or nothing where RomM gave none for the platform.
  */
 function unitPlan(unit: RunUnit): string {
   if (unit.predictedSkip) return "expected to skip";
   if (unit.newShortcutCount !== null && unit.newShortcutCount > 0) return `${unit.newShortcutCount} new`;
-  return pluralize(unit.romCount, "ROM");
+  return unit.romCount === null ? "—" : pluralize(unit.romCount, "ROM");
 }
 
 export const RunPanel: FC<{ state: SyncPageState }> = ({ state }) => {
@@ -163,7 +164,7 @@ export const RunPanel: FC<{ state: SyncPageState }> = ({ state }) => {
       </PaneRow>
       <ButtonRow padding="6px 16px 4px">
         <DialogButton style={FLAT_BUTTON} disabled={state.cancelling} onClick={state.cancelRun}>
-          {state.cancelling ? "Cancelling…" : "Cancel Sync"}
+          <ThrobberLabel busy={state.cancelling}>{state.cancelling ? "Cancelling…" : "Cancel Sync"}</ThrobberLabel>
         </DialogButton>
       </ButtonRow>
       {state.units.length === 0 ? (

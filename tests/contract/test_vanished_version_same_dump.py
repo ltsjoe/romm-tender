@@ -65,7 +65,7 @@ async def test_the_shortcut_follows_the_same_dump_and_its_page_offers_the_instal
     harness.romm.roms[_SAME_DUMP_ID] = _server_rom(_SAME_DUMP_ID, _FS_NAME)
     # Another version RomM ranks first: the move must not take it.
     harness.romm.roms[_OTHER_VERSION_ID] = _server_rom(_OTHER_VERSION_ID, "game (europe).gba", is_main_sibling=True)
-    harness.settings["enabled_platforms"] = {str(_PLATFORM_ID): True}
+    harness.settings["enabled_platforms"] = {"gba": True}
 
     sync = harness.app.services.sync_service
 
@@ -73,9 +73,9 @@ async def test_the_shortcut_follows_the_same_dump_and_its_page_offers_the_instal
         event.set()
         return {str(rom_id): _APP_ID for rom_id in sync._box.pending_sync}
 
-    sync._chunk_dispatcher._wait_for_unit_complete = ack_reuse
+    sync._orchestrator._unit_applier._chunk_dispatcher._wait_for_unit_complete = ack_reuse
     assert sync._box.try_begin_run("run-1", kind=SyncRunKind.APPLY) is True
-    await sync._orchestrator._do_sync_per_unit()
+    await sync._orchestrator._do_sync_per_unit(preferred_region="auto")
 
     with harness.uow_factory() as uow:
         assert uow.roms.get(_SAME_DUMP_ID).shortcut_app_id == _APP_ID

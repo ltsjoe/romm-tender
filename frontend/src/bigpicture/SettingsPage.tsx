@@ -43,6 +43,7 @@ import {
   moveEmulatorSource,
   isEndpointFailure,
   type EmulatorSourceRefusal,
+  type ServerUrlResult,
 } from "../api/backend";
 import type {
   RegisteredDevice,
@@ -101,7 +102,7 @@ interface SettingsPageProps {
 
 // Messages the connect handlers return to the ConnectModal (which surfaces them
 // inline) when the sign-in can't even be attempted or the endpoint call throws.
-const INVALID_URL_MESSAGE = "Enter a valid http:// or https:// server URL";
+const INVALID_URL_MESSAGE = "Enter a valid http(s):// server URL";
 const GENERIC_SIGN_IN_ERROR = "Sign-in failed. Check your connection and try again.";
 const NO_STATUS = { text: "", warns: false } as const;
 
@@ -365,7 +366,7 @@ export const SettingsPage: FC<SettingsPageProps> = ({ onBack, section }) => {
   // RommUrlModal shows a refusal or a failure itself and closes on a stored
   // URL, so the answer is handed straight back to it; only an accepted save
   // reaches the page's state.
-  const handleSaveUrl = async (value: string): Promise<{ success: boolean; message: string }> => {
+  const handleSaveUrl = async (value: string): Promise<ServerUrlResult> => {
     const trimmed = trimServerUrl(value);
     const sentSsl = allowInsecureSsl;
     try {
@@ -531,7 +532,7 @@ export const SettingsPage: FC<SettingsPageProps> = ({ onBack, section }) => {
     // device.
     if (applyingSteamInput) return;
     setApplyingSteamInput(true);
-    setSteamInputStatus("Applying...");
+    setSteamInputStatus("");
     try {
       const result = await applySteamInputSetting();
       setSteamInputStatus(result.message);

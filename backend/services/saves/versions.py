@@ -24,8 +24,10 @@ from domain.save_answer import (
 )
 from domain.save_slot import save_in_slot, slot_query_param
 from domain.save_status import compute_multi_file_slot
+from domain.save_status_builders import shown_device_syncs
 from lib.errors import Refused, RommApiError, RommNotFoundError, classify_error, with_system_text
 from services.saves._helpers import local_save_target
+from services.saves._refusals import GoneFromRomm
 from services.saves._save_state import read_save_state_or_new, write_save_state
 from services.saves._settings import resolve_default_slot
 
@@ -40,6 +42,7 @@ if TYPE_CHECKING:
     from services.saves.rom_info import RomInfoService
     from services.saves.save_transfer import SaveTransfer
     from services.saves.sync_engine import SyncEngine
+    from services.saves.sync_engine.matrix import MatrixExecutor
 
 
 @dataclass(frozen=True)
@@ -50,7 +53,7 @@ class VersionsServiceConfig:
     Unit-of-Work factory (the transactional seam over the SQLite
     repositories), the peer save sub-services consumed during rollback
     orchestration (sync_engine, whose ``live_device_id`` answers the device
-    id, and rom_info), the core
+    id, the matrix executor the pre-flight sync runs, and rom_info), the core
     resolver used to stamp the upload emulator tag, the Protocol-typed
     RomM adapter and retry strategy, the backend's event loop, the
     standard-library logger, the ``DebugLogger`` seam, and the save transfer
@@ -60,6 +63,7 @@ class VersionsServiceConfig:
     settings: dict[str, Any]
     uow_factory: UnitOfWorkFactory
     sync_engine: SyncEngine
+    matrix: MatrixExecutor
     rom_info: RomInfoService
     resolve_core: Callable[[int], str | None]
     romm_api: RommSaveApi
@@ -83,6 +87,7 @@ class VersionsService:
         self._settings = config.settings
         self._uow_factory = config.uow_factory
         self._sync_engine = config.sync_engine
+        self._matrix = config.matrix
         self._rom_info = config.rom_info
         self._resolve_core = config.resolve_core
         self._romm_api = config.romm_api
@@ -200,7 +205,7 @@ class VersionsService:
                 "emulator": s.get("emulator"),
                 "updated_at": s.get("updated_at", ""),
                 "file_size_bytes": s.get("file_size_bytes"),
-                "device_syncs": s.get("device_syncs", []),
+                "device_syncs": shown_device_syncs(s, device_id),
                 "uploaded_by_us": (s["id"] in own_upload_ids) if own_upload_ids is not None else None,
             }
             for s in server_saves
@@ -229,8 +234,10 @@ class VersionsService:
 
         1. Download id=save_id content → overwrite local file.
            :meth:`SaveTransfer.download_save_file` updates ``tracked_save_id`` /
-           ``last_sync_hash`` to point at the target version locally. Where
-           this device cannot write it, the switch is ``write_failed``.
+           ``last_sync_hash`` to point at the target version locally, and does
+           not acknowledge the download: the PUT below records this device on
+           RomM. Where this device cannot write it, the switch is
+           ``write_failed``.
         2. PUT id=save_id with the same content. RomM bumps
            ``save.updated_at`` to NOW (the ``onupdate=utc_now`` hook) and
            upserts our DeviceSaveSync row (``synced_at = updated_at``), so
@@ -264,7 +271,7 @@ class VersionsService:
 
         try:
             self._save_transfer.download_save_file(
-                target_save, saves_dir, target_filename, save_state, device_id, system, default_slot
+                target_save, saves_dir, target_filename, save_state, device_id, system, default_slot, acknowledge=False
             )
         except OSError as e:
             self._logger.error(
@@ -307,7 +314,7 @@ class VersionsService:
 
         Flow:
 
-        1. Run ``do_sync_rom_saves`` as a matrix pre-flight on the
+        1. Run ``MatrixExecutor.sync_rom_saves`` as a matrix pre-flight on the
            currently-tracked save. The matrix decides:
 
            - ``Skip(synced)`` / ``Skip(adopt_baseline=True)`` — proceed.
@@ -364,12 +371,17 @@ class VersionsService:
         - The refusal of ``SyncEngine.live_device_id``
           (``device_not_registered`` or ``server_unreachable``) is raised, after
           the guards above and before the pre-flight.
+        - ``game_running`` is raised before anything else is looked at, while
+          the game runs.
         - ``{"status": "conflict_blocked", "conflicts": [...]}`` if the
           pre-flight surfaced a conflict on the currently-tracked save.
           The frontend resolves it via the standard conflict modal.
         - ``{"status": "preflight_failed", "errors": [...]}`` if the
           pre-flight hit non-conflict errors (network, server, etc.).
           No switch was attempted.
+        - ``gone_from_romm`` is raised, after the save state is written, if
+          the pre-flight found RomM no longer has the ROM. No switch was
+          attempted.
         - ``{"status": "put_failed", "message": ...}`` if the local
           download succeeded but the server-side ``updated_at`` bump
           failed. Local file and state already point at the target;
@@ -382,6 +394,7 @@ class VersionsService:
         save_id = int(save_id)
 
         async with self._sync_engine.rom_lock(rom_id):
+            await self._sync_engine.refuse_while_running(rom_id)
             info = await self._loop.run_in_executor(None, self._rom_info.get_rom_save_info, rom_id)
             if not info:
                 return {"status": "rom_not_installed"}
@@ -424,9 +437,13 @@ class VersionsService:
 
             # Matrix pre-flight: get the tracked save in sync first, or surface
             # a conflict that the user must resolve before any switch can run.
-            _uploaded, _downloaded, errors, conflicts = await self._loop.run_in_executor(
-                None, self._sync_engine.do_sync_rom_saves, rom_id, save_state, device_id, core_so, default_slot
-            )
+            try:
+                _uploaded, _downloaded, errors, conflicts = await self._loop.run_in_executor(
+                    None, self._matrix.sync_rom_saves, rom_id, save_state, device_id, core_so, default_slot
+                )
+            except GoneFromRomm:
+                await self._loop.run_in_executor(None, write_save_state, self._uow_factory, rom_id, save_state)
+                raise
             if conflicts:
                 await self._loop.run_in_executor(None, write_save_state, self._uow_factory, rom_id, save_state)
                 return {
@@ -486,7 +503,7 @@ class VersionsService:
                     server_saves,
                 )
             finally:
-                # The pre-flight ``do_sync_rom_saves`` already performed real
+                # The pre-flight ``MatrixExecutor.sync_rom_saves`` already performed real
                 # uploads/downloads whose baselines/tracked-ids live only in the
                 # in-memory aggregate; persist them regardless of how the switch
                 # ends, or the next sync mis-classifies (#1012).

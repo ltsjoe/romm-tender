@@ -13,9 +13,13 @@ import type {
   CoreInfo,
   EmulatorDataReason,
   EmulatorOption,
+  EmulatorStart,
+  GameLaunch,
   PlatformSystemAnswer,
+  UnlistedSystem,
   SaveStatus,
   SaveSyncDisplay,
+  VanishedPick,
 } from "../types";
 import { hasAnySaveConflict } from "./saveStatus";
 import { formatTimeAgo } from "./formatters";
@@ -40,6 +44,14 @@ export interface BiosInfoFields {
   biosRequiredMissing: boolean;
 }
 
+/**
+ * The page's check of whether the game can start — the core read that carries
+ * the emulator's refusal and the file's launchability (#2195 D32): `checking`
+ * while it runs, `answered` once it landed, `failed` where the read itself
+ * failed or got no answer in time, `why` saying what went wrong.
+ */
+export type StartCheck = { state: "checking" } | { state: "answered" } | { state: "failed"; why: string };
+
 /** Core-selection fields for the play-section row, derived from the dedicated
  *  `get_platform_core_info` path (#923), decoupled from BIOS status. */
 export interface CoreInfoFields {
@@ -49,10 +61,18 @@ export interface CoreInfoFields {
   emulatorDataAvailable: boolean;
   /** Why there is no emulator list, and which source answered; see {@link CoreInfo}. */
   emulatorDataReason: EmulatorDataReason | null;
+  emulatorDataSystem: UnlistedSystem | null;
   emulatorSource: AnsweringSource | null;
   emulatorPlatformSystem: PlatformSystemAnswer | null;
   platformCoreLabel: string | null;
   hasGameOverride: boolean;
+  /** What starting with the game's entry comes to, and a stored pick whose label no longer exists. */
+  emulatorStart: EmulatorStart | null;
+  /** Whether the installed game's file starts with that emulator (#2195 D2); absent reads as nothing asked. */
+  gameLaunch?: GameLaunch | null;
+  /** Where the page's check stands; absent reads as answered. */
+  startCheck?: StartCheck;
+  vanishedPick: VanishedPick | null;
 }
 
 export interface SaveSyncResolution {
@@ -98,8 +118,8 @@ export function applySaveSyncDisplay(
  *  stale warning standing would assert what nothing can establish any more. A
  *  payload carrying no answer projects to `null`, and the caller writes nothing.
  *
- *  That is the same split `panelState.biosFieldsFromCache` draws off the same
- *  payload; a divergence would leave the badge and the BIOS tab disagreeing
+ *  That is the same split `biosReadState.biosFieldsFromCache` draws off the same
+ *  payload; a divergence would leave the badge and the BIOS view disagreeing
  *  about whether a question was answered.
  *
  *  Core data is sourced separately via `extractCoreInfo`. */
@@ -121,23 +141,28 @@ export function extractBiosInfo(answer: BiosAnswer): BiosInfoFields | null {
 
 /** Project a CoreInfo response (from the dedicated `get_platform_core_info`
  *  path, #923) into the core-selection fields the play-section row needs. The
- *  launching emulator counts as "default" when its label is one of the default
+ *  launching emulator counts as "default" when its label is the default
  *  entry's or no override is set. */
 export function extractCoreInfo(coreInfo: CoreInfo): CoreInfoFields {
   const activeCoreLabel = coreInfo.active_core_label ?? null;
   const emulators = coreInfo.emulators;
   const defaultEmulator = emulators.find((e) => e.is_default);
-  const activeCoreIsDefault = !activeCoreLabel || (defaultEmulator?.labels.includes(activeCoreLabel) ?? false);
+  const activeCoreIsDefault = !activeCoreLabel || defaultEmulator?.label === activeCoreLabel;
   return {
     activeCoreLabel,
     activeCoreIsDefault,
     emulators,
     emulatorDataAvailable: coreInfo.emulator_data_available,
     emulatorDataReason: coreInfo.emulator_data_reason,
+    emulatorDataSystem: coreInfo.emulator_data_system,
     emulatorSource: coreInfo.emulator_source,
     emulatorPlatformSystem: coreInfo.platform_system,
     platformCoreLabel: coreInfo.platform_core_label ?? null,
     hasGameOverride: coreInfo.has_game_override,
+    emulatorStart: coreInfo.start,
+    gameLaunch: coreInfo.launch,
+    startCheck: { state: "answered" },
+    vanishedPick: coreInfo.vanished_pick,
   };
 }
 

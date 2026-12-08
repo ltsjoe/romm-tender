@@ -40,6 +40,7 @@ if TYPE_CHECKING:
         RecoveryBundleStore,
         RetroDeckFolders,
         RommLivenessApi,
+        RunningRomIdsFn,
         SaveDriftProbeFn,
         ShortcutArtworkJob,
         SteamRecoveryStore,
@@ -77,7 +78,8 @@ class PruneServiceConfig:
     — the start through its exclusive reservation — and what the final
     completion frame is leased through; ``run_claim`` is where a started run
     holds its claim. The ``artwork_job`` is stopped before a start reserves it and
-    resumed once no run holds a claim.
+    resumed once no run holds a claim. ``running_rom_ids`` names the games a
+    run leaves out because they are running.
     """
 
     loop: asyncio.AbstractEventLoop
@@ -95,6 +97,7 @@ class PruneServiceConfig:
     save_coordinator: PruneSaveCoordinator
     active_downloads: ActiveDownloadRomIdsFn
     drift_probe: SaveDriftProbeFn
+    running_rom_ids: RunningRomIdsFn
     remove_installed_files: InstalledRomFilesRemoverFn
     settings: dict[str, Any]
     run_claim: PruneRunClaim
@@ -148,6 +151,7 @@ class PruneService:
         self._artwork_job = config.artwork_job
         self._recovery_store = config.recovery_store
         self._retrodeck_folders = config.retrodeck_folders
+        self._romm_api = config.romm_api
         self._preview_builder = PreviewBuilder(
             config=PreviewBuilderConfig(
                 uow_factory=config.uow_factory,
@@ -181,6 +185,7 @@ class PruneService:
                 save_coordinator=config.save_coordinator,
                 active_downloads=config.active_downloads,
                 drift_probe=config.drift_probe,
+                running_rom_ids=config.running_rom_ids,
                 remove_installed_files=config.remove_installed_files,
                 settings=config.settings,
                 recovery=recovery,
@@ -210,7 +215,7 @@ class PruneService:
         return self._starting or self._run_id is not None
 
     async def get_prune_preview(self, request: object) -> dict[str, Any]:
-        """Create or page an ephemeral local-only candidate preview.
+        """Create or page an ephemeral candidate preview; creating one asks RomM only which ROMs the user hid.
 
         Checks its endpoint's conflict rules at its entry and raises the
         rule's refusal when one holds (GLOSSARY.md → Conflict rules).
@@ -225,7 +230,11 @@ class PruneService:
         preview = self._preview
         if preview_id is None:
             token = self._uuid_gen.uuid4()
-            preview = await self._loop.run_in_executor(None, self._preview_builder.build, token, scope, explicit_rom_id)
+            # Asked once per scan; the start rebuilds over the same set (#2502 D5).
+            hidden = await self._loop.run_in_executor(None, self._romm_api.read_hidden_rom_ids) or frozenset()
+            preview = await self._loop.run_in_executor(
+                None, self._preview_builder.build, token, scope, explicit_rom_id, hidden
+            )
             self._preview = preview
             self._selection = None
         elif (
@@ -327,6 +336,7 @@ class PruneService:
                 preview.preview_id,
                 preview.scope,
                 preview.explicit_rom_id,
+                preview.hidden_rom_ids,
             )
             async with self._admission_lock:
                 if self._closed:

@@ -12,7 +12,6 @@ import pytest
 from _factories import (
     _make_conflict_rules,
     _make_prune_conflicts,
-    _record_operations_at_lease,
     _refused_by_conflict_rule,
 )
 from _spawns import record_spawns
@@ -20,6 +19,7 @@ from fakes.fake_download_queue_cleanup import FakeDownloadQueueCleanup
 from fakes.fake_retrodeck_folders import FakeRetroDeckFolders
 from fakes.fake_rom_file_store import FakeRomFileStore
 from fakes.fake_unit_of_work import FakeUnitOfWork, FakeUnitOfWorkFactory
+from fakes.running_loop import running_loop
 from fakes.system_time import FakeClock
 
 sys.path.insert(0, os.path.dirname(__file__))
@@ -28,7 +28,7 @@ from adapters.recovery_bundle import RecoveryBundleAdapter
 from adapters.rom_files import RomFileAdapter
 from domain.prune import BundleReadmeContext
 from domain.rom import Rom
-from domain.rom_install import RomInstall
+from domain.rom_install import InstallOrigin, RomInstall
 from lib.errors import NotInstalled, Refused
 from models.prune import InstalledContentRemoval
 from services.rom_removal import FilePresent, RomRemovalService, RomRemovalServiceConfig, UninstallIncomplete
@@ -86,7 +86,7 @@ def service(logger, queue_cleanup, rom_files, uow, emitter, prune_conflicts):
     return RomRemovalService(
         config=RomRemovalServiceConfig(
             logger=logger,
-            loop=asyncio.new_event_loop(),
+            loop=running_loop(),
             clock=FakeClock(),
             emit=emitter,
             rom_file_store=rom_files,
@@ -120,7 +120,14 @@ def _make_rom(rom_id: int, *, platform_slug: str = "n64", bound: bool = True) ->
     )
 
 
-def _make_install(rom_id: int, *, file_path: str, rom_dir: str | None = None, system: str = "n64") -> RomInstall:
+def _make_install(
+    rom_id: int,
+    *,
+    file_path: str,
+    rom_dir: str | None = None,
+    system: str = "n64",
+    origin: InstallOrigin = InstallOrigin.DOWNLOADED,
+) -> RomInstall:
     return RomInstall.mark_installed(
         rom_id=rom_id,
         file_path=file_path,
@@ -128,6 +135,7 @@ def _make_install(rom_id: int, *, file_path: str, rom_dir: str | None = None, sy
         platform_slug=system,
         system=system,
         installed_at="2025-01-01T00:00:00",
+        origin=origin,
     )
 
 
@@ -474,10 +482,11 @@ class TestDeleteRomFiles:
 
 class TestRemoveRom:
     @pytest.mark.asyncio
-    async def test_removes_file_and_clears_install_record(self, service, uow, rom_files):
+    @pytest.mark.parametrize("origin", list(InstallOrigin))
+    async def test_removes_file_and_clears_install_record(self, service, uow, rom_files, origin):
         rom_path = f"{_ROMS_BASE}/n64/zelda.z64"
         rom_files.files[rom_path] = b"\x00" * 100
-        _seed_install(uow, _make_install(42, file_path=rom_path))
+        _seed_install(uow, _make_install(42, file_path=rom_path, origin=origin))
 
         result = await service.remove_rom(42)
 
@@ -487,21 +496,22 @@ class TestRemoveRom:
         assert uow.committed is True
 
     @pytest.mark.asyncio
-    async def test_records_empty_applied_launch_options_for_bound_rom(self, service, uow, rom_files):
-        # The frontend resets the kept shortcut's launch command to "" on uninstall
-        # (#1146); the backend records "" so the next sync skips it (#1383).
+    async def test_an_uninstall_leaves_the_shortcut_and_what_the_sync_recorded_alone(self, service, uow, rom_files):
+        # The kept shortcut's launch options are its appId, installed or not, so
+        # an uninstall has nothing to reset and records nothing (#2221 D10).
         rom_path = f"{_ROMS_BASE}/n64/zelda.z64"
         rom_files.files[rom_path] = b"\x00" * 100
         _seed_install(uow, _make_install(42, file_path=rom_path))
         with uow:
-            uow.roms.set_applied_launch_options(42, "flatpak run net.retrodeck.retrodeck /zelda.z64")
+            uow.roms.set_shortcut_applied(42, True)
 
-        await service.remove_rom(42)
+        result = await service.remove_rom(42)
 
+        assert result == {"success": True, "message": "ROM removed"}
         with uow:
             rom = uow.roms.get(42)
         assert rom is not None
-        assert rom.applied_launch_options == ""
+        assert rom.shortcut_applied is True
 
     @pytest.mark.asyncio
     async def test_does_not_record_applied_for_unbound_rom(self, service, uow, rom_files):
@@ -518,7 +528,7 @@ class TestRemoveRom:
         with uow:
             rom = uow.roms.get(50)
         assert rom is not None
-        assert rom.applied_launch_options is None
+        assert rom.shortcut_applied is False
 
     @pytest.mark.asyncio
     async def test_refuses_if_not_installed(self, service):
@@ -587,7 +597,8 @@ class TestRemoveRom:
         assert uow.committed is True
 
     @pytest.mark.asyncio
-    async def test_removes_rom_dir(self, service, uow, rom_files):
+    @pytest.mark.parametrize("origin", list(InstallOrigin))
+    async def test_removes_rom_dir(self, service, uow, rom_files, origin):
         rom_dir = f"{_ROMS_BASE}/psx/FF7"
         rom_files.files[f"{rom_dir}/FF7.m3u"] = b"disc1.cue"
         rom_files.files[f"{rom_dir}/disc1.cue"] = b"cue"
@@ -596,7 +607,7 @@ class TestRemoveRom:
         rom_files.dirs.add(f"{_ROMS_BASE}/psx")
         _seed_install(
             uow,
-            _make_install(42, file_path=f"{rom_dir}/FF7.m3u", rom_dir=rom_dir, system="psx"),
+            _make_install(42, file_path=f"{rom_dir}/FF7.m3u", rom_dir=rom_dir, system="psx", origin=origin),
             platform_slug="psx",
         )
 
@@ -646,7 +657,8 @@ class TestRemoveRom:
 
 class TestUninstallAllRoms:
     @pytest.mark.asyncio
-    async def test_removes_all_installed(self, service, uow, rom_files):
+    @pytest.mark.parametrize("origin", list(InstallOrigin))
+    async def test_removes_all_installed(self, service, uow, rom_files, origin):
         file_a = f"{_ROMS_BASE}/n64/game_a.z64"
         file_b = f"{_ROMS_BASE}/n64/game_b.z64"
         rom_files.files[file_a] = b"\x00" * 100
@@ -654,8 +666,8 @@ class TestUninstallAllRoms:
         with uow:
             uow.roms.save(_make_rom(1))
             uow.roms.save(_make_rom(2))
-            uow.rom_installs.save(_make_install(1, file_path=file_a))
-            uow.rom_installs.save(_make_install(2, file_path=file_b))
+            uow.rom_installs.save(_make_install(1, file_path=file_a, origin=origin))
+            uow.rom_installs.save(_make_install(2, file_path=file_b, origin=origin))
 
         result = await service.uninstall_all_roms()
 
@@ -674,10 +686,7 @@ class TestUninstallAllRoms:
         assert list(uow.rom_installs.iter_all()) == []
 
     @pytest.mark.asyncio
-    async def test_records_empty_applied_for_each_bound_deleted_rom(self, service, uow, rom_files):
-        # The frontend resets each kept shortcut's launch command to "" for the
-        # returned app_ids (#1146); the backend records "" so the next sync skips
-        # each now-correct shortcut (#1383).
+    async def test_a_bulk_uninstall_leaves_what_the_sync_recorded_alone(self, service, uow, rom_files):
         file_a = f"{_ROMS_BASE}/n64/game_a.z64"
         file_b = f"{_ROMS_BASE}/n64/game_b.z64"
         rom_files.files[file_a] = b"\x00" * 100
@@ -687,15 +696,14 @@ class TestUninstallAllRoms:
             uow.roms.save(_make_rom(2))
             uow.rom_installs.save(_make_install(1, file_path=file_a))
             uow.rom_installs.save(_make_install(2, file_path=file_b))
-            uow.roms.set_applied_launch_options(1, "flatpak run … /game_a.z64")
-            uow.roms.set_applied_launch_options(2, "flatpak run … /game_b.z64")
+            uow.roms.set_shortcut_applied(1, True)
 
         result = await service.uninstall_all_roms()
 
         assert result["success"] is True
         with uow:
-            assert uow.roms.get(1).applied_launch_options == ""
-            assert uow.roms.get(2).applied_launch_options == ""
+            assert uow.roms.get(1).shortcut_applied is True
+            assert uow.roms.get(2).shortcut_applied is False
 
     @pytest.mark.asyncio
     async def test_handles_empty_state(self, service, uow):
@@ -796,8 +804,6 @@ class TestUninstallAllRoms:
             message="1 ROM could not be uninstalled",
             removed_count=2,
             errors=[{"rom_id": "2", "error": f"simulated remove_file failure: {file_b}"}],
-            app_ids=[1001, 1003],
-            prune_lease_token=result.prune_lease_token,
         )
         # Records for successful deletions are cleared; the failing entry survives so the user can retry.
         assert uow.rom_installs.get(1) is None
@@ -832,74 +838,6 @@ class TestUninstallAllRoms:
         assert result["success"] is True
         assert result["removed_count"] == 0
         assert result["errors"] == []
-
-
-class TestUninstallAllRomsAppIds:
-    """The ``app_ids`` field the frontend uses to reset kept shortcuts' launch_options (#1146)."""
-
-    @pytest.mark.asyncio
-    async def test_returns_bound_app_ids_for_deleted_roms(self, service, uow, rom_files):
-        """Happy path: each deleted ROM's bound ``shortcut_app_id`` is returned so the frontend can reset it."""
-        file_a = f"{_ROMS_BASE}/n64/game_a.z64"
-        file_b = f"{_ROMS_BASE}/n64/game_b.z64"
-        rom_files.files[file_a] = b"\x00" * 100
-        rom_files.files[file_b] = b"\x00" * 100
-        with uow:
-            uow.roms.save(_make_rom(1))
-            uow.roms.save(_make_rom(2))
-            uow.rom_installs.save(_make_install(1, file_path=file_a))
-            uow.rom_installs.save(_make_install(2, file_path=file_b))
-
-        result = await service.uninstall_all_roms()
-
-        assert result["success"] is True
-        assert sorted(result["app_ids"]) == [1001, 1002]
-
-    @pytest.mark.asyncio
-    async def test_omits_app_id_for_unbound_rom(self, service, uow, rom_files):
-        """Edge: a deleted ROM with no bound shortcut (``shortcut_app_id`` is None) contributes no app_id."""
-        file_a = f"{_ROMS_BASE}/n64/game_a.z64"
-        file_b = f"{_ROMS_BASE}/n64/game_b.z64"
-        rom_files.files[file_a] = b"\x00" * 100
-        rom_files.files[file_b] = b"\x00" * 100
-        with uow:
-            uow.roms.save(_make_rom(1))  # bound → 1001
-            uow.roms.save(_make_rom(2, bound=False))  # unbound → no app_id
-            uow.rom_installs.save(_make_install(1, file_path=file_a))
-            uow.rom_installs.save(_make_install(2, file_path=file_b))
-
-        result = await service.uninstall_all_roms()
-
-        assert result["success"] is True
-        assert result["app_ids"] == [1001]
-
-    @pytest.mark.asyncio
-    async def test_app_ids_only_for_successfully_deleted(self, service, uow, rom_files):
-        """Bad path: a ROM whose file deletion raised contributes no app_id — only deleted ones are reset."""
-        file_a = f"{_ROMS_BASE}/n64/game_a.z64"
-        file_b = f"{_ROMS_BASE}/n64/game_b.z64"
-        file_c = f"{_ROMS_BASE}/n64/game_c.z64"
-        for p in (file_a, file_b, file_c):
-            rom_files.files[p] = b"\x00" * 100
-        rom_files.remove_file_failures.add(file_b)
-        with uow:
-            for rid, fp in ((1, file_a), (2, file_b), (3, file_c)):
-                uow.roms.save(_make_rom(rid))
-                uow.rom_installs.save(_make_install(rid, file_path=fp))
-
-        result = await service.uninstall_all_roms()
-
-        assert isinstance(result, UninstallIncomplete)
-        # ROM 2's deletion raised → its app_id (1002) is absent; the deleted 1 and 3 are present.
-        assert sorted(result.app_ids) == [1001, 1003]
-
-    @pytest.mark.asyncio
-    async def test_empty_state_returns_empty_app_ids(self, service, uow):
-        """Edge: no installed ROMs → ``app_ids`` is empty."""
-        _ = uow
-        result = await service.uninstall_all_roms()
-
-        assert result["app_ids"] == []
 
 
 class TestDownloadQueueCleanup:
@@ -1591,27 +1529,7 @@ def _seed_installed_file(uow: FakeUnitOfWork, rom_files: FakeRomFileStore, rom_i
 
 
 class TestTheRemoveRomLease:
-    """A removal that succeeded carries a ``rom_uninstall`` lease for the frontend's launch-options reset."""
-
-    async def test_a_removal_that_succeeded_carries_a_lease(self, service, uow, rom_files, prune_conflicts):
-        _seed_installed_file(uow, rom_files, 42)
-
-        result = await service.remove_rom(42)
-
-        assert result["success"] is True
-        assert result["prune_lease_token"].startswith("rom_uninstall:")
-        assert prune_conflicts.conflicting_operations == 1
-
-    async def test_the_lease_is_taken_while_the_removals_operation_still_holds(
-        self, service, uow, rom_files, prune_conflicts, monkeypatch
-    ):
-        """No cleanup can start between the removal's operation and the lease that outlasts it."""
-        _seed_installed_file(uow, rom_files, 42)
-        seen = _record_operations_at_lease(prune_conflicts, monkeypatch)
-
-        await service.remove_rom(42)
-
-        assert seen == [["remove_rom"]]
+    """A removal that did not go ahead removes nothing and leaves the prune conflicts as they were."""
 
     async def test_a_rom_with_nothing_installed_takes_no_lease(self, service, prune_conflicts):
         coro = service.remove_rom(42)
@@ -1654,69 +1572,7 @@ class TestRemoveRomUnchecked:
 
 
 class TestTheBulkUninstallLease:
-    """A bulk uninstall that ran and reports bound ``app_ids`` carries a ``bulk_uninstall`` lease.
-
-    The condition is ``app_ids``, not ``success``: a partial failure still
-    reports the ROMs whose files are gone, and the frontend resets their
-    launch commands under this lease.
-    """
-
-    async def test_a_run_that_reports_bound_app_ids_carries_a_lease(self, service, uow, rom_files, prune_conflicts):
-        _seed_installed_file(uow, rom_files, 1)
-
-        result = await service.uninstall_all_roms()
-
-        assert result["app_ids"] == [1001]
-        assert result["prune_lease_token"].startswith("bulk_uninstall:")
-        assert prune_conflicts.conflicting_operations == 1
-
-    async def test_the_lease_is_taken_while_the_runs_operation_still_holds(
-        self, service, uow, rom_files, prune_conflicts, monkeypatch
-    ):
-        """No cleanup can start between the run's operation and the lease that outlasts it."""
-        _seed_installed_file(uow, rom_files, 1)
-        seen = _record_operations_at_lease(prune_conflicts, monkeypatch)
-
-        await service.uninstall_all_roms()
-
-        assert seen == [["uninstall_all_roms"]]
-
-    async def test_a_partial_failure_that_reports_bound_app_ids_carries_a_lease(
-        self, service, uow, rom_files, prune_conflicts
-    ):
-        _seed_installed_file(uow, rom_files, 1)
-        failing = _seed_installed_file(uow, rom_files, 2)
-        rom_files.remove_file_failures.add(failing)
-
-        result = await service.uninstall_all_roms()
-
-        assert isinstance(result, UninstallIncomplete)
-        assert result.app_ids == [1001]
-        assert result.prune_lease_token is not None
-        assert result.prune_lease_token.startswith("bulk_uninstall:")
-
-    async def test_a_partial_failure_that_reports_no_bound_app_id_carries_none(
-        self, service, uow, rom_files, prune_conflicts
-    ):
-        _seed_installed_file(uow, rom_files, 1, bound=False)
-        failing = _seed_installed_file(uow, rom_files, 2)
-        rom_files.remove_file_failures.add(failing)
-
-        result = await service.uninstall_all_roms()
-
-        assert isinstance(result, UninstallIncomplete)
-        assert (result.app_ids, result.prune_lease_token) == ([], None)
-        assert prune_conflicts.conflicting_operations == 0
-
-    async def test_a_run_that_reports_no_bound_app_id_carries_none(self, service, uow, rom_files, prune_conflicts):
-        _seed_installed_file(uow, rom_files, 1, bound=False)
-
-        result = await service.uninstall_all_roms()
-
-        assert result["success"] is True
-        assert result["app_ids"] == []
-        assert "prune_lease_token" not in result
-        assert prune_conflicts.conflicting_operations == 0
+    """A bulk uninstall that is refused removes nothing and leaves the prune conflicts as they were."""
 
     async def test_the_services_own_refusal_takes_no_lease(self, service, uow, rom_files, prune_conflicts):
         _seed_installed_file(uow, rom_files, 1)
@@ -1760,26 +1616,25 @@ def _seed_missing_download(uow: FakeUnitOfWork, rom_id: int, *, bound: bool = Tr
     with uow:
         uow.roms.save(_make_rom(rom_id, bound=bound))
         uow.rom_installs.save(_make_install(rom_id, file_path=rom_path))
-        uow.roms.set_applied_launch_options(rom_id, f"flatpak run net.retrodeck.retrodeck {rom_path}")
+        uow.roms.set_shortcut_applied(rom_id, True)
     return rom_path
 
 
 class TestForgetDownload:
     """An uninstall without the deletion, for a download whose files are gone (#2188 D28)."""
 
-    async def test_it_drops_the_record_and_records_the_uninstalled_launch_command(self, service, uow, rom_files):
+    async def test_it_drops_the_record_and_leaves_what_the_sync_recorded_alone(self, service, uow, rom_files):
         _seed_missing_download(uow, 42)
 
         result = await service.forget_download(42)
 
-        assert result["success"] is True
-        assert result["message"] == "Download forgotten"
+        assert result == {"success": True, "message": "Download forgotten"}
         assert uow.rom_installs.get(42) is None
         rom = uow.roms.get(42)
         assert rom is not None
-        assert rom.applied_launch_options == ""
+        assert rom.shortcut_applied is True
 
-    async def test_an_unbound_rom_records_no_launch_command(self, service, uow, rom_files):
+    async def test_an_unbound_rom_keeps_what_the_sync_recorded(self, service, uow, rom_files):
         _seed_missing_download(uow, 50, bound=False)
 
         result = await service.forget_download(50)
@@ -1788,7 +1643,7 @@ class TestForgetDownload:
         assert uow.rom_installs.get(50) is None
         rom = uow.roms.get(50)
         assert rom is not None
-        assert rom.applied_launch_options == f"flatpak run net.retrodeck.retrodeck {_ROMS_BASE}/n64/game_50.z64"
+        assert rom.shortcut_applied is True
 
     async def test_it_deletes_no_file(self, service, uow, rom_files):
         rom_path = _seed_missing_download(uow, 42)
@@ -1935,24 +1790,6 @@ class TestForgetDownload:
         await service.forget_download(42)
 
         assert queue_cleanup.evicted == [42]
-
-    async def test_a_forget_that_succeeded_carries_the_uninstall_lease(self, service, uow, rom_files, prune_conflicts):
-        _seed_missing_download(uow, 42)
-
-        result = await service.forget_download(42)
-
-        assert result["prune_lease_token"].startswith("rom_uninstall:")
-        assert prune_conflicts.conflicting_operations == 1
-
-    async def test_the_lease_is_taken_while_the_forgets_operation_still_holds(
-        self, service, uow, rom_files, prune_conflicts, monkeypatch
-    ):
-        _seed_missing_download(uow, 42)
-        seen = _record_operations_at_lease(prune_conflicts, monkeypatch)
-
-        await service.forget_download(42)
-
-        assert seen == [["forget_download"]]
 
     async def test_a_refused_forget_drops_nothing_and_carries_none(self, service, uow, rom_files, prune_conflicts):
         _seed_missing_download(uow, 42)

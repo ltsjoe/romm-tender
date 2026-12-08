@@ -4,9 +4,9 @@ When RomM stops serving a ROM id, Tender keeps the local row. Nothing is ever de
 that no longer sees an id retains everything it already has. Removing that local state is an explicit, separately
 confirmed operation, and this page owns how it stays safe.
 
-The five prune invariants in the repo's `CLAUDE.md` register are one-clause statements of the rules below; this page is
-where their detail lives. Save-side path resolution and backup mechanics belong to
-[save-file-sync-architecture.md](save-file-sync-architecture.md); shortcut identity and artwork belong to
+The cleanup's entries in the invariant register ([Removed-game cleanup](invariants/prune.md)) state the rules below and
+what holds them; this page is where the design behind them lives. Save-side path resolution and backup mechanics belong
+to [save-file-sync-architecture.md](save-file-sync-architecture.md); shortcut identity and artwork belong to
 [steam-non-steam-shortcuts.md](steam-non-steam-shortcuts.md).
 
 ## Where the code lives
@@ -106,26 +106,32 @@ namespace — a namespace change is uncertainty, not a 404.
 
 ### Discovery
 
-Bulk discovery from Data Management's Gone from RomM row sends no request, and reads two kinds of local evidence. The
-first is generation-gated: a platform with no known completed fetch produces no candidates from its stamp, because
-absence from an incomplete fetch is not evidence of removal. The second is the library sync's own mark on a row, below,
-which reaches the rows no stamp can name. Inline removal from the version picker's trash icon needs neither: the picker
-offers the icon only after RomM answered that version with a 404, so the preview counts the version it was opened on as
-gone even where it is still in its platform's last fetch and carries no mark, and the run still takes the same fresh
-exact-id proof. It offers that one row, unless the two kinds of evidence find every other version of its game gone: then
-it offers all of them, so the whole game, as the bulk scan would. Either way each preview row says whether it counts as
-gone (`gone_from_romm`): by that evidence, or as the version the trash icon was opened on.
+Bulk discovery from Data Management's Gone from RomM row reads two kinds of local evidence. The first is
+generation-gated: a platform with no known completed fetch produces no candidates from its stamp, because absence from
+an incomplete fetch is not evidence of removal. The second is the library sync's own mark on a row, below, which reaches
+the rows no stamp can name. Its one request asks RomM for the ROMs the user hid
+([#2502](https://github.com/danielcopper/romm-tender/issues/2502) D5; `RommApiAdapter.read_hidden_rom_ids`): such a ROM
+is absent from every fetch and still on RomM, so the scan leaves it out of what it takes for gone. The set is kept on
+the `PrunePreview`, and the start rebuilds the snapshot over that same set rather than asking again. An answer that
+cannot be read takes nothing for hidden: the scan then offers such a ROM as gone, and the run's exact-id proof, which
+RomM answers with the ROM, leaves it as it is. Inline removal from the version picker's trash icon needs neither: the
+picker offers the icon only after RomM answered that version with a 404, so the preview counts the version it was opened
+on as gone even where it is still in its platform's last fetch and carries no mark, and the run still takes the same
+fresh exact-id proof. It offers that one row, unless the two kinds of evidence find every other version of its game
+gone: then it offers all of them, so the whole game, as the bulk scan would. Either way each preview row says whether it
+counts as gone (`gone_from_romm`): by that evidence, or as the version the trash icon was opened on.
 
 Discovery reads the platform's completion stamp whether or not its skip was revoked. The end-of-run stale removal
-unbinds the rows of a platform whose sync is turned off, all but three kinds: those an enabled collection returned;
-those a collection reached that RomM's exact-id answer does not show present — a row with no recorded route counts as
-reached by a collection when a collection's last completed apply listed it; and those whose game an enabled collection
-delivered through another version, a skipped collection's members included, which stay bound whatever RomM answers;
-where such a row is asked about, as one a collection reached is, the answer still sets or clears its mark (#2533 D6). A
-platform RomM no longer lists keeps its rows bound, but for a collection-reached one RomM still serves whose game the
-run did not deliver. The stale removal revokes the skip of each platform it unbinds a row on, and "Remove all
-shortcuts", a per-platform removal and a shortcut deleted in Steam's own UI, which unbind rows too, revoke it for every
-platform they touch; each keeps the stamp
+removes the shortcuts of the rows of a platform whose sync is turned off, unbinding each row once the panel reports its
+shortcut gone, all but three kinds: those an enabled collection returned; those a collection reached that RomM's
+exact-id answer does not show present — a row with no recorded route counts as reached by a collection when a
+collection's last completed apply listed it; and those whose game an enabled collection delivered through another
+version, a skipped collection's members included, which stay bound whatever RomM answers; where such a row is asked
+about, as one a collection reached is, the answer still sets or clears its mark (#2533 D6). A platform RomM no longer
+lists keeps its rows bound, but for a collection-reached one RomM still serves whose game the run did not deliver. The
+stale removal revokes the skip of each platform it removes a row's shortcut on, and "Remove all shortcuts", a
+per-platform removal and a shortcut deleted in Steam's own UI, which unbind rows too, revoke it for every platform they
+touch; each keeps the stamp
 ([Backend Architecture](backend-architecture.md#libraryservice-decomposition-serviceslibrary), "Incremental skip"). The
 rows keep their fetch generation and the stamp still records the fetch that set it, so Gone from RomM keeps naming the
 rows that fetch did not return — including for as long as the platform's sync stays off, while no new complete fetch
@@ -140,10 +146,12 @@ returned. So the apply's end-of-run stale removal records on a bound row it keep
 ([Backend Architecture](backend-architecture.md#libraryservice-decomposition-serviceslibrary), "The stale removal keeps
 a game gone from RomM"): `roms.gone_from_romm` is `not_found` where RomM answered the exact id of a version reached
 through a collection with a proven 404, and `delisted` where the version was kept on a platform RomM no longer lists. A
-preview asks the same questions and writes none of the answers. Discovery adds every marked row to the candidates the
-stamps give (`domain/fetch_generation.py::gone_from_romm_ids`), and the Library page's `reachable_count` leaves out the
-same rows. The mark is discovery only, never deletion authority: the run proves every exact id again, with its liveness
-tiers, before anything is removed.
+row it removes because the user hid it in RomM has its mark cleared, since RomM still serves it. A preview asks the same
+questions and writes none of the answers. Discovery adds every marked row to the candidates the stamps give
+(`domain/fetch_generation.py::gone_from_romm_ids`), and the Library page's `reachable_count` leaves out the same rows,
+and also, from the first apply of its platform after the hide, a version the user hid, which the scan subtracts. The
+mark is discovery only, never deletion authority: the run proves every exact id again, with its liveness tiers, before
+anything is removed.
 
 **The cleanup's own run marks too.** It probes every version of each group it plans, candidates or not, so it can prove
 a version gone that no stamp and no sync named — an unbound sibling on a platform with no stamp, say, or the version the
@@ -212,21 +220,21 @@ conflicts). The composition root builds it before any service and hands it on. T
 there. The conflict rules a use case checks at its entry (GLOSSARY.md → Conflict rules) hold that use case's operation
 there, hold one until detached work it starts has ended (`hold_until_done`) — a background save-status check, a
 download, the outbox flush a play session's start begins, the thread of a removal or of Uninstall all whose call was
-cancelled — and take and release the leases the use case hands the frontend: a shortcut removal's, an uninstall's, a
-core, disc or version change's, an adoption's, an artwork fetch's, the pre-launch re-confirm's and the start-up
-reconcile's, and the ones `sync_complete`, `sync_stale`, `download_complete`, `migration_relaunch_options` and the
-shortcut artwork job's `shortcut_artwork` batches carry. The lease service (`services/prune_leases.py`) renews and
-releases a lease by its token, and disowns the ones a gone frontend left behind; `Endpoints` reads none of it. The prune
-service takes the start's reservation through the rules' `hold_start`, before it asks the update, migration and sync
-rules. Before that it stops the shortcut artwork job (`stop_for_cleanup`), waiting for an icon being written or a batch
-being handed over, so nothing it writes into the grid directory or hands over lands once the start has reserved; no run
-of the job starts until a start that begins no run, or the run's end, resumes it (`resume_after_cleanup`). The job's
-batch lease is held by the frontend while it sets the batch's icons, wide grids, covers and logos, so a start pressed
-then is refused, naming "setting shortcut artwork" ([Shortcut artwork](steam-non-steam-shortcuts.md#shortcut-artwork)).
-The reservation lasts from the moment `hold_start` takes it until the start returns; the run claim, from the moment the
-revalidated preview becomes a run until that run ends — in the run's own `finally`, or, for a run task cancelled before
-it first ran, in the task's done callback. The run is registered before the reservation is given back, so the two
-overlap and a conflicting endpoint finds no gap between them.
+cancelled — and take and release the leases the use case hands the frontend: a shortcut removal's, a version switch's,
+an artwork fetch's, a start's preparation and the launch-options reconcile's, and the ones `sync_complete`, `sync_stale`
+and the shortcut artwork job's `shortcut_artwork` batches carry. The lease service (`services/prune_leases.py`) renews
+and releases a lease by its token, and disowns the ones a gone frontend left behind; `Endpoints` reads none of it. The
+prune service takes the start's reservation through the rules' `hold_start`, before it asks the update, migration and
+sync rules. Before that it stops the shortcut artwork job (`stop_for_cleanup`), waiting for an icon being written or a
+batch being handed over, so nothing it writes into the grid directory or hands over lands once the start has reserved;
+no run of the job starts until a start that begins no run, or the run's end, resumes it (`resume_after_cleanup`). The
+job's batch lease is held by the frontend while it sets the batch's icons, wide grids, covers and logos, so a start
+pressed then is refused, naming "setting shortcut artwork"
+([Shortcut artwork](steam-non-steam-shortcuts.md#shortcut-artwork)). The reservation lasts from the moment `hold_start`
+takes it until the start returns; the run claim, from the moment the revalidated preview becomes a run until that run
+ends — in the run's own `finally`, or, for a run task cancelled before it first ran, in the task's done callback. The
+run is registered before the reservation is given back, so the two overlap and a conflicting endpoint finds no gap
+between them.
 
 The start is atomic in the part that matters: `hold_start` takes the prune conflicts' lock, refuses if any operation or
 lease is held, and takes the reservation — all in one lock hold, so no claim can slip between the check and the
@@ -265,6 +273,24 @@ this way is logged at INFO, since it means a leak happened.
 A lease is the frontend's to release, so every path that receives one must give it back — including the paths that do no
 work. The TTL remains the backstop for the one case the frontend cannot cover: a response lost in transit carries a
 token the frontend never learned, and the expiry log is what makes that visible.
+
+### A game that is running
+
+A running cleanup refuses launch evaluation, but not a game started before it, and a removed game can still be running
+from its shortcut. A group whose shortcut's game Steam lists as running is skipped whole as `game_running`, its result
+naming the game beside "This game is running, so it was left as it is. Quit it and scan again to remove it." — its
+shortcut, its files and its saves stay as they are, and the next scan offers it again. The group planner asks when it
+reaches the group (`services/prune/planning.py`), after the group's admission checks and before any liveness request,
+and the run asks again before anything irreversible (`_armed_to_mutate`, `services/prune/executor.py`), beside its
+re-check of the downloads; a group skipped there keeps its sealed bundle and reports its path. What counts as running is
+the save sync's reading ([Is the game running](save-file-sync-architecture.md#is-the-game-running)), matched by the
+shortcut's app id, so only the group's bound row can make it run. Where no reading of Steam's running apps can be taken,
+the group's game may be running: a group with a bound row is skipped the same way at both checks, as
+`running_apps_unknown` — the reason an update's install gives the same condition — with "Tender could not read which
+games Steam is running, so this game was left as it is. Scan again to remove it."
+([#2776](https://github.com/danielcopper/romm-tender/issues/2776) D5, D7). A group with no bound row goes on whatever
+the reading, since only a bound row can make it run. The preview does not ask: whether the game runs is a question about
+the moment of the removal, and the preview is taken before the user confirms.
 
 ## Actions and frames
 
@@ -493,8 +519,12 @@ switch it. A bound vanished version whose game still has a live version is kept 
 the options. In a game the dialog did not show as gone entirely, a group whose only confirmed-gone row is that one has
 nothing to do: the group is reported skipped as `shortcut_version_kept`, _The version this game's shortcut is on is kept
 while another version is on RomM; switch versions first._, rather than with the answer that blames the options. Once the
-user has switched away from it, it is an unbound gone version, removed like any other. A group with multiple bound
-shortcuts is skipped unchanged.
+user has switched away from it, it is an unbound gone version, removed like any other. A group with more than one bound
+shortcut is skipped unchanged as `multiple_bindings`, _This game has more than one shortcut in Steam, so it was left as
+it is. Delete either of them in Steam, run a sync, then scan again._: a run carries one shortcut through a group's
+removal, so with two it could leave a live shortcut with no row. Neither the cleanup nor a sync removes such a shortcut
+where the convergence does not reach the game, and a sync's start is where Tender unbinds a shortcut deleted in Steam
+([Steam Non-Steam Shortcuts](steam-non-steam-shortcuts.md#sync-start-reconcile-of-steam-ui-deleted-shortcuts)).
 
 Removing a fully vanished game's shortcut requires a claimed action and live Steam confirmation. An attempted but
 unconfirmed removal is reported as ambiguous and its local rows are retained for reconciliation. A fully vanished

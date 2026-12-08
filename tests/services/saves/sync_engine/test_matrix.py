@@ -22,6 +22,8 @@ from domain.rom_save_sync_state import FileSyncState, RomSaveSyncState
 from domain.save_answer import SaveGroup, build_save_answer
 from domain.sync_action import Conflict, Skip
 from lib.errors import RommApiError, classify_error
+from services.saves._save_state import read_save_state_or_new
+from services.saves._sync_stop import SyncStop
 from services.saves.sync_engine.matrix import (
     DispatchSink,
     RomDispatchContext,
@@ -42,6 +44,7 @@ from tests.services.saves._helpers import (
     _server_save,
     _server_save_with_syncs,
     _set_device_id,
+    make_parts,
     make_service,
     rom_save_sync_state_from_dict,
 )
@@ -80,13 +83,14 @@ class TestV47SyncFlow:
 
     def test_upload_passes_device_id_and_slot(self, tmp_path):
         """v4.7: upload_save receives device_id and slot."""
-        svc, fake = make_service(tmp_path)
+        parts, fake = make_parts(tmp_path)
+        svc = parts.service
         svc._config.settings["save_sync_enabled"] = True
         _set_device_id(svc, "server-dev-123")
         _install_rom(svc, tmp_path)
         save_path = _create_save(tmp_path)
 
-        _do_upload(svc, 42, str(save_path), "pokemon.srm", "gba")
+        _do_upload(parts, 42, str(save_path), "pokemon.srm", "gba")
 
         upload_calls = [c for c in fake.call_log if c[0] == "upload_save"]
         assert len(upload_calls) == 1
@@ -800,7 +804,8 @@ class TestOwnUploadIds:
     @pytest.mark.asyncio
     async def test_post_upload_idempotent_in_own_list(self, tmp_path):
         """Calling upload_save_file twice with the same resulting save_id does not duplicate."""
-        svc, fake = make_service(tmp_path)
+        parts, fake = make_parts(tmp_path)
+        svc = parts.service
         _set_device_id(svc, "dev-1")
         _install_rom(svc, tmp_path)
         save_file = _create_save(tmp_path)
@@ -820,7 +825,7 @@ class TestOwnUploadIds:
         fake.saves[1000] = _server_save(save_id=1000, rom_id=42)
 
         # Call internal upload with no server_save (POST path)
-        _do_upload(svc, 42, str(save_file), "pokemon.srm", "gba", server_save=None)
+        _do_upload(parts, 42, str(save_file), "pokemon.srm", "gba", server_save=None)
 
         rom_state = _require_save_state(svc, 42)
         assert rom_state.own_upload_ids is not None
@@ -830,7 +835,8 @@ class TestOwnUploadIds:
     @pytest.mark.asyncio
     async def test_put_upload_appends_own_upload_id(self, tmp_path):
         """A PUT upload (existing save id) records that id in own_upload_ids."""
-        svc, fake = make_service(tmp_path)
+        parts, fake = make_parts(tmp_path)
+        svc = parts.service
         _set_device_id(svc, "dev-1")
         _install_rom(svc, tmp_path)
         save_file = _create_save(tmp_path)
@@ -849,7 +855,7 @@ class TestOwnUploadIds:
         )
 
         server_save = fake.saves[100]
-        _do_upload(svc, 42, str(save_file), "pokemon.srm", "gba", server_save=server_save)
+        _do_upload(parts, 42, str(save_file), "pokemon.srm", "gba", server_save=server_save)
 
         rom_state = _require_save_state(svc, 42)
         # This device pushed new content to id 100 → 100 is now ours; 99 untouched.
@@ -858,7 +864,8 @@ class TestOwnUploadIds:
     @pytest.mark.asyncio
     async def test_put_upload_idempotent_in_own_list(self, tmp_path):
         """Two PUT uploads to the same save id record it only once (dedup)."""
-        svc, fake = make_service(tmp_path)
+        parts, fake = make_parts(tmp_path)
+        svc = parts.service
         _set_device_id(svc, "dev-1")
         _install_rom(svc, tmp_path)
         save_file = _create_save(tmp_path)
@@ -876,8 +883,8 @@ class TestOwnUploadIds:
         )
 
         server_save = fake.saves[100]
-        _do_upload(svc, 42, str(save_file), "pokemon.srm", "gba", server_save=server_save)
-        _do_upload(svc, 42, str(save_file), "pokemon.srm", "gba", server_save=server_save)
+        _do_upload(parts, 42, str(save_file), "pokemon.srm", "gba", server_save=server_save)
+        _do_upload(parts, 42, str(save_file), "pokemon.srm", "gba", server_save=server_save)
 
         rom_state = _require_save_state(svc, 42)
         assert rom_state.own_upload_ids is not None
@@ -950,25 +957,25 @@ class TestOwnUploadIds:
 
 
 class TestPromoteLocalSlotPersistsState:
-    """Regression for #346.
+    """A sync's upload that promotes a slot still marked ``'local'`` persists the promotion.
 
-    The PUT-path edge case from the issue: server save tracked but the slot
-    marker is still ``'local'`` (stale). On promotion, the in-memory mutation
-    must reach disk so the next backend start sees ``source='server'``.
+    The server save is tracked but the slot marker is stale; the next backend
+    start must read ``source='server'``.
     """
 
-    def test_put_path_promotion_survives_reload(self, tmp_path):
-        """A PUT upload that promotes a stale local-slot marker persists to disk."""
+    @pytest.mark.asyncio
+    async def test_the_promotion_survives_a_reload(self, tmp_path):
         svc, fake = make_service(tmp_path)
         _enable_sync_with_device(svc, device_id="dev-1")
         _install_rom(svc, tmp_path)
-        save_path = _create_save(tmp_path)
+        _create_save(tmp_path, content=b"freshly-edited save")
 
-        # Pre-existing tracked server save → upload_save called with save_id=100 (PUT path).
-        fake.saves[100] = _server_save(save_id=100, rom_id=42, slot="default")
-        server_save = fake.saves[100]
-
-        # rom_state has the slot still flagged 'local' (stale marker).
+        fake.saves[100] = _server_save_with_syncs(
+            save_id=100,
+            slot="default",
+            device_syncs=[{"device_id": "dev-1", "is_current": True}],
+        )
+        fake.stage_device_sync(100, "dev-1", "2026-02-17T06:00:00Z")
         _seed_save_state_dict(
             svc,
             42,
@@ -980,45 +987,36 @@ class TestPromoteLocalSlotPersistsState:
             },
         )
 
-        in_mem = _do_upload(svc, 42, str(save_path), "pokemon.srm", "gba", server_save=server_save).slots["default"]
-        assert in_mem["source"] == "server"
-        assert in_mem["count"] == 1
+        result = await svc.sync_rom_saves(42)
 
-        # The promotion reached SQLite — re-reading the aggregate sees source=server.
+        assert result["uploaded"] == 1
         reloaded = _require_save_state(svc, 42).slots["default"]
         assert reloaded["source"] == "server"
         assert reloaded["count"] == 1
 
 
 class TestAnUploadsFileStatePersistence:
-    """Regression for #409.
+    """A sync's upload into a slot already marked ``source='server'`` persists the file's new baseline.
 
-    The PUT branch with a slot already marked ``source='server'`` is a no-op
-    for slot promotion. Without the operation entry's unconditional persist
-    after ``upload_save_file``, the per-file ``last_sync_hash`` /
-    ``tracked_save_id`` the upload records never reaches disk on that path — so
-    after a backend restart the next sync re-detects drift and re-uploads the
-    same content. This test asserts the upload outcome is persisted regardless
-    of which slot-promotion branch fired.
+    Promoting the slot is a no-op there, so no slot change carries the baseline
+    to disk; were it not persisted, the next sync after a backend restart would
+    read the stale baseline as drift and upload the same content again.
     """
 
-    def test_put_path_persists_file_sync_state_when_slot_already_server(self, tmp_path):
-        """PUT with slot.source='server' (no promotion) still persists file sync state."""
+    @pytest.mark.asyncio
+    async def test_the_new_baseline_survives_a_reload(self, tmp_path):
         svc, fake = make_service(tmp_path)
         _enable_sync_with_device(svc, device_id="dev-1")
         _install_rom(svc, tmp_path)
         save_path = _create_save(tmp_path, content=b"freshly-edited save")
         expected_hash = _file_md5(str(save_path))
 
-        # Pre-existing tracked server save → upload_save called with save_id=100 (PUT path).
-        fake.saves[100] = _server_save(save_id=100, rom_id=42, slot="default")
-        server_save = fake.saves[100]
-
-        # Slot already known-server: RomSaveSyncState.promote_slot_to_server is a no-op
-        # on this branch, so the file-state writes have no incidental persist
-        # to ride on. File state holds a stale baseline hash to make the
-        # regression visible — after the upload, the on-disk hash must be the
-        # current local hash (not the stale one).
+        fake.saves[100] = _server_save_with_syncs(
+            save_id=100,
+            slot="default",
+            device_syncs=[{"device_id": "dev-1", "is_current": True}],
+        )
+        fake.stage_device_sync(100, "dev-1", "2026-02-17T06:00:00Z")
         _seed_save_state_dict(
             svc,
             42,
@@ -1030,18 +1028,13 @@ class TestAnUploadsFileStatePersistence:
             },
         )
 
-        in_mem_file = _do_upload(svc, 42, str(save_path), "pokemon.srm", "gba", server_save=server_save).files[
-            "pokemon.srm"
-        ]
-        # In-memory state captured the fresh hash.
-        assert in_mem_file.last_sync_hash == expected_hash
-        assert in_mem_file.tracked_save_id == 100
+        result = await svc.sync_rom_saves(42)
 
-        # The fresh hash reached SQLite — without it, the next sync re-detects
-        # drift and uploads the same content again (#409 leak).
+        assert result["uploaded"] == 1
+        (new_id,) = set(fake.saves) - {100}
         reloaded_file = _require_save_state(svc, 42).files["pokemon.srm"]
         assert reloaded_file.last_sync_hash == expected_hash
-        assert reloaded_file.tracked_save_id == 100
+        assert reloaded_file.tracked_save_id == new_id
 
 
 class TestAutocleanupLimitThreading:
@@ -1491,7 +1484,7 @@ class TestSyncRomSavesDispatch:
         assert errors == []
         assert conflicts == []
         # No I/O initiated.
-        assert not any(c[0] in ("upload_save", "download_save_content", "download_save") for c in fake.call_log)
+        assert not any(c[0] in ("upload_save", "download_save_content") for c in fake.call_log)
         assert not any(c[0] == "confirm_download" for c in fake.call_log)
         # Baseline now persisted, anchored on the adopted head.
         file_state = _require_save_state(svc, 42).files["pokemon.srm"]
@@ -1791,6 +1784,50 @@ class TestSyncRomSavesDispatch:
         assert file_state.last_sync_server_save_id == 200
         assert file_state.last_sync_hash == hashlib.md5(b"head B content").hexdigest()
 
+    def test_a_409_fallback_download_of_a_stoppable_sync_is_acknowledged_only_once_placed(self, tmp_path):
+        """#2184 D8: the fallback download is the stoppable sync's own download, unmarked at the GET."""
+        svc, fake = make_service(tmp_path)
+        _enable_sync_with_device(svc)
+        _install_rom(svc, tmp_path)
+        save_path = _create_save(tmp_path, content=b"in-sync local")
+        _seed_save_state_dict(
+            svc,
+            42,
+            {
+                "active_slot": "default",
+                "slot_confirmed": True,
+                "files": {"pokemon.srm": {"last_sync_hash": _file_md5(str(save_path))}},
+            },
+        )
+        foreign: dict[str, Any] = {}
+        upload_save = fake.upload_save
+
+        def upload_after_another_device(*args, **kwargs):
+            if not foreign:
+                foreign.update(
+                    fake.seed_foreign_save(
+                        42,
+                        uploaded_by="device-B",
+                        slot="default",
+                        updated_at="2026-03-01T00:00:00Z",
+                        content=b"newer from device B",
+                    )
+                )
+            return upload_save(*args, **kwargs)
+
+        fake.upload_save = upload_after_another_device
+        engine = svc._sync_engine
+        state = read_save_state_or_new(engine._uow_factory, 42)
+
+        uploaded, downloaded, errors, conflicts = engine._matrix.sync_rom_saves(
+            42, state, LiveDeviceId("device-1"), None, "default", stop=SyncStop()
+        )
+
+        assert (uploaded, downloaded, errors, conflicts) == (0, 1, [], [])
+        downloads = [c for c in fake.call_log if c[0] == "download_save_content"]
+        assert [c[2]["optimistic"] for c in downloads] == [False]
+        assert [c[1] for c in fake.call_log if c[0] == "confirm_download"] == [(foreign["id"], "device-1")]
+
     def test_handle_upload_409_empty_regroup_records_error(self, tmp_path):
         """A 409 whose re-fetch finds no server save in the file's canonical group
         is a non-fatal error — never a crash or a blind download."""
@@ -1828,7 +1865,8 @@ class TestSyncRomSavesDispatch:
         assert "pokemon.srm" in errors[0]
         assert not any(c[0] == "download_save_content" for c in fake.call_log)
 
-    def test_sync_rom_saves_persists_last_sync_check_at(self, tmp_path):
+    @pytest.mark.asyncio
+    async def test_sync_rom_saves_persists_last_sync_check_at(self, tmp_path):
         """Every sync run records last_sync_check_at on the rom-level entry."""
         svc, _ = make_service(tmp_path)
         _enable_sync_with_device(svc)
@@ -1838,7 +1876,7 @@ class TestSyncRomSavesDispatch:
         before_entry = _get_save_state(svc, 42)
         assert before_entry is None or before_entry.last_sync_check_at is None
 
-        _do_sync(svc, 42)
+        await svc.sync_rom_saves(42)
 
         after = _require_save_state(svc, 42).last_sync_check_at
         assert after is not None and isinstance(after, str)
@@ -2046,7 +2084,8 @@ class TestRecordOwnUploadNoneId:
 
     def test_own_upload_unchanged_when_upload_result_has_no_id(self, tmp_path):
         """An upload whose server response carries no id leaves own_upload_ids alone."""
-        svc, fake = make_service(tmp_path)
+        parts, fake = make_parts(tmp_path)
+        svc = parts.service
         _set_device_id(svc, "dev-1")
         _install_rom(svc, tmp_path)
         save_path = _create_save(tmp_path)
@@ -2065,7 +2104,7 @@ class TestRecordOwnUploadNoneId:
         # Force the upload to return a result with no id (the None-guard path).
         fake.upload_save = lambda *a, **k: {"updated_at": "2026-01-01T00:00:00Z"}
 
-        state = _do_upload(svc, 42, str(save_path), "pokemon.srm", "gba")
+        state = _do_upload(parts, 42, str(save_path), "pokemon.srm", "gba")
 
         assert state.own_upload_ids == [50, 51]
 
@@ -2102,15 +2141,25 @@ def _confirm_calls(fake) -> list[tuple[int, str]]:
 
 
 def _transfers(fake) -> list[str]:
-    return [c[0] for c in fake.call_log if c[0] in ("upload_save", "download_save_content", "download_save")]
+    return [c[0] for c in fake.call_log if c[0] in ("upload_save", "download_save_content")]
 
 
 class TestAnAdoptOfTheHead:
     """romm-gavel 2.0.0: a local file identical to the head is adopted, never transferred (#2525)."""
 
     def _setup(self, tmp_path, *, content: bytes = _PROGRESS, current: bool, head_hash: str | None = None, retry=None):
+        parts, fake, save_path = self._setup_parts(
+            tmp_path, content=content, current=current, head_hash=head_hash, retry=retry
+        )
+        return parts.service, fake, save_path
+
+    def _setup_parts(
+        self, tmp_path, *, content: bytes = _PROGRESS, current: bool, head_hash: str | None = None, retry=None
+    ):
+        """:meth:`_setup`, answering the parts the service was built with."""
         overrides = {"retry": retry} if retry is not None else {}
-        svc, fake = make_service(tmp_path, **overrides)
+        parts, fake = make_parts(tmp_path, **overrides)
+        svc = parts.service
         _enable_sync_with_device(svc)
         _install_rom(svc, tmp_path)
         save_path = _create_save(tmp_path, content=content)
@@ -2118,7 +2167,7 @@ class TestAnAdoptOfTheHead:
         if current:
             fake.stage_device_sync(100, "device-1", "2026-02-17T06:00:00Z")
         _seed_save_state(svc, 42, RomSaveSyncState(active_slot=None))
-        return svc, fake, save_path
+        return parts, fake, save_path
 
     def test_a_current_device_without_a_baseline_and_a_differing_local_file_gets_a_conflict(self, tmp_path):
         svc, fake, _path = self._setup(tmp_path, current=True, head_hash="someone-elses-bytes")
@@ -2180,11 +2229,11 @@ class TestAnAdoptOfTheHead:
         attempts = []
         confirm = fake.confirm_download
 
-        def fails_twice(save_id, device_id):
+        def fails_twice(save_id, device_id, **kwargs):
             attempts.append(save_id)
             if len(attempts) < 3:
                 raise RommApiError("upstream 502")
-            return confirm(save_id, device_id)
+            return confirm(save_id, device_id, **kwargs)
 
         monkeypatch.setattr(fake, "confirm_download", fails_twice)
 
@@ -2194,10 +2243,10 @@ class TestAnAdoptOfTheHead:
         assert _require_save_state(svc, 42).files["pokemon.srm"].tracked_save_id == 100
 
     def test_a_file_changed_since_the_decision_is_not_recorded_as_the_head(self, tmp_path):
-        svc, fake, save_path = self._setup(tmp_path, current=True)
+        parts, fake, save_path = self._setup_parts(tmp_path, current=True)
         state = RomSaveSyncState()
 
-        recorded = svc._save_transfer.record_server_head(
+        recorded = parts.save_transfer.record_server_head(
             state, "pokemon.srm", fake.saves[100], str(save_path), "the-hash-the-decision-saw", system="gba"
         )
 
@@ -2266,8 +2315,8 @@ class TestAnAdoptOfTheHead:
 
 
 def _raising(fake, exc: Exception):
-    def confirm_download(save_id, device_id):
-        fake.call_log.append(("confirm_download", (save_id, device_id), {}))
+    def confirm_download(save_id, device_id, **kwargs):
+        fake.call_log.append(("confirm_download", (save_id, device_id), kwargs))
         raise exc
 
     return confirm_download
@@ -2349,27 +2398,23 @@ class TestTheContentSizeAtTheBoundaries:
         assert _require_save_state(svc, 42).files["pokemon.srm"].last_sync_content_size is None
 
 
-# Each shape a save answer can state ``pokemon.srm``'s size in — one group per
-# claim, listing that file — and the ``size_fixed`` the decision is handed for
-# it; ``_ABSENT`` is the key left out.
+# Each shape a save answer can state ``pokemon.srm``'s size in — the one group
+# listing that file, or none (``no-group``) — and the ``size_fixed`` the
+# decision is handed for it; ``_ABSENT`` is the key left out.
 _ABSENT = object()
 _CLAIMS: dict[str, tuple[tuple[bool | None, ...], object]] = {
     "fixed": ((True,), True),
     "not-fixed": ((False,), False),
     "null": ((None,), _ABSENT),
     "no-group": ((), _ABSENT),
-    "two-groups-agree": ((True, True), True),
-    "two-groups-disagree": ((True, False), _ABSENT),
 }
 
 
 class TestTheSizeClaimReachesTheDecision:
-    """Each save file's ``size_fixed`` reaches the decision as the save answer states it (#2538 D3, D4).
+    """Each save file's ``size_fixed`` reaches the decision as the save answer states it (#2538 D3).
 
     The sync and the save status's preview walk the same matrix with the same
-    synced components, so both hand the decision the same claim. A file two
-    groups list is two components, and so two decisions; what is pinned here is
-    the claim each is handed, not how many there are.
+    synced components, so both hand the decision the same claim.
     """
 
     @staticmethod
@@ -2379,7 +2424,7 @@ class TestTheSizeClaimReachesTheDecision:
         *,
         elsewhere: tuple[tuple[str, bool | None], ...] = (),
     ):
-        """An answer whose groups list ``pokemon.srm`` once per claim in *claims*.
+        """An answer whose one group listing ``pokemon.srm`` states the claim in *claims*, or none (``no-group``).
 
         *elsewhere* adds one group per ``(name, claim)`` in another directory.
         """
@@ -2511,3 +2556,46 @@ class TestTheSizeClaimReachesTheDecision:
         assert [c["server_save_id"] for c in status["conflicts"]] == conflicts
         assert [c["server_save_id"] for c in synced] == conflicts
         assert (uploaded, errors) == (0 if conflicts else 1, [])
+
+
+class TestBuildSyncConflictEntry:
+    """The ``sync_conflict`` descriptor the matrix executor builds for the panel."""
+
+    def test_the_descriptor_carries_the_server_save(self, tmp_path):
+        """MatrixExecutor.build_sync_conflict_entry builds the ``sync_conflict`` descriptor's dict shape."""
+        svc, _ = make_service(tmp_path)
+        server = _server_save(save_id=77, filename="pokemon.srm", file_size_bytes=2048)
+
+        entry = svc._sync_engine._matrix.build_sync_conflict_entry(
+            rom_id=42,
+            filename="pokemon.srm",
+            server=server,
+            local_path=None,
+            local_hash=None,
+        )
+
+        assert entry["type"] == "sync_conflict"
+        assert entry["rom_id"] == 42
+        assert entry["filename"] == "pokemon.srm"
+        assert entry["server_save_id"] == 77
+        assert entry["server_size"] == 2048
+        assert "created_at" in entry
+
+    @pytest.mark.parametrize("missing", ["absent", "null"])
+    def test_a_server_save_without_an_id_is_refused(self, tmp_path, missing):
+        """A server save with no id never becomes a descriptor with ``server_save_id: None``."""
+        svc, _ = make_service(tmp_path)
+        server = _server_save(save_id=77, filename="pokemon.srm")
+        if missing == "absent":
+            del server["id"]
+        else:
+            server["id"] = None
+
+        with pytest.raises(ValueError, match="without an id"):
+            svc._sync_engine._matrix.build_sync_conflict_entry(
+                rom_id=42,
+                filename="pokemon.srm",
+                server=server,
+                local_path=None,
+                local_hash=None,
+            )

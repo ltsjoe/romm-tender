@@ -15,6 +15,7 @@
 
 import { useState, type CSSProperties, type FC, type FocusEvent, type ReactElement, type ReactNode } from "react";
 import { Focusable } from "@decky/ui";
+import { ThrobberLabel } from "../../shared/Throbber";
 
 /** The size every secondary LINE on a pane is set in: a header's counts clause,
  *  the under-row description and note lines, a table cell beside them, the muted
@@ -38,14 +39,7 @@ export const AMBER = "#d4a72c";
 /** AMBER at 15% opacity (`0x26` of `0xff`): the fill behind a warning card's
  *  amber edge. */
 export const AMBER_WASH = `${AMBER}26`;
-/** The BIOS table's verdict mark for a file that is present and that the core
- *  the platform launches with does not require — green's quieter twin, so
- *  "there and needed" and "there and spare" are one glance apart rather than one
- *  reading apart. */
-export const PALE_GREEN = "#8fc46b";
-/** The BIOS table's library mark, deliberately outside the verdict palette's
- *  traffic light: what it reports — that the RomM library does not hold the
- *  file — is not a degree of wrongness. */
+/** The drive-name tag on a storage tile (`bigpicture/settings/TenderFolderSection.tsx`). */
 export const VIOLET = "#a48fd4";
 
 /**
@@ -71,7 +65,8 @@ export const SELECTION_ACCENT = "#1a9fff";
 
 /** The fill behind a row that holds focus — the colour Steam paints a focused
  *  Field with (`.Field.HighlightOnFocus.gpfocus`, `.gpfocuswithin` in
- *  `steamui/css/chunk~2dcc5aaf7.css`), so a row that draws its own focus looks
+ *  `steamui/css/sp.css`, under the hashed names `Field`'s class map in
+ *  `steamui/sp.js` gives them), so a row that draws its own focus looks
  *  like a focused Field Steam draws. */
 export const FOCUSED_ROW_FILL = "#3d4450";
 
@@ -326,10 +321,9 @@ export const PaneTableRow: FC<{
  * own button component rather than a lookalike of one.
  *
  * They are the same button, and the difference is the row around it. In
- * `chunk~2dcc5aaf7.js` module 12316, the `forwardRef` decky's prop-list regex
- * matches (`highlightOnFocus` then `childrenContainerWidth`) renders a `Field`
- * whose first child is a second `forwardRef`, and that one renders `o.$n`;
- * module 64608 re-exports `$n` from module 44351, where it is the `forwardRef`
+ * `steamui/sp.js`, the `forwardRef` decky's prop-list regex matches
+ * (`highlightOnFocus` then `childrenContainerWidth`) renders a `Field` whose
+ * first child is a second `forwardRef`, and that one renders the `forwardRef`
  * whose className is `"DialogButton","_DialogLayout","Secondary"` — the exact
  * string `@decky/ui` searches for to bind its own `DialogButton`
  * (`@decky/ui/dist/components/Dialog.js`,
@@ -376,7 +370,7 @@ export const Muted: FC<{ children: ReactNode; fontSize?: string }> = ({ children
  * what it sits between.
  */
 export const ButtonRow: FC<{ padding: string; children: ReactNode }> = ({ padding, children }) => (
-  <Focusable flow-children="horizontal" style={{ display: "flex", gap: "8px", padding }}>
+  <Focusable flow-children="row" style={{ display: "flex", gap: "8px", padding }}>
     {children}
   </Focusable>
 );
@@ -398,6 +392,8 @@ export interface ScopedStatus<Scope extends string = string> {
   key: string;
   scope: Scope;
   text: string;
+  /** The line carries its operation's throbber. */
+  busy?: boolean;
 }
 
 /**
@@ -424,7 +420,7 @@ export function GroupStatus<Scope extends string>({
       data-testid={`status-${scope}`}
       style={{ fontSize: "12px", color: "#dcdedf", padding: "0 16px 8px", whiteSpace: "pre-line" }}
     >
-      {status.text}
+      <ThrobberLabel busy={status.busy ?? false}>{status.text}</ThrobberLabel>
     </div>
   ) : null;
 }

@@ -123,26 +123,27 @@ red does not, grey not established). An emulator RetroDECK lists under two names
 _LRPS2 / PCSX2_ on a PlayStation 2, whichever of the two you picked. The emulator your games launch with has its name in
 blue and is outlined in blue in the row of names. An emulator that is not installed is listed too, its name in red — red
 even where it is the one your games launch with, which its blue outline still shows: what it would need is known all the
-same, and where none of a system's emulators is one Tender can start itself, the page reads the one RetroDECK starts by
-default — the first it lists, unless you chose another in ES-DE — as launching. The list shows the chosen emulator's own
-files, exactly where it opens them and with its own verdict for each: with YabaSanshiro launching Saturn, the list shows
-`saturn_bios.bin` directly in the BIOS folder, and with Kronos chosen `kronos/saturn_bios.bin`. Choosing another
-emulator changes only the table — never which emulator launches. The line above and the **BIOS** badge beside Play stay
-those of the emulator you launch with.
+same, and where you have picked nothing, the page reads the platform's default — the emulator RetroDECK ships as its
+default, whatever its state — as launching. The list shows the chosen emulator's own files, exactly where it opens them
+and with its own verdict for each: with YabaSanshiro launching Saturn, the list shows `saturn_bios.bin` directly in the
+BIOS folder, and with Kronos chosen `kronos/saturn_bios.bin`. Choosing another emulator changes only the table — never
+which emulator launches. The line above and the **BIOS** badge beside Play stay those of the emulator you launch with.
 
 The tab stands in two columns. The left one holds this line, the emulator selector, the chosen emulator's files as a
-table, and the buttons under it; the right one holds the files in your RomM library that no emulator was found to ask
-for. On the Steam Deck, where the page is too narrow for both, the right column stands below the left one. The table and
-its buttons are the ones **Library › Platforms** shows for the platform (steps 8 to 12 there): the same columns, marks
-and words, a **Download**, **Replace…** or **Delete** button on every row that has one, **Download required for
-_emulator_**, and under **For all of _platform_** **Download all** and **Delete downloads**, all acting on the game's
-platform, for the system the game was downloaded under. Where nothing could be established about what the emulator
-needs, the tab still offers the deletes and the emulator selector, as the platform's page does. Every row is a stop the
-controller lands on, so you can scroll to each one; a row without a button does nothing when you press it. Up and down
-move within a column, and left and right move between the two, back to where you last were in the other one; on the
-Steam Deck, where the right column stands below, moving down past the left column's last button reaches it. What a press
-did to a row — a link it could not place, a download that arrived damaged, a file it replaced — is said on that row;
-what else it could not do, or what it moved out of the way, is said in a line under the buttons.
+table, the buttons under it and, dimmed below them, what the marks on either column mean; the right one holds the files
+in your RomM library that no emulator was found to ask for, and is there only when your library holds such a file —
+without one, the left column takes the whole width. On the Steam Deck, where the page is too narrow for both, the right
+column stands below the left one. The table and its buttons are the ones **Library › Platforms** shows for the platform
+(steps 8 to 12 there): the same columns, marks and words, a **Download**, **Replace…** or **Delete** button on every row
+that has one, **Download required for _emulator_**, and under **For all of _platform_** **Download all** and **Delete
+downloads**, all acting on the game's platform, for the system the game was downloaded under. Where nothing could be
+established about what the emulator needs, the tab still offers the deletes and the emulator selector, as the platform's
+page does. Every row is a stop the controller lands on, so you can scroll to each one; a row without a button does
+nothing when you press it. Up and down move within a column, and left and right move between the two, back to where you
+last were in the other one; on the Steam Deck, where the right column stands below, moving down past the left column's
+last button reaches it. What a press did to a row — a link it could not place, a download that arrived damaged, a file
+it replaced — is said on that row; what else it could not do, or what it moved out of the way, is said in a line under
+the buttons.
 
 Beside the Play button there is also a short **BIOS** badge, which is a shortcut into this tab. It follows the red
 verdict and nothing else: the resolver says the emulator you launch with does not have what it needs — a required file
@@ -182,10 +183,11 @@ After switching to another version of the game, the tab goes back to **Checking�
 because the one before was about the other version.
 
 When the BIOS state cannot be read at all, the tab says **"Could not read the BIOS state. Open the game page again to
-retry."** When it was read before and a later read fails — after a BIOS download, say — the tab keeps what it showed
-under **"Could not re-read the BIOS state, so what is below may be out of date. Open the game page again to retry."** In
-**Library › Platforms**, a platform whose answer is on its way shows a spinner beside **Checking what this platform
-needs…**.
+retry."** A game synced before this version of Tender shows that until the first sync after the update, which fetches
+your whole library once and records the folder the tab reads by. When it was read before and a later read fails — after
+a BIOS download, say — the tab keeps what it showed under **"Could not re-read the BIOS state, so what is below may be
+out of date. Open the game page again to retry."** In **Library › Platforms**, a platform whose answer is on its way
+shows a spinner beside **Checking what this platform needs…**.
 
 An unreachable RomM server usually does **not** put Tender in that position. Everything the readiness line needs is
 local: which emulator is active comes from your RetroDECK configuration, what that emulator needs comes from the
@@ -214,8 +216,9 @@ question, whether the emulator you launch with could be read, so they all get th
   is, so nothing could be said about the file either way.
 
 A file your emulator needs that is **not in your RomM library** is listed too, with a violet ⊘ beside its mark. Tender
-cannot fetch it — nothing in it can — so it is shown for what it is rather than left out. Adding the file to RomM makes
-it downloadable like any other.
+cannot fetch it — nothing in it can — so it is shown for what it is rather than left out. Adding the file to RomM under
+this platform makes it downloadable like any other — a copy your server keeps under another platform does not count here
+(see [Which Files a Platform Lists](#which-files-a-platform-lists)).
 
 Not holding a file is a different question from not having it, and the row says both: the ⊘ stands beside a red ✗ where
 the file is also absent from your BIOS folder, and beside a green ✓ where it is already there and the resolver judges it
@@ -268,6 +271,10 @@ reads them the way the core does, and lists the folder **one row per file**, lik
 - Where LRPS2's own settings name an image that is not in the folder, a neutral line says so, naming the emulator as the
   selector does — _ℹ LRPS2 / PCSX2's settings name scph10000.bin, which is not here — it uses another BIOS from this
   folder instead._ That is not a fault: LRPS2 falls back to the images it finds in the folder.
+- Where that setting — LRPS2's core option — names a file LRPS2 does not offer, one its own listing of the folder leaves
+  out (such as a file of the wrong size or one it does not recognise as a BIOS), a neutral line says that too: _ℹ The
+  core option names scph10000.bin, which LRPS2 / PCSX2 does not offer — it starts with a BIOS from this folder._
+  RetroArch never hands the core that name, and the folder's own verdict stands.
 - A folder holding no image is red, exactly like a missing file, and it is what the red **BIOS** badge beside Play
   appears for. **Download required** then fetches one image — the first recognised one in your library, alphabetically —
   because one is all the emulator opens. While nothing lies in the folder and your library holds no file recognised for
@@ -287,8 +294,8 @@ that will not happen for `pcsx2/bios`, which RetroDECK links onto the BIOS folde
 
 The **Platforms** tab of the **Library** page holds everything about one system: its sync toggle, the **active emulator
 core**, the BIOS files that core needs, and the two ways to take the platform back out of Steam. The list on the left
-holds every platform your RomM server reports with at least one ROM, in two groups — **Synced** above **Available** —
-and the row you focus is the one the right-hand pane describes.
+holds every platform your RomM server reports with at least one ROM, or whose count it does not give, in two groups —
+**Synced** above **Available** — and the row you focus is the one the right-hand pane describes.
 
 1. From the main QAM page, tap **Library**, then move to the **Platforms** tab with L1/R1
 2. Each row is a coloured dot, the platform's name and the sync toggle. The dot is the BIOS state at a glance — green
@@ -303,14 +310,16 @@ and the row you focus is the one the right-hand pane describes.
    read that failed says so in the pane). Checking one platform takes a tenth to half a second on a Steam Deck, so a
    library of thirty is done in a few seconds, and leaving the page stops the work
 4. Move down the list to pick a platform; the pane on the right changes with the focus
-5. The pane's first line names the platform. The smaller grey line under it names the emulator it launches with — by
-   name, in grey when it is the platform's default and in gold when you have picked something else — then how many ROMs
-   it has on RomM, how many are in Steam, and the system its games are in your emulator source ("RetroDECK system:
-   psx"). If it reads **RetroDECK decides**, Tender could not pin any of this platform's emulators — they may need
-   setting up, or ES-DE's command for them is not one Tender can bake — so RetroDECK chooses one itself when a game
-   starts. If it reads **no emulator installed** in red, the emulator RetroDECK would have fallen back to is not on this
-   machine, and the sentence below names it. If it reads **no emulator** in red, RetroDECK has none for this platform at
-   all. The sentence below the line says which of the three it is
+5. The pane's first line names the platform. The smaller grey lines under it name the emulator it launches with — by
+   name, in grey when it is the platform's default and in gold when you have picked something else — then, where you
+   chose an emulator for the system inside ES-DE, that choice ("Gearsystem chosen in ES-DE", with the source named when
+   more than one is switched on), then how many versions it has on RomM and how many versions are in Steam ("12 versions
+   on RomM · 9 versions in Steam"; every version of a game that shares one shortcut counts, so this can be more than the
+   shortcuts the Remove button names; the count on RomM is left out where RomM did not send one). The name is in red
+   where the platform's games cannot start with it — it is not installed — and the sentence below says why. If it reads
+   **no default** in red, whether the emulator RetroDECK ships as its default is installed could not be established, so
+   nothing is the default until you pick one; the sentence below says so. If it reads **no emulator** in red, RetroDECK
+   has none for this platform at all
 6. The **chip button** at the right of the name opens a menu of the platform's emulators — the same button, in the same
    two colours, as the one on a game's page. It is always there: it opens the menu whenever there is more than one
    emulator to choose between — also before the platform's first sync, so you can pick before its games reach Steam —
@@ -318,13 +327,14 @@ and the row you focus is the one the right-hand pane describes.
    nothing to choose — no emulator for the platform, or an emulator list that could not be established (no emulator
    source found, every source switched off, a broken ES-DE systems file, a RetroDECK that has not been set up yet, a
    list that cannot be read yet, or not established for another reason) — a line under the header says so as well, since
-   a tooltip needs a mouse. A platform your emulator source has no system for says **"_Source_ has no system for
-   _platform_, so Tender cannot download its games."**, and one whose only systems are switched off there says **"System
-   _system_ is switched off in _source_."**, naming the source that answers — see
+   a tooltip needs a mouse. A platform with no system to use in your emulator source says which case holds — Tender
+   cannot match it to a system yet, its slug and folder in RomM point to different systems, the source has no system for
+   it, the source has one that is not set up on this machine, none of its systems is switched on and one is switched
+   off, or several systems fit it and Tender picks none — naming the source that answers; the sentences are in
    [Managing Games](managing-games.md#downloading-roms). Where Tender has not learned a platform's system yet and RomM
    cannot be reached to tell it, the line, a game's BIOS tab and its emulator menu say **"RomM cannot be reached, so
    Tender does not know this platform's system yet."**; where RomM answers but does not give it — a failed sign-in, say
-   — they say **"RomM did not give this platform's ids, so Tender does not know its system yet."**
+   — they say **"RomM did not give its list of platforms, so Tender does not know this platform's system yet."**
 7. **BIOS files** states how many required files are ready (e.g. "1 / 2 required") when the system needs any, and
    otherwise names the emulator and says it marks none of its BIOS files as required. Under that heading is the same
    sentence the game page shows, with your RomM library's own inventory behind it (e.g. "(3/5 RomM library files)").
@@ -412,21 +422,24 @@ and the row you focus is the one the right-hand pane describes.
     page, and the same whichever emulator is chosen. The line under each name reads _not required_ where the emulator
     the platform launches with was read and nothing asks for the file, or _need not established_ where nothing could
     answer for it. Once the page is shown, Tender asks what each of these files is, one at a time: the row reads
-    _Checking…_ until the answer arrives, then _Recognised as_ every name the file is known under, or _Not recognised_.
-    That answer only labels the row; it changes no colour and no count. A file of these that Tender downloaded reads _In
-    Tender's firmware store, used by no emulator_, and is linked as soon as an emulator asks for it. Its rows offer
-    **Download** and **Delete** like any other
+    _Checking…_ until the answer arrives, with a spinner beside it on the row whose file is being asked about, then
+    _Recognised as_ every name the file is known under, or _Not recognised_. That answer only labels the row; it changes
+    no colour and no count. A file of these that Tender downloaded reads _In Tender's firmware store, used by no
+    emulator_, and is linked as soon as an emulator asks for it. Its rows offer **Download** and **Delete** like any
+    other
 
 <!-- Screenshot: Library › Platforms with a platform selected, its core button above the BIOS table -->
 
 ### Where downloads go
 
 A BIOS file is downloaded into **Tender's firmware store**, a folder of its own inside
-[Tender's folder](where-your-data-lives.md): `Tender/bios/<platform>/`, under the file's name in your RomM library. A
-file two platforms need lies in each of their folders. Tender then places a **link** to it at every place an emulator of
-the platform opens it, under the name that emulator asks for, in every emulator source you have switched on —
-Dreamcast's `dc_boot.bin` goes into `bios/dc/`, Cemu's `keys.txt` into Cemu's own folder. The file is there once, and
-every emulator that needs it reads the same copy.
+[Tender's folder](where-your-data-lives.md): `Tender/bios/<platform>/`, named after the platform's folder in your RomM
+library, under the file's name there. A file two platforms need lies in each of their folders, two RomM platforms that
+hold the same console (a `gc` and a `gamecube` folder, say) included, and a platform downloads only what your server
+keeps in that platform's own folder. Tender then places a **link** to it at every place an emulator of the platform
+opens it, under the name that emulator asks for, in every emulator source you have switched on — Dreamcast's
+`dc_boot.bin` goes into `bios/dc/`, Cemu's `keys.txt` into Cemu's own folder. The file is there once, and every emulator
+that needs it reads the same copy.
 
 Every download is checked against the checksum RomM states for the file before Tender keeps it. A download that does not
 match is thrown away, nothing changes, and the row says _The download was damaged. Try again._ A file RomM states no
@@ -450,8 +463,8 @@ A link is only ever placed where the name is free. Where a file, a folder or a l
 there, Tender leaves it as it is, and the row says what the emulator makes of it: _Another file lies here, and the
 emulator does not accept it_, or _Another file lies here; it could not be checked_. A right file you placed yourself
 simply reads met, and nothing is offered. Where another platform's copy already serves the place — a boot ROM Game Boy
-and Game Boy Color both look for in the BIOS folder — the row reads met with _Linked to Tender's copy for Game Boy_ and
-still offers a download into this platform's own folder.
+and Game Boy Color both look for in the BIOS folder — the row reads met with _Linked to Tender's copy for Game Boy_ and,
+where your server keeps the file under Game Boy Color too, still offers a download into this platform's own folder.
 
 Some places are left alone for a reason the row names:
 
@@ -467,10 +480,28 @@ Some places are left alone for a reason the row names:
 - _Could not place a link at …: …_ — placing the link failed, and the reason follows. It is said by the latest attempt
   on the page and is gone once you leave it.
 
-Where the emulator the platform launches with is one Tender's emulator knowledge does not cover yet, or no emulator
-source is set up for the platform, a download lands in the store only, and one sentence above the table says so:
-_Ryubing is not supported yet. Downloads are kept in Tender's firmware store and linked once it is._, or _No emulator
-source is set up for PC-98. Downloads are kept in Tender's firmware store and linked once one is._
+Where the emulator the platform launches with is one Tender's emulator knowledge does not cover yet, no emulator source
+is set up for the platform, or the emulator source has no one system for it, a download lands in the store only, and one
+sentence above the table says so: _Ryubing is not supported yet. Downloads are kept in Tender's firmware store and
+linked once it is._, or _No emulator source is set up for PC-98. Downloads are kept in Tender's firmware store and
+linked once one is._ Where the source has no one system for the platform, the sentence says which case holds, then when
+the files are linked:
+
+- _RetroDECK has no system for PC-98. Downloads are kept in Tender's firmware store and linked once it has one._
+- _Tender cannot match PC-98 to a system yet. Downloads are kept in Tender's firmware store and linked once it can._
+- _RomM's slug "_slug_" and folder "_folder_" point to different systems. Downloads are kept in Tender's firmware store
+  and linked once they agree._
+- _RetroDECK has a system for Nintendo 64 (n64), but it is not set up on this machine. Downloads are kept in Tender's
+  firmware store and linked once it is._
+- _System xbox360 is switched off in RetroDECK. Downloads are kept in Tender's firmware store and linked once it is
+  switched on._
+- _RetroDECK has several systems for Master System (mark3, mastersystem). Downloads are kept in Tender's firmware store
+  and linked into none of them._ — a link lands in one system's place, so none is placed.
+
+Where every emulator source is switched off, the sentence is _Every emulator source is switched off in Settings ›
+Emulator sources. Downloads are kept in Tender's firmware store and linked once a source is switched on._ Where Tender
+could not ask the emulator source — RomM could not be reached for the platform's system, say — the sentence says why,
+then _Downloads are kept in Tender's firmware store and linked once the platform's system is known._
 
 BIOS files Tender downloaded straight into RetroDECK's BIOS folder before the firmware store existed stay where they
 are, and their **Delete** still removes them there — only inside the BIOS folder RetroDECK names now (see _Deleting BIOS
@@ -575,9 +606,11 @@ your RomM library holds firmware for it — so a missing BIOS you have never upl
 
 Tender asks the **emulators RetroDECK offers for that system** what they want — every one it lists, RetroArch cores and
 standalone emulators alike. A RetroArch core ships a small description file next to it declaring the firmware it needs
-and where each file goes. A standalone emulator (PCSX2, DuckStation, Cemu, melonDS, xemu) states its firmware in its own
-format instead, and for those Tender uses a packaged rule card that reads the emulator's own settings. Both are read
-live, so the answers follow your RetroDECK install, including emulators added after your version of Tender was released.
+and where each file goes. Where RetroDECK leaves that file out — its PCEE2 core, for one — Tender's emulator-knowledge
+library carries what the file would declare, read from the core's source. A standalone emulator (PCSX2, DuckStation,
+Cemu, melonDS, xemu) states its firmware in its own format instead, and for those Tender uses a packaged rule card that
+reads the emulator's own settings. Both are read live, so the answers follow your RetroDECK install, including emulators
+added after your version of Tender was released.
 
 That same reading also answers whether a **declared** file is already sitting where the emulator will look for it, and
 for those placed under your BIOS folder Tender takes its answer rather than checking the path itself. The difference
@@ -645,8 +678,8 @@ Both shapes, and a file reading unknown, come from the launching emulator not ha
 one cause:
 
 - a standalone emulator with no packaged card, or one whose card named no file
-- a RetroArch core that ships without a description file — on a stock RetroDECK that is rare, since only a handful of
-  bundled cores are in that state
+- a RetroArch core that ships without a description file and that Tender's emulator-knowledge library carries no
+  declaration for — on a stock RetroDECK that is rare, since only a handful of bundled cores are in that state
 - an emulator whose declaration Tender could not follow to a location
 - a launching emulator Tender cannot name — a configuration it could not read at all leaves it unable to name one in the
   first place
@@ -829,16 +862,18 @@ What that state does **not** do is flatten the rest of the page:
 
 A platform's list has two halves. The first is what your **server** files under that platform — a GBA page lists the
 firmware your server holds under GBA, not what it holds under Game Boy. The second is every file an **emulator RetroDECK
-offers for that platform** asks for, wherever your server keeps that file and even when your server does not hold it at
-all; rows in that half are marked as not being in your RomM library.
+offers for that platform** asks for, whether or not your server holds it. Such a row is filled only by a file your
+server keeps in this platform's own folder; where that folder holds none, the row is marked as not being in your RomM
+library, even when another platform's folder holds the file.
 
 The second half follows what you can **launch** the platform with, not how a file is usually catalogued, and the two do
 not always line up. RetroDECK offers NooDS under Game Boy Advance, and NooDS does run GBA games. Its description file
 names five firmware files — `bios7.bin`, `bios9.bin`, `firmware.bin`, `nds_sd_card.bin` and `gba_bios.bin` — and a core
 states its firmware once, for the whole core, with no way to say which of those a GBA game in particular needs. So a GBA
-page lists all five: they are exactly the files an emulator you can start a GBA game with declares. Filtering rows out
-by the system a file is usually filed under would, wherever such a file is genuinely required, leave you with a game
-that refuses to launch and nothing on the page explaining why.
+page lists all five: they are exactly the files an emulator you can start a GBA game with declares. They read as not in
+your RomM library there unless your server keeps them under Game Boy Advance too. Filtering rows out by the system a
+file is usually filed under would, wherever such a file is genuinely required, leave you with a game that refuses to
+launch and nothing on the page explaining why.
 
 Being listed is not the same as being needed. All five of NooDS's files are optional, so none of them turns a GBA page
 red by itself — and what each row means for the core you actually launch with is the next section's question.
@@ -877,8 +912,8 @@ The active core name appears on the game detail page's **BIOS** tab (see
    follow your library, which is a different question — see
    [When the requirement is unknown](#when-the-requirement-is-unknown).
 
-Whatever this chain resolves to is the **same core the game launches on** — Tender bakes the resolved core into the
-Steam shortcut, so the core shown for BIOS, saves, and the core badge always matches the core that runs.
+Whatever this chain resolves to is the **same core the game launches on** — every start asks for the resolved core's
+command, so the core shown for BIOS, saves, and the core badge always matches the core that runs.
 
 The detection chain ensures BIOS filtering works even when RetroDECK's configuration files aren't accessible (e.g. after
 an update changes paths). You'll see a "Core: mGBA" badge when detection is working, or no badge when falling back to
@@ -887,8 +922,8 @@ showing all files.
 ## Changing the Active Core
 
 You can change the active emulator core directly from Tender, without leaving Game Mode. There are two scopes, and
-**both are stored by Tender itself** — neither touches ES-DE's `gamelist.xml`. Tender bakes the chosen core directly
-into each game's Steam shortcut, so your choice applies reliably for any ROM filename.
+**both are stored by Tender itself** — neither touches ES-DE's `gamelist.xml`. Every start asks for the chosen core's
+command, so your choice applies reliably for any ROM filename, from the next start on.
 
 - **Per-platform** changes set the core for every game on a platform. Stored in Tender's own settings.
 - **Per-game** changes set the core for a single game and take priority over the platform choice. Stored by Tender on
@@ -899,31 +934,54 @@ into each game's Steam shortcut, so your choice applies reliably for any ROM fil
 In **Library › Platforms**, a platform with more than one emulator shows a **chip button** at the right of its header
 line — the same button a game's page carries, grey when the platform is on its default emulator and gold when you have
 picked another. It opens a menu listing every emulator ES-DE offers for that platform — both RetroArch cores and
-**standalone emulators** (e.g. PCSX2, RPCS3, Dolphin, PPSSPP). Some entries appear **disabled** with a short reason (for
-example "script/shortcut form" or "Tender can't start this entry") when Tender can't launch them directly from Steam;
-those can't be picked. Picking an enabled emulator sets it as the default for all games on that platform. A "Switching
-cores may affect save compatibility" note is the first line of the menu.
+**standalone emulators** (e.g. PCSX2, RPCS3, Dolphin, PPSSPP) — in the order ES-DE lists them, the one you chose in
+ES-DE first. Every entry can be picked except an emulator RetroDECK does not have — a standalone emulator or a RetroArch
+core — which reads "emulator not installed". Where Tender cannot tell whether an emulator is installed, it carries
+"installation not established" and, where it is known, why: you can still pick it, and a pick you made stays, but Tender
+never makes it the default by itself or reports it missing; a page whose games launch with it says so under its header.
+Whether Tender can start an emulator with a game is said on that game's page, in its own emulator menu, since it asks
+with the game ([When a game cannot start](#per-game-game-detail-page)). Picking an enabled emulator sets it as the
+default for all games on that platform. A "Switching cores may affect save compatibility" note is the first line of the
+menu.
 
-Names that start exactly the same thing are one entry, named by all of them in RetroDECK's order: RetroDECK lists the
-same RetroArch core for PlayStation 2 as LRPS2 and as PCSX2, so the menu offers **LRPS2 / PCSX2** once, and the header,
-and the line under the button while it switches name it the same way, as does the toast after a game's own switch. One
-emulator started in different ways stays one entry per way — RPCS3 by game serial is one, RPCS3 from a folder or an ISO
-(one command under two names) another. Picking a joined entry stores its first name; a choice stored under either name
-before reads as that entry.
+Every name RetroDECK lists is an entry of its own, as in ES-DE: RetroDECK lists the same RetroArch core for PlayStation
+2 as LRPS2 and as PCSX2, and the menu offers both. Your choice is stored by its name, with the emulator source it came
+from.
+
+Two RomM platforms can be the same console — RomM keeps a GameCube library in `gc` or in `gamecube`, and a server can
+hold both. Each is a row of its own here, and each keeps its own pick: picking an emulator on one leaves the other's
+choice as it is. A pick you made before Tender kept one per platform goes to every platform of that console that has
+none of its own — unless it was already kept under one platform's folder name; then it is that platform's alone, and the
+other starts at its default.
+
+Until the first library sync after an update from 0.33.0 has recorded each game's platform, a game takes the pick you
+made for its console before the update, and once Tender has moved that pick to the console's platforms, the pick of the
+one platform it knows for that console. Where the console has several platforms, such a game takes the pick of the one
+kept under the console's own name — `snes` beside `snes-hacks` — and otherwise starts with the default emulator, until
+the sync has recorded which platform it is on.
+
+**The default is the emulator RetroDECK ships as its default** for the platform, whatever state it is in — Tender never
+passes it over for a later one by itself. An emulator you chose for the system inside ES-DE is marked **(chosen in
+ES-DE)** in the menu and named under the header, but it does not become Tender's default: what you set in ES-DE belongs
+to ES-DE, and Tender's choice is made here. Each source's own default is marked in the menu rather than repeated on the
+page. Where EmuDeck stands first in **Settings › Emulator sources**, the header names EmuDeck's default, and none of
+RetroDECK's own lines stands under it.
 
 1. Open **Library** from the main QAM page and move to the **Platforms** tab
 2. Move to the platform you want to change
 3. Press the chip button and pick an emulator from the menu
 4. The BIOS table below updates to show what the new choice needs
 
-A platform that offers one emulator says so instead of showing a button. A platform whose emulators Tender cannot pin —
-they may need setting up, or ES-DE's command for them may not be one Tender can bake — says that too, and RetroDECK
-picks one itself when a game starts. Where the emulator RetroDECK would have fallen back to is **not installed**, the
-pane names it and says nothing here can pin a different one; those games will not start until it is installed. And a
-platform RetroDECK lists **no** emulator for says so, which is a different thing again: there is nothing for RetroDECK
-to fall back to at all. If the emulator list itself cannot be established, the pane says why rather than showing an
-empty picker: no emulator source was found, every source is switched off in Settings › Emulator sources, ES-DE's systems
-file is broken, the source's list cannot be read yet (EmuDeck's today), or it is not established for another reason.
+A platform that offers one emulator says so instead of showing a button. Where the default cannot start the platform's
+games — it is not installed — the pane names it in red and says so, and the button stays open, and the sentence points
+at the menu, wherever there is another emulator to pick. Where whether the default is installed could not be
+established, the pane says no emulator is the default until you pick one, with the reason where one is known. A platform
+RetroDECK lists **no** emulator for says so. If the emulator list itself cannot be established, the pane says why rather
+than showing an empty picker: no emulator source was found, every source is switched off in Settings › Emulator sources,
+ES-DE's systems file is broken, the source's list cannot be read yet (EmuDeck's today), or it is not established for
+another reason. Where the emulator you picked is no longer in the list after an update, the pane says **"Your choice
+'_name_' no longer exists in _source_;"** and what is used instead — your platform choice, the default, or that there is
+no default — rather than switching quietly.
 
 Tender stores the choice in its own settings and **immediately re-applies it** to every installed game on that platform
 — the change takes effect right away, with no sync needed (games that already have a per-game core keep their own
@@ -932,12 +990,10 @@ actually in effect. Once a sync has run, the page works even when your RomM serv
 status are available, only the download buttons are withdrawn. Before the first sync after an update, a platform needs
 RomM once to learn its system; offline, it says so instead.
 
-!!! note "A RetroDECK default-core change needs a Force Full Sync"
+!!! note "A core change applies at the next start"
 
-    Setting a per-platform core here re-bakes your installed games right away. But if a **RetroDECK
-    update** ships a _new default core_ for a platform (and you have not picked a core yourself), that new default does
-    **not** take effect on a normal sync — a normal sync skips platforms whose games haven't changed, so the
-    previously-baked core stays. Run a **Force Full Sync** to re-bake every game and pick up RetroDECK's new default.
+    Setting a per-platform core here applies to your games from their next start, with no sync. A **RetroDECK update**
+    that ships a _new default core_ for a platform you have not picked a core for applies the same way.
 
 ### Per-Game (Game Detail Page)
 
@@ -945,8 +1001,9 @@ On the game detail page, a **CPU button** (microchip icon) appears between the R
 game's platform offers more than one emulator. It is there too when Tender cannot get the emulator list, and its menu
 then says why — the same reasons the platform pane gives. The menu lists the same emulators as the platform pane —
 RetroArch cores and **standalone emulators** — and shows the ones Tender can't launch from Steam as **disabled** with a
-short reason. Names that start the same thing are one entry here too (**LRPS2 / PCSX2**), and the markers described
-below go on that entry whichever of its names was picked.
+short reason. Every name RetroDECK lists is its own entry here too, and an emulator you chose for this game or its
+system in ES-DE is marked **(chosen in ES-DE)**; where it is not the one Tender starts the game with, a line under the
+play row says so.
 
 1. Open a game's detail page
 2. Tap the **CPU button** (microchip icon)
@@ -960,10 +1017,10 @@ shown in parentheses so you know what the game will fall back to.
 
 Each core in the list below can show up to three markers, one per role:
 
-- **(default)** — the RetroDECK/es_systems default core for this platform.
+- **(default)** — the platform's default: the emulator RetroDECK ships as its default.
 - **(system)** — the per-platform core you picked in [Library › Platforms](#per-platform-library-platforms-tab) (stored
   in Tender's settings). Absent when the platform has no per-platform override.
-- **✓** (checkmark) — the core this game actually launches with right now.
+- **✓** (checkmark) — the core this game actually launches with right now, its name in blue.
 
 The three roles are independent, so a single core can carry more than one marker: "(default) (system)" when your
 per-platform pick happens to equal the default, or "(system) ✓" when the per-platform core is also the one the game
@@ -979,14 +1036,21 @@ following the system (no per-game core), the **Use System Override** item carrie
 actually in effect. When you pin a per-game core, only that pinned core carries the ✓ and the **Use System Override**
 item does not.
 
-When you set or reset a per-game core for an installed game, Tender updates the game's Steam shortcut immediately and
-confirms the change landed before reporting success. If Steam can't accept the change in the current session, you'll see
-a "Core saved — restart Steam to apply" message — your choice is still saved; it takes effect after a Steam restart (or
-the next sync).
+Setting or resetting a per-game core writes nothing to the game's Steam shortcut: the game's next start asks with the
+new choice.
 
-Per-game cores work for **any ROM filename**. Tender bakes the chosen core directly into the game's launch command, so
-it does not rely on RetroDECK's gamelist lookup (which mishandles parentheses and other special characters in filenames)
-and is not affected by that upstream limitation.
+**When a game cannot start.** Where the emulator a game starts with is not installed, or the emulator source gives no
+complete command to start the game with ("Tender cannot start _emulator_ yet: _reason_."), **Play** is disabled and the
+play row says why on a line under its buttons, in yellow, behind a warning sign — and to choose another emulator in the
+menu, where the game offers another; starting the game from Steam's library is refused with the same words. Where the
+emulator's own reading of the game also refuses it, that reason is the one said, with the emulators of the system known
+to start the game named for you to pick; Tender does not switch it by itself. Where whether the default is installed
+could not be established, the line asks you to choose an emulator, and Play stays disabled until you do. A pick you made
+stands whatever happens to it: only one whose name no longer exists gives way to the default, and the line says so.
+
+Per-game cores work for **any ROM filename**. Tender starts the chosen core's command itself, so it does not rely on
+RetroDECK's gamelist lookup (which mishandles parentheses and other special characters in filenames) and is not affected
+by that upstream limitation.
 
 ### Core choices are not migrated from ES-DE
 
@@ -1000,11 +1064,11 @@ upgrading from an older build or who edits ES-DE directly:
 - **Per-game cores set with an older version of Tender are not carried over.** Earlier builds stored per-game cores in
   ES-DE's `gamelist.xml`; Tender now stores them itself and does not import the old entries. Re-apply any per-game core
   once through the CPU-button menu and it sticks from then on (including across uninstall/re-download).
-- **A core set directly in ES-DE is not seen by Tender.** If you pick a core for a game (or a system) in ES-DE's own
-  interface, Tender's BIOS badge, per-core save path, and core-change warning will **not** reflect it — those follow the
-  core Tender knows about, and Tender's launches always use the core it has baked in. ES-DE-native launches still honour
-  your ES-DE setting. To keep Tender's badges, save paths, and launches in sync, set the core through Tender (the
-  CPU-button menu for one game, Library › Platforms for a whole platform) instead.
+- **A core set directly in ES-DE is shown, never used.** If you pick a core for a game (or a system) in ES-DE's own
+  interface, Tender marks it **(chosen in ES-DE)** in its menus and names it on the pages, but its BIOS badge, per-core
+  save path, core-change warning and launches follow the core Tender knows about. ES-DE-native launches still honour
+  your ES-DE setting. To use it in Tender too, pick it through Tender (the CPU-button menu for one game, Library ›
+  Platforms for a whole platform).
 - **A custom system definition IS seen.** If you have added your own
   `<RetroDECK home>/ES-DE/custom_systems/es_systems.xml`, Tender now reads it the way ES-DE does: a system you redefine
   there replaces the shipped one entirely, and a `<loadExclusive/>` in that file makes it the whole list. So the

@@ -252,7 +252,7 @@
     "desmume": {
       "verdict": "card",
       "per_game_capable": true,
-      "note": "[V-source/binary] Answers only system RAM. Writes <save dir>/<rom_stem>.dsv itself through its backup device — the battery path defaults to the save directory this build fills, with system-directory and content-directory fallbacks; a legacy .sav is imported once, never written. No .dsv.bak in this build: the copy is gated on a Windows-frontend-only setting whose default is off — the difference to the desmume2015 card's pair. Supersedes the 07-24 queue triage. Not live-observed.",
+      "note": "[V-source/binary] Answers only system RAM. Writes <save dir>/<rom_stem>.dsv itself through its backup device — the battery path defaults to the save directory this build fills, with system-directory and content-directory fallbacks; a legacy .sav is imported once, never written. No .dsv.bak in this build: the copy is gated on a Windows-frontend-only setting whose default is off. Supersedes the 07-24 queue triage. Not live-observed.",
       "verified": {
         "retrodeck": null,
         "emudeck": null,
@@ -306,7 +306,7 @@
     "desmume2015": {
       "verdict": "card",
       "per_game_capable": true,
-      "note": "[V-source/binary] Answers only SYSTEM_RAM, so RetroArch writes nothing; writes <rom_stem>.dsv itself with a .dsv.bak beside it — relative to the launching process's working directory, because the path member its build never fills stays empty. The one carded core whose directory is a property of the launch. Not live-observed.",
+      "note": "[V-source/binary] Answers only SYSTEM_RAM, so RetroArch writes nothing; writes <rom_stem>.dsv itself relative to the launching process's working directory, because the path member its build never fills stays empty, and no .dsv.bak, since the copy is gated on a setting that defaults to off and nothing sets. The one carded core whose directory is a property of the launch. Not live-observed.",
       "verified": {
         "retrodeck": null,
         "emudeck": null,
@@ -345,15 +345,16 @@
       ]
     },
     "dolphin": {
-      "verdict": "suspect",
-      "per_game_capable": null,
-      "note": "[O] RetroDECK's prepared dolphin-emu save subtree suggests a different root; no core-written save has been observed.",
+      "verdict": "card",
+      "per_game_capable": true,
+      "note": "[V-source/binary] libretro/dolphin at fd1aca3a, the revision the shipped binary names in its library_version: the core keeps the standalone Dolphin's user tree below the save directory RetroArch hands it, <save dir>/User (Boot.cpp:61-69), and reads User/Config/Dolphin.ini as its base layer (UICommon.cpp:142) — no core option places a save (Boot.cpp:115-345) — so GameCube saves are the slot devices that ini names, by default a GCI folder at User/GC/<region>/Card A with SlotB empty (MainSettings.cpp:122-125, :734-744), and a Wii title's save is title/<hi>/<lo>/data below User/Wii unless NANDRootPath moves the NAND (NandPaths.cpp:63-72). The answer is built in code over the standalone readings (atlas/installations.py), because the card format cannot carry a NAND path keyed by a title id or a folder keyed by a region. RetroDECK's prepared <retroarch config dir>/saves/dolphin-emu/User/Load is texture and mod plumbing (components/retroarch/component_prepare.sh:168-169, component_prepare.sh:226, component_prepare.sh:239), a user tree only a save directory of <retroarch config dir>/saves/dolphin-emu would reach — sorting by core name below RetroArch's default saves directory — while RetroDECK's shipped retroarch.cfg names its own saves directory and sorts by content directory (rd_config/retroarch.cfg:3233, retroarch.cfg:3275-3276), so it is no save root. retro_get_memory_* answers system RAM alone, so no .srm. The core registers its options in retro_load_game, after a probe of retro_set_environment listens, so no registration was captured. Not yet observed: the redirected directory reaching the core, the first run's card mode, the .gci name and header, the Wii data contents, no .srm.",
       "verified": {
         "retrodeck": null,
         "emudeck": null,
         "bare": null
       },
-      "kind": "libretro"
+      "kind": "libretro",
+      "registration": "not-captured"
     },
     "dosbox_pure": {
       "verdict": "card",
@@ -1267,6 +1268,56 @@
         "opera_swi_hle",
         "opera_vdlp_bypass_clut",
         "opera_vdlp_pixel_format"
+      ]
+    },
+    "pcee2": {
+      "verdict": "card",
+      "per_game_capable": false,
+      "note": "[V-source/binary] pcee2-libretro@340ce04, the commit the deployed binary carries as its GIT_HASH, keeps its memory cards under <system>/pcsx2/memcards and asks RetroArch for no save directory (pcee2-libretro/Libretro.cpp:481-487, pcsx2/Pcsx2Config.cpp:2311, :2337). Two slot switches and two card selectors decide which cards are written; the selectors offer the .ps2 files the folder lists (Libretro.cpp:683-762), so every card is a file any game can pick and no per-game card exists. Card shipped: the mode is the pair of switches, the names come from the listing through the card's rule. Not live-observed.",
+      "verified": {
+        "retrodeck": null,
+        "emudeck": null,
+        "bare": null
+      },
+      "kind": "libretro",
+      "registration": [
+        "pcsx2_anisotropic_filtering",
+        "pcsx2_aspect_ratio",
+        "pcsx2_audio_buffer_ms",
+        "pcsx2_axis_deadzone",
+        "pcsx2_axis_scale",
+        "pcsx2_bios",
+        "pcsx2_blending_accuracy",
+        "pcsx2_cas_mode",
+        "pcsx2_cas_sharpness",
+        "pcsx2_cpu_recompiler",
+        "pcsx2_deinterlace_mode",
+        "pcsx2_dithering",
+        "pcsx2_ee_cycle_rate",
+        "pcsx2_ee_cycle_skip",
+        "pcsx2_fast_boot",
+        "pcsx2_frame_limiter",
+        "pcsx2_fxaa",
+        "pcsx2_hw_download_mode",
+        "pcsx2_instant_vu1",
+        "pcsx2_lightgun",
+        "pcsx2_memcard_slot1_enable",
+        "pcsx2_memcard_slot2_enable",
+        "pcsx2_mipmapping",
+        "pcsx2_mtvu",
+        "pcsx2_multitap",
+        "pcsx2_no_interlacing_patches",
+        "pcsx2_rec_ee",
+        "pcsx2_rec_iop",
+        "pcsx2_rec_vu0",
+        "pcsx2_rec_vu1",
+        "pcsx2_renderer",
+        "pcsx2_rumble",
+        "pcsx2_skip_duplicate_frames",
+        "pcsx2_texture_filtering",
+        "pcsx2_trilinear_filtering",
+        "pcsx2_upscale_multiplier",
+        "pcsx2_widescreen_patches"
       ]
     },
     "pcsx2": {

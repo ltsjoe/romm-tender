@@ -134,8 +134,11 @@ class TestSeededReads:
 
     def test_list_platforms_returns_seeded(self) -> None:
         api = FakeRommApi()
-        api.platforms = [{"id": 1, "slug": "snes"}, {"id": 2, "slug": "psx"}]
-        assert api.list_platforms() == [{"id": 1, "slug": "snes"}, {"id": 2, "slug": "psx"}]
+        api.platforms = [{"id": 1, "slug": "snes"}, {"id": 2, "slug": "psx", "fs_slug": "playstation"}]
+        assert api.list_platforms() == [
+            {"id": 1, "slug": "snes", "fs_slug": "snes"},
+            {"id": 2, "slug": "psx", "fs_slug": "playstation"},
+        ]
 
     def test_list_roms_filters_by_platform_and_paginates(self) -> None:
         api = FakeRommApi()
@@ -190,6 +193,43 @@ class TestSeededReads:
         assert api.list_play_sessions(1) == [{"id": 100, "rom_id": 1, "duration_ms": 900}]
 
 
+class TestTheTwoKindsOfHide:
+    """A user's own hide and an admin's hide, as RomM 5.3.0 answers each (#2502)."""
+
+    @staticmethod
+    def _api() -> FakeRommApi:
+        api = FakeRommApi()
+        api.roms = {
+            rid: {"id": rid, "platform_id": 1, "collection_ids": [7], "sibling_roms": [{"id": 1}, {"id": 2}, {"id": 3}]}
+            for rid in (1, 2, 3)
+        }
+        api.collections = [{"id": 7, "name": "Faves"}]
+        api.hidden_rom_ids = {2}
+        api.admin_hidden_rom_ids = {3}
+        return api
+
+    def test_every_walk_leaves_both_out(self) -> None:
+        api = self._api()
+        assert [r["id"] for r in api.list_roms(1)["items"]] == [1]
+        assert api.list_roms_newest_first(1)["rom_id_index"] == [1]
+        assert [r["id"] for r in api.list_roms_by_collection(7)["items"]] == [1]
+
+    def test_the_listing_keeps_the_user_s_hide_only(self) -> None:
+        assert self._api().list_collections()[0]["rom_ids"] == [1, 2]
+
+    def test_the_exact_id_read_answers_the_user_s_hide_and_404s_the_admin_s(self) -> None:
+        from lib.errors import RommNotFoundError
+
+        api = self._api()
+        answer = api.get_rom_simple(2)
+        assert (answer["rom_user"], [stub["id"] for stub in answer["sibling_roms"]]) == ({"hidden": True}, [1, 2])
+        with pytest.raises(RommNotFoundError):
+            api.get_rom_once(3)
+
+    def test_the_hidden_list_names_the_user_s_hide_only(self) -> None:
+        assert self._api().list_hidden_roms()["rom_id_index"] == [2]
+
+
 class TestPlaySessionIngest:
     """The native play-session ingest stores, dedupes, and reads back."""
 
@@ -241,11 +281,11 @@ class TestDownloads:
         assert dest.exists()
         assert dest.read_bytes() == b""
 
-    def test_download_save_uses_set_server_save_content(self, tmp_path) -> None:
+    def test_download_save_content_uses_set_server_save_content(self, tmp_path) -> None:
         api = FakeRommApi()
         api.set_server_save_content(99, b"save-bytes")
         dest = tmp_path / "out.sav"
-        api.download_save(99, str(dest))
+        api.download_save_content(99, str(dest))
         assert dest.read_bytes() == b"save-bytes"
 
 

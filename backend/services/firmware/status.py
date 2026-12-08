@@ -41,9 +41,12 @@ from domain.bios_status import (
     format_bios_status,
 )
 from domain.emulator_commands import options_to_payload, resolve_firmware_option
+from domain.emulator_pick import pick_for, source_kind
+from domain.emulator_sources import ALL_SOURCES_SWITCHED_OFF, NO_SOURCE_DETECTED, unlisted_system
 from domain.firmware_groups import console_regions_of, judge_groups
 from domain.firmware_rows import leaves_its_folder, library_file
-from domain.platform_names import decode_platform_names
+from domain.platform_names import PLATFORM_NAMES_KEY, decode_platform_names
+from domain.platform_system import UNASKED, PlatformKeys
 from services.firmware.emulator_answers import (
     EMULATOR_FIELDS,
     EmulatorAnswer,
@@ -52,6 +55,7 @@ from services.firmware.emulator_answers import (
     emulator_tabs,
     row_payload,
 )
+from services.firmware.older_records import platform_records
 from services.firmware.rows import RowInputs, library_rows, requirement_rows
 
 if TYPE_CHECKING:
@@ -63,22 +67,20 @@ if TYPE_CHECKING:
     from domain.emulator_commands import EmulatorOption, LaunchingEmulator
     from domain.firmware_groups import GroupVerdict
     from domain.firmware_wants import FirmwareCatalogue
-    from domain.platform_system import PlatformSystem
+    from domain.platform_system import PlatformSystem, SystemArgument
     from domain.rom_install import RomInstall
     from services.firmware.demand import FirmwareDemand
     from services.firmware.listing import FirmwareListing
     from services.firmware.store import FirmwareStore
     from services.protocols import (
         CoreInfoProvider,
+        DebugLogger,
         FirmwareFileStore,
+        ListingRefiler,
         PlatformCoreReader,
         PlatformSystems,
         UnitOfWorkFactory,
     )
-
-# kv_config key for the ``platform_slug → name`` cache the library sync
-# refreshes every run. Mirrors ``library.reporter._PLATFORM_NAMES_KEY``.
-_PLATFORM_NAMES_KEY = "platform_names"
 
 
 @dataclass(frozen=True)
@@ -89,7 +91,9 @@ class FirmwareStatusReaderConfig:
     platform's demand, the RomM listing and the firmware store — plus the
     ES-DE core reads, the slug/system mapping, the per-platform emulator
     override, the file store every place is looked at through, the
-    Unit-of-Work factory, and runtime infrastructure.
+    Unit-of-Work factory, the refiling whose last listing says which slugs are
+    no platform's own folder, and runtime infrastructure (the debug logger
+    included).
     """
 
     demand: FirmwareDemand
@@ -100,8 +104,10 @@ class FirmwareStatusReaderConfig:
     platform_core_reader: PlatformCoreReader
     firmware_file_store: FirmwareFileStore
     uow_factory: UnitOfWorkFactory
+    refiling: ListingRefiler
     loop: asyncio.AbstractEventLoop
     logger: logging.Logger
+    log_debug: DebugLogger
 
 
 class FirmwareStatusReader:
@@ -116,8 +122,10 @@ class FirmwareStatusReader:
         self._platform_core_reader = config.platform_core_reader
         self._firmware_file_store = config.firmware_file_store
         self._uow_factory = config.uow_factory
+        self._refiling = config.refiling
         self._loop = config.loop
         self._logger = config.logger
+        self._log_debug = config.log_debug
 
     # ── Rows and aggregates ──────────────────────────────────
 
@@ -133,7 +141,11 @@ class FirmwareStatusReader:
         return kept
 
     def _platform_rows(
-        self, system: str | None, platform_slug: str, firmware_list: list[dict[str, Any]], emulator: str | None
+        self,
+        system: SystemArgument | None,
+        platform_folder: str,
+        platform_firmware: list[dict[str, Any]],
+        emulator: str | None,
     ) -> tuple[FirmwareCatalogue, list[BiosFileEntry], dict[str, list[BiosFileEntry]]]:
         """One platform's demand and its whole row set, in one worker hop. Blocking.
 
@@ -152,9 +164,9 @@ class FirmwareStatusReader:
         records = self._store.do_read_records()
         inputs = RowInputs(
             catalogue=catalogue,
-            platform_slug=platform_slug,
-            library=tuple(library_file(fw) for fw in self._storable(firmware_list)),
-            copies=tuple(self._store.do_copies(records, platform_slug)),
+            platform_folder=platform_folder,
+            library=tuple(library_file(fw) for fw in self._storable(platform_firmware)),
+            copies=tuple(self._store.do_copies(records, platform_folder)),
             owned=self._store.do_owned(records),
             files=self._firmware_file_store,
         )
@@ -176,9 +188,9 @@ class FirmwareStatusReader:
         )
 
     def _platform_names(self) -> dict[str, str]:
-        """The names the library sync last recorded for RomM's platforms, by slug. Blocking."""
+        """The names the library sync last recorded for RomM's platforms, by ``fs_slug``. Blocking."""
         with self._uow_factory() as uow:
-            return decode_platform_names(uow.kv_config.get(_PLATFORM_NAMES_KEY))
+            return decode_platform_names(uow.kv_config.get(PLATFORM_NAMES_KEY))
 
     async def _emulator_options(self, platform: PlatformSystem) -> dict[str, Any]:
         """The emulator options for *platform*'s system, or the unavailable answer where it has none."""
@@ -186,25 +198,25 @@ class FirmwareStatusReader:
             return platform.unavailable_options()
         return await self._loop.run_in_executor(None, self._core_info.get_emulator_options, platform.taken)
 
-    def _platform_emulator(self, platform_slug: str, options: dict[str, Any]) -> EmulatorOption | None:
+    def _platform_emulator(self, platform_folder: str, options: dict[str, Any]) -> EmulatorOption | None:
         """The emulator this platform resolves to — the one pick every surface here reads.
 
         :func:`resolve_firmware_option` over the emulators ES-DE lists and the
-        per-platform override: the read-path precedence minus the per-game
-        layer, and where nothing is bakeable the emulator RetroDECK declares
-        first, which its plain launch starts unless an alternative emulator is
-        set in ES-DE. Both projections of it are taken from this
-        one call: the label a pane displays and the identity its BIOS answers
-        key on.
+        per-platform override: the per-platform pick while it applies
+        (:func:`~domain.emulator_pick.pick_for`) and its label names an entry,
+        else the shipped default whatever its state. Both projections of
+        it are taken from this one call: the label a pane displays and the
+        identity its BIOS answers key on.
 
         Takes the already-read *options* rather than the system name, because
         every caller needs the emulator list anyway and reading it costs a
-        catalogue read plus a glob per bakeable standalone entry.
+        catalogue read.
         """
-        return resolve_firmware_option(options["options"], self._platform_core_reader.get_platform_core(platform_slug))
+        pick = pick_for(self._platform_core_reader.get_platform_core(platform_folder), source_kind(options))
+        return resolve_firmware_option(options["options"], pick.label if pick is not None else None)
 
     def _resolve_launching_emulator(
-        self, platform_slug: str, options: dict[str, Any], launching_emulator: LaunchingEmulator | None
+        self, platform_folder: str, options: dict[str, Any], launching_emulator: LaunchingEmulator | None
     ) -> LaunchingEmulator | None:
         """Return the emulator PICK the firmware answer is scoped to.
 
@@ -213,18 +225,18 @@ class FirmwareStatusReader:
         how one surface comes to name one emulator and judge by another
         (:class:`~domain.emulator_commands.LaunchingEmulator`).
 
-        A non-``None`` *launching_emulator* is the pre-resolved per-game pick (the
-        game-detail path runs ``ActiveCoreResolver`` upstream) and is used as-is —
-        libretro or standalone, since the identity names both. ``None`` is the
-        platform-level callers' "use the platform's own pick" signal, and it is
-        also what the per-game path passes when nothing could be resolved for the
-        ROM at all. Both are answered by :meth:`_platform_emulator`, so the game
-        page and the platform pane cannot key their answers on two different
-        emulators.
+        A non-``None`` *launching_emulator* is the ROM's chosen entry (the
+        game-detail path runs ``ActiveCoreResolver.resolve_rom`` upstream),
+        whatever starting with it comes to, and is used as-is — libretro or
+        standalone, since the identity names both. ``None`` is what the
+        per-game path passes where the ROM has no system to ask or no entry is
+        chosen, and is answered by :meth:`_platform_emulator`, the platform
+        pane's own pick, so the game page and the platform pane cannot key their
+        answers on two different emulators.
         """
         if launching_emulator is not None:
             return launching_emulator
-        return self._platform_emulator(platform_slug, options)
+        return self._platform_emulator(platform_folder, options)
 
     def _bios_aggregates(self, files, platform_slug: str, answer: EmulatorAnswer) -> dict[str, Any]:
         """The counts, level and label every surface reads off one classified file list.
@@ -323,8 +335,8 @@ class FirmwareStatusReader:
 
     # ── The whole-library overview ───────────────────────────
 
-    def _read_synced_slugs(self) -> set[str]:
-        """The platforms the firmware page calls synced: those with a ROM still bound to a Steam shortcut.
+    def _read_synced_folders(self) -> set[str]:
+        """The ``fs_slug`` values the firmware page calls synced: those with a ROM still bound to a Steam shortcut.
 
         A ROM stays bound while the synced library holds it, through its platform
         or through an enabled collection, so a deselected platform drops out on
@@ -332,20 +344,20 @@ class FirmwareStatusReader:
         (ADR-0007).
         """
         with self._uow_factory() as uow:
-            return uow.roms.get_bound_platform_slugs()
+            return uow.roms.get_bound_platform_folders()
 
-    def _store_files(self, platform_slug: str) -> list[str]:
-        """Every recorded file of *platform_slug*'s store that is on disk, by its name in RomM. Blocking.
+    def _store_files(self, platform_folder: str) -> list[str]:
+        """Every recorded file of *platform_folder*'s store that is on disk, by its name in RomM. Blocking.
 
         A file in the store folder without a record is not Tender's to count.
         All the recorded ones, whichever row they fill or none: a copy only
         another emulator uses, and a second copy of the same bytes, are
         Tender's to delete as much as the one a row shows.
         """
-        copies = self._store.do_copies(self._store.do_read_records(), platform_slug)
+        copies = self._store.do_copies(self._store.do_read_records(), platform_folder)
         return sorted(copy.file_name for copy in copies if copy.present)
 
-    def _stamp_deletable(self, plat: dict[str, Any], platform_slug: str, records: list[BiosFile]) -> None:
+    def _stamp_deletable(self, plat: dict[str, Any], records: list[BiosFile]) -> None:
         """Stamp what a delete would take — per row, and for the platform.
 
         Two kinds of Tender's own files are deletable, and only those: a file
@@ -358,9 +370,10 @@ class FirmwareStatusReader:
         ``delete_name``. The platform count is the distinct paths of both kinds
         still on disk. Nothing here is ``downloaded``: that is the resolver's
         presence at the row's place, equally true of a file the user placed.
+        *records* are the download records the platform's page offers
+        (:func:`~services.firmware.older_records.platform_records`).
         """
-        mine = [record for record in records if record.platform_slug == platform_slug]
-        present = [record for record in mine if self._firmware_file_store.exists(record.file_path)]
+        present = [record for record in records if self._firmware_file_store.exists(record.file_path)]
         older = {record.file_name for record in present}
         at_place = {record.file_path: record.file_name for record in present}
         stored = set(plat.get("store_files", ()))
@@ -377,64 +390,66 @@ class FirmwareStatusReader:
             f["deletable_count"] = 1 if name is not None else 0
 
     async def _enrich_platform(
-        self, plat: dict[str, Any], synced_slugs, firmware_list, records: list[BiosFile]
+        self, plat: dict[str, Any], folder: str, synced_folders, platform_firmware, records: list[BiosFile]
     ) -> None:
-        """Add emulator info, the rows and the aggregates to one platform entry.
+        """Add emulator info, the rows and the aggregates to one platform entry, whose store is *folder*'s.
 
         The core read seams key by the resolved RetroDECK ``system`` (ADR-0010
         §2), so each entry's RomM platform slug is normalized before the
-        ``get_emulator_options`` call; ``has_games`` and the library's files stay
-        on the RomM slug (their own vocabulary). ``active_core`` and
-        ``active_core_label`` are the two projections of ONE pick
-        (:meth:`_platform_emulator`), so the pane cannot name one emulator and
-        judge by another; ``active_core`` is ``None`` only where the pick could
+        ``get_emulator_options`` call; ``has_games`` and the emulator pick are the
+        platform's own, by *folder*, and so are the older download records but
+        for one its slug shares (:func:`~services.firmware.older_records.platform_records`); the
+        library's files are the ones RomM lists under *folder*. ``active_core`` and ``active_core_label`` are the two
+        projections of ONE pick (:meth:`_platform_emulator`), so the pane cannot
+        name one emulator and judge by another; ``active_core`` is ``None`` only where the pick could
         not be made or the resolver could not identify it, and then no row is
         its requirement and the answer reads as not established. The
         ``emulators`` list is the full classified picker payload and
         ``emulator_data_available`` flags whether the answering emulator source
         gave an emulator list, with ``emulator_data_reason`` and
-        ``emulator_source`` saying why not and which source answered.
+        ``emulator_source`` saying why not and which source answered, and
+        ``emulator_data_system`` the system a ``system_unknown`` reason names
+        (:func:`domain.emulator_sources.unlisted_system`).
 
         ``store_only`` says why a download here lands in the store and nowhere
-        else: ``unsupported`` for a launching emulator the resolver does not
-        cover, ``no_source`` for a platform no emulator source answers for.
+        else (:func:`_store_only`).
 
         **The demand is read per platform**, because a standalone emulator's
         declarations belong to a platform only by way of the emulators ES-DE
-        offers for it. *firmware_list* is the whole library rather than this
-        platform's slice: a file fills a requirement wherever RomM files it.
+        offers for it.
         """
-        slug = plat["platform_slug"]
-        platform = await self._loop.run_in_executor(None, self._platform_systems.platform_system, slug)
+        keys = PlatformKeys.of(plat["platform_slug"], folder)
+        platform = await self._loop.run_in_executor(None, self._platform_systems.platform_system, keys)
         system = platform.taken
         options = await self._emulator_options(platform)
-        emulator = self._platform_emulator(slug, options)
+        emulator = self._platform_emulator(folder, options)
         identity = emulator.emulator if emulator is not None else None
         plat["active_core"] = identity
         plat["active_core_label"] = emulator.label if emulator is not None else None
         plat["emulators"] = options_to_payload(options["options"])
         plat["emulator_data_available"] = options["available"]
         plat["emulator_data_reason"] = options["reason"]
+        plat["emulator_data_system"] = unlisted_system(options, installed=False)
         plat["emulator_source"] = options["source"]
         plat["platform_system"] = platform.payload()
         catalogue, files, others = await self._loop.run_in_executor(
-            None, self._platform_rows, system, slug, firmware_list, identity
+            None, self._platform_rows, system, folder, platform_firmware, identity
         )
         plat["files"] = sorted(
             (_overview_payload(entry) for entry in files),
             key=lambda f: (f.get("declared_path") or f.get("file_name", "")).lower(),
         )
-        plat["store_files"] = await self._loop.run_in_executor(None, self._store_files, slug)
-        plat["store_only"] = _store_only(system, catalogue, identity)
+        plat["store_files"] = await self._loop.run_in_executor(None, self._store_files, folder)
+        plat["store_only"] = _store_only(platform, catalogue, identity)
         plat["backup_root"] = self._store.backup_root()
-        plat["has_games"] = slug in synced_slugs
+        plat["has_games"] = folder in synced_folders
         plat["all_downloaded"] = all(f["downloaded"] for f in plat["files"])
         plat["emulator_tabs"] = emulator_tabs(
             catalogue, identity, plat["active_core_label"], options["options"], others
         )
-        self._stamp_deletable(plat, slug, records)
+        self._stamp_deletable(plat, records)
         answer = emulator_answer(catalogue, identity, judge_groups(catalogue.groups_for(identity)))
-        self._set_platform_bios_aggregates(plat, slug, tuple(files), answer)
+        self._set_platform_bios_aggregates(plat, keys.slug, tuple(files), answer)
 
     def _set_platform_bios_aggregates(self, plat: dict[str, Any], slug: str, files, answer: EmulatorAnswer) -> None:
         """Stamp the per-platform BIOS aggregates onto a ``get_platform_firmware_status`` entry.
@@ -484,8 +499,8 @@ class FirmwareStatusReader:
             return {"success": True, "server_offline": True}
         return {"success": True, "server_offline": False}
 
-    async def get_platform_firmware_status(self, platform_slug: str) -> dict[str, Any]:
-        """Return one platform's whole BIOS entry.
+    async def get_platform_firmware_status(self, platform_slug: str, platform_folder: str) -> dict[str, Any]:
+        """Return one platform's whole BIOS entry: the console *platform_slug*, kept in RomM in *platform_folder*.
 
         The half of the page that pays the reading, asked for exactly the
         platform the caller wants next. Every platform gets its entry, with or
@@ -495,19 +510,23 @@ class FirmwareStatusReader:
         tells the two apart, and dropping either would leave the page to guess.
         """
         try:
-            firmware_list = await self._loop.run_in_executor(None, self._listing.get_firmware_list)
+            platform_firmware = await self._loop.run_in_executor(
+                None, self._listing.get_platform_firmware_list, platform_folder
+            )
         except Exception as e:
             self._logger.warning(f"Answering for {platform_slug} without the server listing: {e}")
-            firmware_list = []
+            platform_firmware = []
         # After the listing: a fresh read moves older records to their platform,
         # and the count must see them where they now are.
-        synced_slugs, records = await self._loop.run_in_executor(None, self._read_status_inputs)
+        synced_folders, records = await self._loop.run_in_executor(
+            None, self._read_status_inputs, platform_folder, platform_slug
+        )
 
         plat: dict[str, Any] = {"platform_slug": platform_slug}
-        await self._enrich_platform(plat, synced_slugs, firmware_list, records)
+        await self._enrich_platform(plat, platform_folder, synced_folders, platform_firmware, records)
         return {"success": True, "platform": plat}
 
-    def _read_status_inputs(self) -> tuple[set[str], list[BiosFile]]:
+    def _read_status_inputs(self, platform_folder: str, platform_slug: str) -> tuple[set[str], list[BiosFile]]:
         """The two blocking DB reads one platform's entry needs, in one worker hop.
 
         Both open a UoW, so both belong off the loop thread, and neither depends
@@ -515,29 +534,24 @@ class FirmwareStatusReader:
         resolved system name and must not run inside a UoW at all
         (:meth:`_platform_demand`).
         """
-        return self._read_synced_slugs(), self._read_bios_records()
-
-    def _read_bios_records(self) -> list[BiosFile]:
-        """Every BIOS download record, for the platform's delete count.
-
-        Read whole rather than filtered to the platform: it is one small table,
-        and the slicing rule — which of its rows are this platform's — belongs
-        with the count it feeds (:meth:`_stamp_deletable`). One short read UoW,
-        closed before the file probes that method runs.
-        """
-        with self._uow_factory() as uow:
-            return list(uow.bios_files.iter_all())
+        records = platform_records(self._uow_factory, self._refiling, self._log_debug, platform_folder, platform_slug)
+        return self._read_synced_folders(), records
 
     # ── The per-game check ───────────────────────────────────
 
     async def check_platform_bios(
         self,
         platform_slug,
+        platform_folder,
         launching_emulator: LaunchingEmulator | None = None,
         rom_regions: tuple[str, ...] = (),
         install: RomInstall | None = None,
     ) -> dict[str, Any]:
         """Check if RomM has firmware for this platform and whether it's downloaded.
+
+        *platform_slug* is the slug by which the system is found, and
+        *platform_folder* the platform's ``fs_slug``, by which its emulator pick
+        is found and whose store the rows read.
 
         Returns BIOS status only. ``launching_emulator`` is the pre-resolved
         per-game PICK — the whole resolution rather than its identity, because
@@ -554,8 +568,8 @@ class FirmwareStatusReader:
 
         *rom_regions* are the game's own regions as RomM names them. Where any
         maps onto a console region, the launching emulator's one-of groups are
-        judged for those regions alone; where none does — or for the platform's
-        own check, which passes none — they are judged over every region.
+        judged for those regions alone; where none does, they are judged over
+        every region.
 
         An unreachable server costs the files only it knows about, not the
         answer: what the platform's emulators want is read locally either way.
@@ -573,26 +587,30 @@ class FirmwareStatusReader:
 
         Every answer, that one included, carries what the game page's BIOS part
         stands on, as the platform entry does: the emulator entries, where a
-        download lands (``store_only``, ``backup_root``), the delete counts
+        download lands (``store_only``, ``backup_root``) and what the line
+        saying so is worded from (``platform_system``, ``emulator_source``), the delete counts
         (:meth:`_stamp_deletable`) and ``server_offline``, whether the library's
         listing could be read.
         """
-        platform = await self._loop.run_in_executor(None, self._platform_systems.rom_system, platform_slug, install)
+        keys = PlatformKeys.of(platform_slug, platform_folder)
+        platform = await self._loop.run_in_executor(None, self._platform_systems.rom_system, keys, install)
         system = platform.taken
         options = await self._emulator_options(platform)
-        pick = self._resolve_launching_emulator(platform_slug, options, launching_emulator)
+        pick = self._resolve_launching_emulator(platform_folder, options, launching_emulator)
         identity = pick.emulator if pick is not None else None
 
         server_offline = False
         try:
-            firmware_list = await self._loop.run_in_executor(None, self._listing.get_firmware_list)
+            platform_firmware = await self._loop.run_in_executor(
+                None, self._listing.get_platform_firmware_list, platform_folder
+            )
         except Exception as e:
             self._logger.warning(f"Answering BIOS status without the server listing: {e}")
-            firmware_list = []
+            platform_firmware = []
             server_offline = True
 
         catalogue, rows, others = await self._loop.run_in_executor(
-            None, self._platform_rows, system, platform_slug, firmware_list, identity
+            None, self._platform_rows, system, platform_folder, platform_firmware, identity
         )
         files = tuple(rows)
         groups = judge_groups(catalogue.groups_for(identity), console_regions_of(rom_regions))
@@ -605,7 +623,10 @@ class FirmwareStatusReader:
             payload = self._bios_payload(files, platform_slug, answer, pick)
             if not files and met is True:
                 payload["needs_bios"] = False
-        payload["store_only"] = _store_only(system, catalogue, identity)
+        payload["store_only"] = _store_only(platform, catalogue, identity)
+        # What the store-only line is worded from, carried by this answer itself.
+        payload["platform_system"] = platform.payload()
+        payload["emulator_source"] = options["source"]
         payload["backup_root"] = self._store.backup_root()
         payload["emulator_tabs"] = emulator_tabs(
             catalogue, identity, pick.label if pick is not None else None, options["options"], others
@@ -613,14 +634,19 @@ class FirmwareStatusReader:
         payload["server_offline"] = server_offline
         # After the listing, as for the platform entry: a fresh read moves older
         # records to their platform, and the count must see them where they now are.
-        payload["store_files"] = await self._loop.run_in_executor(None, self._store_files, platform_slug)
-        records = await self._loop.run_in_executor(None, self._read_bios_records)
-        self._stamp_deletable(payload, platform_slug, records)
+        payload["store_files"] = await self._loop.run_in_executor(None, self._store_files, platform_folder)
+        records = await self._loop.run_in_executor(
+            None, platform_records, self._uow_factory, self._refiling, self._log_debug, platform_folder, platform_slug
+        )
+        self._stamp_deletable(payload, records)
         return payload
 
 
 def _named(rows: list[BiosFileEntry], names: dict[str, str]) -> list[BiosFileEntry]:
-    """*rows* with the name of the platform a link of Tender's serves them for, its slug where none is recorded."""
+    """*rows* with the name of the platform a link of Tender's serves them for, its folder where none is recorded.
+
+    ``linked_for`` is the platform's ``fs_slug``, which the recorded names are kept under.
+    """
     return [
         replace(row, linked_for_name=names.get(row.linked_for, row.linked_for)) if row.linked_for else row
         for row in rows
@@ -643,15 +669,26 @@ def _overview_payload(entry: BiosFileEntry) -> dict[str, Any]:
     }
 
 
-def _store_only(system: str | None, catalogue: FirmwareCatalogue, emulator: str | None) -> str | None:
+def _store_only(platform: PlatformSystem, catalogue: FirmwareCatalogue, emulator: str | None) -> str | None:
     """Why a download here lands in the store and is linked nowhere, or ``None`` where it may be linked.
 
-    ``no_source`` where no emulator source answers for the platform;
+    Where no source was asked, why: ``no_source`` where none is detected and
+    ``switched_off`` where every one is switched off, whatever else failed;
+    else the reason the one that would answer was not asked (RomM's list of
+    platforms could not be read, its catalogue refused). Where the source that answered has no one
+    system for the platform, its :class:`~domain.platform_system.PlatformRefusal`
+    — several among them, since a link lands in one system's place.
     ``unsupported`` where the resolver does not cover the launching emulator —
     it states it so, or a reading that happened holds no entry for it.
     """
-    if system is None:
-        return "no_source"
+    if platform.state == UNASKED:
+        if platform.source is None:
+            # No source answers, whatever else failed: none is detected, or every one is switched off.
+            return ALL_SOURCES_SWITCHED_OFF if platform.unanswered == ALL_SOURCES_SWITCHED_OFF else NO_SOURCE_DETECTED
+        return platform.unasked or NO_SOURCE_DETECTED
+    reason = platform.no_system_reason
+    if reason is not None:
+        return reason
     if not catalogue.resolved or emulator is None:
         return None
     verdict = catalogue.verdict_for(emulator)

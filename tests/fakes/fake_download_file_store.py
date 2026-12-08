@@ -41,7 +41,7 @@ class FakeDownloadFileStore:
     - ``remove_failures`` / ``remove_tree_failures`` — sets of paths that
       raise ``OSError`` on the respective operation; used by partial-
       failure tests in ``cleanup_leftover_tmp_files`` and
-      ``_cleanup_partial_download``.
+      ``DownloadUnpacker.remove_partial_download``.
     - ``decode_calls`` / ``extract_calls`` / ``walk_calls`` /
       ``member_checksum_calls`` — captured argument lists for tests that
       need to assert on adapter calls.
@@ -260,6 +260,18 @@ class FakeDownloadFileStore:
     def make_dirs(self, path: str) -> None:
         self.dirs.add(path)
 
+    def remove_empty_dir(self, path: str) -> None:
+        """Refuse, as ``os.rmdir`` does, a directory anything is stored under.
+
+        A directory nothing is stored under is one this fake cannot tell from
+        a missing one, so both are removed without a word.
+        """
+        prefix = path.rstrip("/") + "/"
+        held = (*self.files, *self.dirs, *self.links, *self.other_kinds)
+        if any(stored.startswith(prefix) for stored in held):
+            raise OSError(f"directory not empty: {path}")
+        self.dirs.discard(path)
+
     def rename(self, src: str, dst: str) -> None:
         if src not in self.files:
             raise FileNotFoundError(src)
@@ -387,6 +399,9 @@ class FakeDownloadFileStore:
             if stored == directory or stored.startswith(prefix):
                 out.append((stored, len(data)))
         return out
+
+    def read_lines(self, path: str) -> list[str]:
+        return self.files[path].decode("utf-8", errors="replace").splitlines()
 
     def write_text_atomic(self, path: str, content: str) -> None:
         tmp_path = path + ".tmp"

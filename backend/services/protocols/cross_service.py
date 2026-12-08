@@ -13,33 +13,117 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any, Protocol
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping, Sequence
     from contextlib import AbstractAsyncContextManager
 
     from domain.artwork_slot import ArtworkSlot
     from domain.disc_selection import Disc
-    from domain.emulator_commands import LaunchingEmulator
+    from domain.emulator_choice import ResolvedEmulator
+    from domain.emulator_commands import EmulatorOption, LaunchingEmulator
     from domain.emulator_sources import SourcesReading
-    from domain.rom_install import RomInstall
-    from domain.save_answer import SaveAnswer
-    from domain.shortcut_data import EmulatorInvocation
+    from domain.platform_system import PlatformKeys
+    from domain.rom_install import InstallOrigin, RomInstall
     from domain.update_release import LatestRelease
     from lib.partial_failure import PartialFailure
     from models.prune import InstalledContentRemoval, PruneSaveBackup, SourceClaim
     from models.shortcut_artwork import SlotAnswer, WrittenIcon
     from models.state import ShortcutRegistryEntry
-    from models.sync import ClientSaveState
+
+
+class ListingRefiler(Protocol):
+    """Moves Tender's older per-platform entries to the platforms a read of RomM's listing names.
+
+    Every reader that keeps or uses RomM's platform listing hands what it read
+    here, so the download records, the per-platform picks and the per-platform
+    sync toggles follow the user's current RomM (#2452 D6, D7, D8). ``do_refile``
+    is blocking and never raises: a failed move is reported by the refiling
+    itself, and the reader goes on with the entries where they were — except
+    toggles whose move was saved in vain, which stay moved (D23).
+    """
+
+    def do_refile(self, platforms: Sequence[Mapping[str, Any]]) -> None: ...
+
+    def listed_folders(self) -> frozenset[str] | None:
+        """The ``fs_slug`` of every platform the last listing handed here names; ``None`` before the first."""
+        ...
+
+
+class ListingKeeper(Protocol):
+    """Keeps every platform a read of RomM's listing names, in place of those kept before for the slugs it names.
+
+    The refiling hands each listing it is given here, so a game with no
+    ``fs_slug`` recorded can find the one platform kept for its slug
+    (#2452 D15). Blocking.
+    """
+
+    def keep_listing(self, platforms: Sequence[Mapping[str, Any]]) -> None: ...
+
+
+class ListingReplacer(Protocol):
+    """Keeps exactly the platforms a sync's read of RomM's listing names, in place of every one kept before.
+
+    The library sync hands its listing here, so a platform RomM no longer
+    lists is no longer kept. A failed write is logged by the platform system
+    and leaves the run alone. Blocking.
+    """
+
+    def replace_listing(self, platforms: Sequence[Mapping[str, Any]]) -> None: ...
+
+
+class ListingKeeperProvider(Protocol):
+    """Deferred access to the :class:`ListingKeeper`, consumed by the refiling.
+
+    The platform system hands its own listing reads to the refiling, so it is
+    built after it; the composition root binds it once both exist and hands
+    the refiling this getter (a ``LateBinding``).
+    """
+
+    def __call__(self) -> ListingKeeper: ...
+
+
+class PlatformPicksWriter(Protocol):
+    """The one writer of the per-platform emulator picks, consumed by the refiling and the core service.
+
+    *build* is handed the picks as they stand, under the lock every change of
+    them is made under, and answers the whole new map, or ``None`` to change
+    nothing. The new map is saved; where the save raises, the old one is put
+    back and the exception propagates. Answers whether a map was built. Blocking.
+    """
+
+    def replace(self, build: Callable[[Mapping[str, Any]], dict[str, Any] | None]) -> bool: ...
+
+
+class PlatformSwitchesWriter(Protocol):
+    """The one writer of the per-platform sync toggles, consumed by the library fetcher and the refiling.
+
+    Both methods run *build* under the lock every change of the toggles is made
+    under and save the map it answers; where the save raises, the exception
+    propagates. Blocking.
+    """
+
+    def replace(self, build: Callable[[Mapping[str, Any]], dict[str, Any]]) -> None:
+        """Put *build*'s map of the current toggles in their place; a failed save puts the old map back."""
+        ...
+
+    def carry_over(self, build: Callable[[Mapping[str, Any], Mapping[str, Any]], dict[str, Any] | None]) -> bool:
+        """Put the toggles *build* moves from those kept by RomM id, and the current ones, in place of both.
+
+        *build* answers ``None`` to change nothing yet. Answers whether a map was
+        built; ``False`` too where nothing is kept by id. A failed save keeps the
+        moved map.
+        """
+        ...
 
 
 class RomInstallRecorder(Protocol):
-    """The one writer of a ``rom_installs`` row and of the shortcut bake behind it.
+    """The one writer of a ``rom_installs`` row.
 
     Both a completed download and an adoption reach an install through here, so
     the row an adoption writes is derived by exactly the rules a download's is —
-    ``file_path``, ``rom_dir``, ``system`` and the launchable verdict — rather
-    than by a second implementation free to drift from it (ADR-0028).
+    ``file_path``, ``rom_dir`` and ``system`` — rather than by a second
+    implementation free to drift from it (ADR-0028).
 
-    Synchronous throughout: every method opens a short write Unit of Work, so
+    Synchronous: it opens a short write Unit of Work, so
     callers on the event loop offload via ``loop.run_in_executor``.
     """
 
@@ -51,6 +135,7 @@ class RomInstallRecorder(Protocol):
         file_path: str,
         rom_dir: str | None,
         system: str,
+        origin: InstallOrigin,
         cleanup: Callable[[], None],
     ) -> tuple[str | None, str | None]:
         """Persist the install, returning ``(file_path, None)`` or ``(None, error)``.
@@ -58,18 +143,6 @@ class RomInstallRecorder(Protocol):
         *cleanup* removes the just-placed artifact when the RomM data fails the
         aggregate's invariant and nothing is persisted.
         """
-        ...
-
-    def do_resolve_launch_bake(self, rom_id: int, rom_detail: dict[str, Any], file_path: str) -> tuple[int | None, str]:
-        """Return the ``(shortcut_app_id, launch_options)`` the frontend must write.
-
-        ``app_id`` is ``None`` when the ROM has no Steam shortcut yet — the
-        frontend no-ops and the next sync writes the launch command.
-        """
-        ...
-
-    def do_record_applied_launch_options(self, rom_id: int, launch_options: str) -> None:
-        """Record *launch_options* as this ROM's applied shortcut state. No-op when the row is gone."""
         ...
 
 
@@ -84,11 +157,11 @@ class SiblingSupersedeFn(Protocol):
     versions, the state the rule exists to prevent.
 
     Which siblings qualify is deliberately **not** part of this contract — the
-    "bound to the same shortcut or unbound, never a grandfathered separate
-    shortcut" rule (ADR-0021 §5) has one implementation behind this seam. What
-    is: an adoption passes the path it is about to record as *adopted_path*, and
-    a sibling whose install is recorded there hands its record over and keeps
-    its files, because those files are the content being adopted.
+    "bound to the same shortcut or unbound, never one bound to another
+    shortcut" rule has one implementation behind this seam. What is: an
+    adoption passes the path it is about to record as *adopted_path*, and a
+    sibling whose install is recorded there hands its record over and keeps its
+    files, because those files are the content being adopted.
     """
 
     async def __call__(self, rom_id: int, *, adopted_path: str | None = None) -> None: ...
@@ -203,7 +276,7 @@ class AdoptionCandidateProbeFn(Protocol):
     game already owns — so the caller resolves it outside any open Unit of Work.
     """
 
-    def __call__(self, platform_slug: str, fs_name: str) -> bool: ...
+    def __call__(self, keys: PlatformKeys, fs_name: str) -> bool: ...
 
 
 class RetryStrategy(Protocol):
@@ -239,32 +312,35 @@ class BiosChecker(Protocol):
 
     ``launching_emulator`` is pre-resolved rather than a ROM filename: the
     per-game emulator is resolved upstream (GameDetailService runs
-    ``ActiveCoreReader.active_emulator_for_rom`` where it already holds the
-    ``rom_id``) so the BIOS filter never re-derives it. It is the whole PICK
+    ``ActiveCoreReader.resolve_rom`` where it already holds the ``rom_id``) so
+    the BIOS filter never re-derives it. It is the whole PICK
     rather than one field of it: the answer states both the emulator it was
     filtered by and the name it prints, so the two travel as one value and no
     caller can pair one emulator's identity with another's name
     (``domain.emulator_commands.LaunchingEmulator``). Its identity names a
-    standalone emulator as readily as a libretro core. ``None`` means "use the
-    platform's own pick" — the ``check_platform_bios`` endpoint passes it (by
-    leaving it out), and so does the per-game path when nothing could be
-    resolved for the ROM.
+    standalone emulator as readily as a libretro core. ``None``, passed when
+    nothing could be resolved for the ROM, means "use the platform's own pick".
 
     ``rom_regions`` are the game's own regions as RomM names them, so a one-of
     group is judged for the regions this game is sold in rather than for every
-    region the group serves. Empty for a caller with no game in hand.
+    region the group serves.
 
     ``install`` is the game's install record, whose system an installed game
     is asked about; ``None`` asks the platform's system in the answering
     source.
+
+    ``platform_folder`` is the folder RomM keeps the game's platform in, by
+    which the emulator pick is found and whose firmware store the answer reads;
+    ``platform_slug`` is the slug by which the system is found.
     """
 
     async def check_platform_bios(
         self,
         platform_slug: str,
-        launching_emulator: LaunchingEmulator | None = None,
-        rom_regions: tuple[str, ...] = (),
-        install: RomInstall | None = None,
+        platform_folder: str,
+        launching_emulator: LaunchingEmulator | None,
+        rom_regions: tuple[str, ...],
+        install: RomInstall | None,
     ) -> dict[str, Any]: ...
 
 
@@ -272,103 +348,53 @@ class ActiveCoreReader(Protocol):
     """Per-ROM active-core resolution consumed by the read-path core consumers.
 
     The composition root satisfies this with ``ActiveCoreResolver``.
-    ``active_emulator_for_rom`` names the emulator a ROM launches with — a
-    libretro core or a **standalone** emulator (PCSX2, RPCS3, …) via its full
-    ES-DE command — and is what a consumer asks by default. ``active_core_for_rom``
+    ``active_emulator_for_rom`` names the entry a ROM starts with — a libretro
+    core or a **standalone** emulator (PCSX2, RPCS3, …) — and is what a consumer
+    asks by default. ``active_core_for_rom``
     is its ``.so``-space projection for the two save-sync reads keyed off the
     libretro core (core-change detection and the upload's emulator tag):
     ``(None, None)`` / ``(None, label)`` means no libretro core (unconfigured, or a
     standalone emulator) and they degrade. Both draw from the same resolution, so
-    no read diverges from the launch. ``reading`` is a run's one reading of the
-    emulator sources, handed down by a run that resolves many ROMs; a caller
-    without one leaves it out and the call asks fresh.
+    no read diverges from the start. ``resolve_rom`` answers the choice behind
+    both — the entry, the layer it came from and a stored pick passed over
+    because its label is gone — for a surface that says what stands in the
+    game's way. ``reading`` is a run's one reading
+    of the emulator sources, handed down by a run that resolves many ROMs; a
+    caller without one leaves it out and the call asks fresh.
     """
 
     def active_core_for_rom(self, rom_id: int) -> tuple[str | None, str | None]: ...
 
     def active_emulator_for_rom(
         self, rom_id: int, *, reading: SourcesReading | None = None
-    ) -> EmulatorInvocation | None: ...
+    ) -> EmulatorOption | None: ...
+
+    def resolve_rom(self, rom_id: int, *, reading: SourcesReading | None = None) -> ResolvedEmulator | None: ...
 
 
 class DiscResolver(Protocol):
-    """Per-ROM multi-disc launch-path resolution consumed by the bake sites.
+    """Per-ROM multi-disc launch-path resolution.
 
-    The composition root satisfies this with ``DiscLaunchResolver``. The three
-    launch-bake sites (library sync, download-complete, RetroDECK-home migration)
-    and the disc-picker use cases ask "which file does this installed ROM launch
+    The composition root satisfies this with ``DiscLaunchResolver``. The start
+    check, the questions a game's page asks about its start and the disc-picker
+    use cases ask "which path is this installed ROM's launch verdict asked
     with, given its persisted disc pick?" and operate entirely in path space.
     :meth:`enumerate_discs` lists the launchable discs in disc order (empty for a
-    single-file ROM); :meth:`resolve_bake_path` resolves the pin over that list;
-    :meth:`resolve_for_install` is the bake-site convenience that does both. A
+    single-file ROM); :meth:`resolve_disc_path` resolves the pin over that list;
+    :meth:`resolve_for_install` is the convenience that does both. A
     non-multi-disc ROM resolves to its own ``file_path`` unchanged; a stale pin
-    degrades to the default with a WARNING rather than raising; an install the
-    system cannot launch (``launchable is False``) resolves to ``""``, which
-    every bake site renders as the empty launch command. ``reading`` is a run's
+    degrades to the default with a WARNING rather than raising. ``reading`` is a run's
     one reading of the emulator sources, handed down so the accept-list a
     folder-backed ROM is enumerated against is asked once per system per run.
     """
 
     def enumerate_discs(self, install: RomInstall, *, reading: SourcesReading | None = None) -> list[Disc]: ...
 
-    def resolve_bake_path(self, install: RomInstall, discs: list[Disc], selected_disc: str | None) -> str: ...
+    def resolve_disc_path(self, install: RomInstall, discs: list[Disc], selected_disc: str | None) -> str: ...
 
     def resolve_for_install(
         self, install: RomInstall, selected_disc: str | None, *, reading: SourcesReading | None = None
     ) -> str: ...
-
-
-class RelaunchOptionsReader(Protocol):
-    """Installed+bound relaunch-items build consumed by the two relaunch sites.
-
-    The composition root satisfies this with ``RelaunchOptionsResolver``. Both
-    the RetroDECK-home migration (re-baking each relocated shortcut to its new
-    path) and the startup launch-options reconcile (#1043, healing drift to the
-    empty placeholder) ask "what is the current ``launch_options`` for every
-    installed and bound ROM?" and forward the returned list to the frontend.
-    Each item is a ``{app_id, launch_options}`` dict; uninstalled and unbound
-    ROMs are skipped by construction, so an empty list means nothing to relaunch.
-    """
-
-    def installed_relaunch_items(self) -> list[dict[str, Any]]: ...
-
-
-class RomRelaunchItemReader(Protocol):
-    """Single installed+bound ROM relaunch-item resolution consumed by VersionSwitchService.
-
-    The composition root satisfies this with ``RelaunchOptionsResolver`` — the
-    same seam the batch ``RelaunchOptionsReader`` draws from, narrowed to one
-    ROM. After a version switch rebinds a *downloaded* target, the picker needs
-    that install's full Steam launch command to write onto the shortcut; this
-    resolves it from the freshly-bound rom_id. Returns ``None`` when the ROM has
-    no install row or no bound shortcut. A UoW-opening seam — the caller resolves
-    it *outside* any open Unit of Work (the nested ``BEGIN IMMEDIATE`` deadlocks).
-    """
-
-    def relaunch_item_for_rom(self, rom_id: int) -> dict[str, Any] | None: ...
-
-
-class RomLaunchPathReader(Protocol):
-    """Single installed ROM launch-path resolution consumed by GameProcessService.
-
-    The composition root satisfies this with ``RelaunchOptionsResolver`` — the
-    same seam the relaunch items are baked from, narrowed to just the launch
-    target inside them. Stop Game matches the live sandbox instances against this
-    path to find the one running this ROM, so it MUST come from the bake seam
-    rather than be derived some other way: a second derivation would drift from
-    the one the shortcut was written with and refuse legitimate stops.
-
-    This is the *same derivation*, not a record of the launch: it re-resolves
-    from the current ``rom_installs`` row and disc pick, which a disc switch, a
-    version switch, or a reinstall can move between the launch and the stop. A
-    stale resolution matches nothing, so the failure direction is a refusal —
-    never a wrong instance. Returns ``None`` when the ROM has no install row or
-    no bound shortcut: nothing was launched from it. A UoW-opening seam — the
-    caller resolves it *outside* any open Unit of Work (the nested
-    ``BEGIN IMMEDIATE`` deadlocks).
-    """
-
-    def launch_path_for_rom(self, rom_id: int) -> str | None: ...
 
 
 class SaveDriftProbeFn(Protocol):
@@ -481,6 +507,21 @@ class ActiveDownloadRomIdsFn(Protocol):
     def __call__(self) -> set[int]: ...
 
 
+class RunningRomIdsFn(Protocol):
+    """The ROMs whose shortcut Steam lists as running, consumed by the save services and the removed-game cleanup.
+
+    The composition root satisfies this with ``RunningGames.running_rom_ids``.
+    Each call is one fresh reading of ``SteamInterfaceReader.running_apps``,
+    matched to ROMs by ``roms.shortcut_app_id``; what counts as running is
+    ``docs/architecture/save-file-sync-architecture.md``'s, "Is the game
+    running". Where no reading could be taken, the answer is ``None``, never
+    an empty set, which is a reading that lists none of Tender's games; what
+    each reader does then is that page's too. Never raises.
+    """
+
+    async def __call__(self) -> frozenset[int] | None: ...
+
+
 class PruneSaveCoordinator(Protocol):
     """Exact-path save inventory, locking, and backup consumed by prune.
 
@@ -565,10 +606,14 @@ class ArtworkRemover(Protocol):
     Consumed by ``ShortcutRemovalService`` to clean up grid/banner/cover
     files when a shortcut is removed. The exact set of files and the
     naming scheme are an artwork-layer concern — this Protocol exposes
-    only the single-entry deletion seam the removal flow needs.
+    the single-entry deletion seam the removal flow needs, and the grid
+    images of one appId alone, for a shortcut whose ROM keeps its cover
+    cache because its game keeps another shortcut.
     """
 
     def remove_artwork_files(self, grid: str, rom_id: str | int, entry: ShortcutRegistryEntry) -> None: ...
+
+    def remove_grid_images(self, grid: str, app_id: int | str) -> None: ...
 
 
 class SessionPlaytimeRecorder(Protocol):
@@ -734,28 +779,6 @@ class UpdateInProgressFn(Protocol):
     """
 
     def __call__(self) -> bool: ...
-
-
-class SaveInventoryBuilderFn(Protocol):
-    """Scoped negotiate-inventory build consumed by SyncEngine.
-
-    The composition root satisfies this with ``SaveService.build_save_inventory``.
-    SyncEngine calls it to gather this device's local-save inventory for the
-    negotiate POST: ``rom_id=None`` builds the whole-device inventory (the bulk
-    ``sync_all_saves`` pre-negotiate), a concrete ``rom_id`` scopes it to that
-    one ROM (the single-ROM negotiate trigger). Only confirmed, non-legacy-slot
-    ROMs with local save files contribute entries — the wizard gate stays
-    upstream of negotiate (ADR-0016).
-
-    ``save_answer`` hands the scoped form a save reading the caller already took
-    in this operation, so a single-ROM sync reads the machine once rather than
-    once per layer. It is ignored for the whole-device form, which runs before
-    any per-ROM answer exists.
-    """
-
-    def __call__(
-        self, rom_id: int | None = None, *, save_answer: SaveAnswer | None = None
-    ) -> list[ClientSaveState]: ...
 
 
 class DeviceIdProvider(Protocol):

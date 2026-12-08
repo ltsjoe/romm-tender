@@ -212,7 +212,7 @@ async def test_clear_sync_cache_takes_both_skip_authorities(harness):
     """The counterpart to the history the clear preserves: the skip authority it takes.
 
     The panel's "Resume Sync" offer reads both kinds of durable progress — the
-    per-unit completion stamps and the per-ROM recorded launch commands — so over
+    per-unit completion stamps and the per-ROM applied shortcuts — so over
     the real SQLite stack the clear has to move both from a genuine resume
     situation to nothing, while leaving the shortcuts themselves alone. Otherwise
     the button keeps offering to continue a run whose progress has just been
@@ -222,8 +222,8 @@ async def test_clear_sync_cache_takes_both_skip_authorities(harness):
     seed_platform_stamp(harness, "snes", rom_count=3)
     with harness.uow_factory() as uow:
         rom = uow.roms.get(11)
-        rom.record_applied_launch_options("flatpak run app 'game.zip'")
-        uow.roms.set_applied_launch_options(11, rom.applied_launch_options)
+        rom.record_shortcut_applied()
+        uow.roms.set_shortcut_applied(11, rom.shortcut_applied)
 
     before = harness.endpoints.get_sync_stats()
     assert before["resumable_games"] == 1
@@ -252,9 +252,9 @@ async def test_get_platforms_happy_shape(harness):
     # rom_count==0 platform is filtered out
     assert [p["slug"] for p in result["platforms"]] == ["snes"]
     p = result["platforms"][0]
-    # The payload is these five keys and nothing else: `rom_count` is RomM's
+    # The payload is these six keys and nothing else: `rom_count` is RomM's
     # own, which is what the Library page's list shows.
-    assert set(p.keys()) == {"id", "name", "slug", "rom_count", "sync_enabled"}
+    assert set(p.keys()) == {"id", "name", "slug", "fs_slug", "rom_count", "sync_enabled"}
     assert p["id"] == 1
     assert isinstance(p["sync_enabled"], bool)
 
@@ -273,7 +273,7 @@ async def test_get_platforms_reports_romms_count_for_a_synced_platform(harness):
     result = await harness.endpoints.get_platforms()
     p = result["platforms"][0]
     assert p["rom_count"] == 3
-    assert set(p.keys()) == {"id", "name", "slug", "rom_count", "sync_enabled"}
+    assert set(p.keys()) == {"id", "name", "slug", "fs_slug", "rom_count", "sync_enabled"}
 
 
 async def test_get_platforms_server_failure_shape(harness):
@@ -537,14 +537,14 @@ async def test_get_registry_platforms_empty_shape(harness):
 
 
 async def test_get_registry_platforms_counts_bound_roms(harness):
-    """Registry read is offline (no RomM call) and counts bound ROMs per slug."""
+    """Registry read is offline (no RomM call) and counts bound ROMs per platform folder."""
     seed_rom(harness, 21, platform_slug="snes")
     seed_rom(harness, 22, platform_slug="snes")
     result = harness.endpoints.get_registry_platforms()
     assert "platforms" in result
     assert len(result["platforms"]) == 1
     entry = result["platforms"][0]
-    assert set(entry.keys()) == {"name", "slug", "count", "reachable_count"}
+    assert set(entry.keys()) == {"name", "slug", "fs_slug", "count", "reachable_count"}
     assert entry["slug"] == "snes"
     assert entry["count"] == 2
     # Each seeded row carries a NULL group key, so each is its own group and

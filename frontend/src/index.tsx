@@ -5,13 +5,21 @@ import { Focusable, PanelSection, PanelSectionRow } from "@decky/ui";
 import { StartupFailurePanel } from "./boot/StartupFailurePanel";
 import { FallbackActions } from "./boot/FallbackActions";
 import { fallbackButtons } from "./boot/fallbackButtons";
+import { DESKTOP_SURFACE } from "virtual:tender-desktop-surface";
+
 import { readSearchingCopy } from "./boot/searchingCopy";
+import { noticeFeatures, noticedMisses, startupMissLine } from "./boot/startupMiss";
+import { STEAM_INTERNALS } from "./boot/steamInternals";
+import { checkSteamInternals } from "./boot/steamInternalsCheck";
 import {
   checkSteamModules,
   describeFailure,
+  describeMissedLookups,
   describeSurvivedMiss,
   notificationsMissing,
+  quickAccessMissing,
   sentenceNamesATenderUpdate,
+  type StartupReport,
 } from "./boot/steamModules";
 import { MainPage } from "./bigpicture/MainPage";
 import { SettingsPage } from "./bigpicture/SettingsPage";
@@ -36,6 +44,7 @@ import { registerRomMAppId, unregisterRomMAppId } from "./utils/rommAppIds";
 import { registerMetadataPatches, applyAllPlaytime, applyAllMetadata } from "./utils/metadataPatches";
 import { registerLaunchInterceptor } from "./utils/launchInterceptor";
 import { gamepadLaunchPrompts } from "./shared/launchPrompts";
+import { launchPromptsForThisStart } from "./utils/launchPromptRouter";
 import { hasAnySaveConflict } from "./utils/saveStatus";
 import {
   getAppIdRomIdMap,
@@ -43,12 +52,13 @@ import {
   getSettings,
   getAllPlaytime,
   getMigrationStatus,
-  getInstalledRelaunchOptions,
+  getBoundLaunchOptions,
   testConnection,
   invalidateCachedGameDetail,
   getUpdateInstallState,
   logError,
   logInfo,
+  logWarn,
 } from "./api/backend";
 import {
   createOrUpdateCollections,
@@ -64,7 +74,7 @@ import { seedUpdateInstallAttempt, setUpdateInstallAttempt } from "./utils/updat
 import { fetchUpdateNotice, takePushedUpdateNotice } from "./utils/updateNoticeStore";
 import { fetchUpdateOutcome, takePushedUpdateFailure } from "./utils/updateOutcomeStore";
 import { fetchStoppedUpdateAttempt, takePushedStoppedAttempt } from "./utils/stoppedUpdateStore";
-import { logToastFailure, toastOwedAttempt } from "./utils/failedUpdateToast";
+import { logToastFailure, toastOwedAttempt, toastWhenSteamIsReady } from "./utils/failedUpdateToast";
 import { watchUpdateAvailableToast } from "./utils/updateAvailableToast";
 import { relocateShortcutsToLauncher } from "./utils/launcherRelocation";
 import { setLauncherRelocated } from "./utils/launcherStore";
@@ -81,7 +91,10 @@ import {
   pageEntryStop,
   placeEntryFocus,
 } from "./utils/entryFocus";
+import { QuickAccessMenuBrowserView } from "./utils/deckyUiInternals";
 import { setNotificationsUnavailable } from "./utils/notificationsHealth";
+import { QUICK_ACCESS_MISSING_TOAST, recordStartupMiss } from "./utils/startupMissNotice";
+import { TOAST_READINESS_DEADLINE_MS, waitUntilSteamServicesInitialized } from "./utils/steamReadyForToasts";
 import { detach } from "./utils/detach";
 import type {
   SyncProgress,
@@ -98,8 +111,10 @@ import type {
   NavTarget,
   SettingsSection,
 } from "./types";
-import { setLaunchOptionsConfirmed } from "./utils/steamShortcuts";
 import { removeShortcutsPaced } from "./utils/shortcutRemoval";
+import { reportSyncRemovalsGone } from "./utils/syncRemovalReport";
+import { pacedForEach } from "./utils/pacedOps";
+import { carryOverShortcutState, isConvergedRemoval } from "./utils/shortcutCarryOver";
 import { applyShortcutArtwork } from "./utils/shortcutArtwork";
 import { batchConfirmLaunchOptions } from "./utils/launchOptionsReconcile";
 import { disownStrandedPruneLeases, isPruneLeaseCancelled, withPruneLease } from "./utils/pruneLease";
@@ -181,16 +196,14 @@ const QAMPanel: FC = () => {
     // `el` is the panel's own content and nothing above it: the entry's heading
     // and whatever the menu draws around the panel sit outside this div, so the
     // search cannot reach them, and the first stop it finds is a row of the
-    // page. (Measured under Decky, whose title sat 34 px above the box it
-    // wrapped a plugin's content in — `WidePage`'s `ancestorOverhang`.)
+    // page.
     //
     // A page carrying the marker places entry focus itself, and this focus
     // would undo it: the first stop of a wide page is the Back chip, which sits
     // above the body — and above the tabs of a tabbed one, therefore outside
     // Steam's tabbed page, whose tab row draws the L1/R1 glyphs only while
-    // gamepad focus is within it (`chunk~2dcc5aaf7.js`, the tab row's
-    // `showGlyphs`). Landing here would leave such a page with no visible way
-    // to switch tabs.
+    // gamepad focus is within it (`docs/architecture/qam-panel.md`, "Tabs").
+    // Landing here would leave such a page with no visible way to switch tabs.
     //
     // Only after a swap: on the page the panel appears with, entry is Steam's,
     // by the `preferredFocus` the page marks where it marks one
@@ -408,6 +421,49 @@ function registerAppIds(map: Record<string, number[]>): void {
   }
 }
 
+/** The two start-up checks, as the backend log names them. */
+const MODULES_CHECK = "Steam's module registry";
+const INTERNALS_CHECK = "Steam internals";
+
+/**
+ * Ask after the Steam internals once Steam reports its services initialised,
+ * or once the wait's deadline has passed, and report what missed: one warning
+ * in the backend log, and — where the panel mounted — the losses on Main's
+ * notice. No missing Steam internal costs the panel, so nothing here decides
+ * whether it mounts.
+ */
+async function checkSteamInternalsOnceSteamIsReady(notice: boolean): Promise<void> {
+  const inTime = await waitUntilSteamServicesInitialized();
+  const report = checkSteamInternals(STEAM_INTERNALS, { desktopSurface: DESKTOP_SURFACE });
+  if (report.missed.length === 0) return;
+  const late = inTime
+    ? ""
+    : ` Steam had not reported its services initialised after ${TOAST_READINESS_DEADLINE_MS / 1000} s, so the Steam internals were asked anyway.`;
+  logWarn(`${startupMissLine(INTERNALS_CHECK, report.missed, report.asked)}${late}`);
+  // A miss an alternative stands in for is logged and raises no notice.
+  const noticed = noticedMisses(report.missed);
+  if (notice && noticed.length > 0) recordStartupMiss("internals", noticeFeatures(noticed));
+}
+
+/** Start the Steam-internals check without waiting for it; a failure of the check itself is logged. */
+function startSteamInternalsCheck(notice: boolean): void {
+  checkSteamInternalsOnceSteamIsReady(notice).catch((e: unknown) =>
+    logError(`start-up check "${INTERNALS_CHECK}" could not be asked: ${e}`),
+  );
+}
+
+/**
+ * Without its Quick Access entry neither the panel, nor the fallback page in
+ * its place, nor Main's notice can be reached, so this one miss is also said
+ * where Steam shows it — unless one of the three searches a toast is raised
+ * through (`NOTIFICATION_LOOKUPS`) missed too, when the log alone carries it.
+ */
+function toastAMissingQuickAccessEntry(startup: StartupReport): void {
+  if (quickAccessMissing(startup) && !notificationsMissing(startup)) {
+    detach(toastWhenSteamIsReady(QUICK_ACCESS_MISSING_TOAST, "the toast that Tender's Quick Access entry is missing"));
+  }
+}
+
 const tender = definePanel(() => {
   // Before anything else runs, and before anything mounts: did every search into
   // Steam's own interface find what it was looking for?
@@ -436,8 +492,15 @@ const tender = definePanel(() => {
     // question about the machine separately and disagree. It is read only where
     // something missed, so the ordinary start touches none of Decky's globals.
     const copy = readSearchingCopy(startup);
+    toastAMissingQuickAccessEntry(startup);
+    // One warning in the backend log for every miss, whether or not the panel
+    // mounts over it, so the log holds the whole miss whatever the user saw.
+    const { missed, asked } = describeMissedLookups(startup);
     if (!startup.panelMayMount) {
-      console.error(`[${DISPLAY_NAME}] ${describeFailure(startup, copy)} Missing: ${startup.missing.join(", ")}`);
+      logWarn(`${startupMissLine(MODULES_CHECK, missed, asked)} ${describeFailure(startup, copy)}`);
+      // The Steam internals are asked here too, for the log alone: the page has
+      // no notice to carry them, and the log is complete whatever the user saw.
+      startSteamInternalsCheck(false);
       return {
         name: DISPLAY_NAME,
         icon: <TabIcon />,
@@ -451,17 +514,18 @@ const tender = definePanel(() => {
         ),
       };
     }
-    // The panel mounts, so nothing on screen reports this: the log line is the
-    // whole record, and the next reader of it is whoever is asked why a button
-    // lost its glyph, or why a debug dump prints `UNDEFINED` where a class name
-    // belongs.
-    console.warn(`[${DISPLAY_NAME}] ${describeSurvivedMiss(startup, copy)} Missing: ${startup.missing.join(", ")}`);
+    // The panel mounts: the notice on Main names what the reader loses, and the
+    // log line the names behind it. Its sentence states the count, so the line
+    // ahead of it does not.
+    logWarn(`${startupMissLine(MODULES_CHECK, missed, null)} ${describeSurvivedMiss(startup, copy)}`);
+    recordStartupMiss("modules", noticeFeatures(missed));
   }
 
   watchStrandedPanel();
+  startSteamInternalsCheck(true);
   disownStrandedPruneLeases();
   registerGameDetailPatch();
-  registerLaunchInterceptor(gamepadLaunchPrompts);
+  registerLaunchInterceptor(() => launchPromptsForThisStart(gamepadLaunchPrompts));
 
   // Load metadata cache, register store patches, and populate RomM app ID set.
   // Retries with backoff if the backend isn't ready yet (e.g. boot without network).
@@ -531,8 +595,8 @@ const tender = definePanel(() => {
           initAttempt++;
         }
       }
-      // After backend reachability is confirmed, reconcile launch_options for
-      // all installed+bound ROMs to heal any drift from a missed bake (#1043).
+      // After backend reachability is confirmed, set every bound shortcut whose
+      // launch options are not its appId back to it (#1043).
       // This lease-issuing call must stay behind the awaited init round-trips:
       // the orphan-lease disown dispatched at the start of the panel load has
       // to land before any lease is issued to this mount — a lease issued
@@ -541,7 +605,7 @@ const tender = definePanel(() => {
       // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- `initDone` is flipped to true inside the awaited `loadAppIdsAndMetadata()`; TS's control-flow analysis can't see that cross-function mutation and narrows it to the `false` literal here. The guard is real: it gates the reconcile on the loop having actually reached a reachable backend.
       if (initDone) {
         try {
-          const result = await getInstalledRelaunchOptions();
+          const result = await getBoundLaunchOptions();
           if (result.success) {
             await withPruneLease(
               result.prune_lease_token,
@@ -589,11 +653,8 @@ const tender = definePanel(() => {
     })(),
   );
 
-  // Surface a corrupt-settings reset that happened at boot. The backend backs
-  // up an unparseable settings.json to settings.json.corrupt-<ts>, resets to
-  // defaults, and persists a marker that survives reloads. The QAM banner and
-  // game-detail card surface this to the user — no toast needed; the notice
-  // stays up until the next successful sign-in clears the marker.
+  // Surface a corrupt-settings reset that happened at boot
+  // (docs/architecture/backend-architecture.md, "Corrupt-file quarantine").
   detach(
     (async () => {
       try {
@@ -773,7 +834,7 @@ const tender = definePanel(() => {
 
     const reconcileLaunchOptions = async (signal: AbortSignal): Promise<void> => {
       try {
-        const result = await getInstalledRelaunchOptions();
+        const result = await getBoundLaunchOptions();
         if (result.success) {
           await withPruneLease(
             result.prune_lease_token,
@@ -847,13 +908,18 @@ const tender = definePanel(() => {
           const signal = continuationController.signal;
           // Settle semantics, not Promise.all: one rejecting sibling must not
           // release this lease while the others are still writing to Steam.
-          await Promise.allSettled([
-            staleRemovals,
-            reconcileLaunchOptions(signal),
-            reconcileCollections(signal),
-            reconcilePlaytime(signal),
-            reconcileMetadata(signal),
-          ]);
+          // The passes that read the bound rows wait for the run's removal to
+          // report, whatever its outcome (docs/architecture/steam-non-steam-shortcuts.md,
+          // "A removal the panel did not finish").
+          const afterTheRemoval = async (): Promise<void> => {
+            await Promise.allSettled([staleRemovals]);
+            await Promise.allSettled([
+              reconcileLaunchOptions(signal),
+              reconcilePlaytime(signal),
+              reconcileMetadata(signal),
+            ]);
+          };
+          await Promise.allSettled([reconcileCollections(signal), afterTheRemoval()]);
         } finally {
           leaseSignal.removeEventListener("abort", abort);
         }
@@ -930,7 +996,7 @@ const tender = definePanel(() => {
     // prior slope.
     beginEtaRun(
       data.run_id,
-      data.units.map((u) => (u.predicted_skip ? 0 : (u.collapsed_count ?? u.rom_count))),
+      data.units.map((u) => (u.predicted_skip ? 0 : (u.collapsed_count ?? u.rom_count ?? 0))),
       data.total_estimated_items ?? data.total_roms,
     );
     logInfo(
@@ -940,9 +1006,9 @@ const tender = definePanel(() => {
   });
 
   // ``sync_stale`` arrives after every unit finishes — remove each stale
-  // shortcut by the ``app_id`` the backend captured BEFORE unbinding the
-  // row. Resolving rom_id→app_id here (via getExistingRomMShortcuts) would
-  // race the backend unbind and find nothing, orphaning the shortcut.
+  // shortcut by the ``app_id`` its row is bound to, and report what Steam no
+  // longer lists from the ``finally`` (docs/architecture/steam-non-steam-shortcuts.md,
+  // "A removal the panel did not finish").
   addEventListener<SyncStaleData>("sync_stale", (data: SyncStaleData) => {
     if (!Array.isArray(data.remove) || data.remove.length === 0) return;
     // Collect the valid app_ids and record the "removed" delta for each UP FRONT —
@@ -971,14 +1037,34 @@ const tender = definePanel(() => {
       const abort = () => continuationController.abort();
       if (leaseSignal.aborted) abort();
       else leaseSignal.addEventListener("abort", abort, { once: true });
+      let removedCount = 0;
       try {
         await previousTail;
         const signal = continuationController.signal;
         if (isPruneLeaseCancelled(signal)) return;
-        await removeShortcutsPaced(appIds, undefined, signal);
-        if (!isPruneLeaseCancelled(signal)) logInfo(`sync_stale: removed ${data.remove.length} stale shortcuts`);
+        // A shortcut the convergence takes away hands its Steam state to the
+        // one its game keeps before it goes, and is cleaned up after.
+        const converged = data.remove.filter(isConvergedRemoval);
+        const carried = await pacedForEach(converged, (removal) => carryOverShortcutState(removal), {
+          isCancelled: () => isPruneLeaseCancelled(signal),
+        });
+        if (!carried) return;
+        await removeShortcutsPaced(
+          appIds,
+          (removed) => {
+            removedCount = removed;
+          },
+          signal,
+        );
+        if (isPruneLeaseCancelled(signal)) return;
+        logInfo(`sync_stale: removed ${data.remove.length} stale shortcuts`);
       } finally {
         leaseSignal.removeEventListener("abort", abort);
+        // Whatever ended the tail, what Steam no longer lists is reported.
+        await reportSyncRemovalsGone(
+          data.remove.filter((removal) => removal.app_id),
+          appIds.slice(0, removedCount),
+        );
       }
     }).catch((e: unknown) => logError(`sync_stale: stale shortcut removal failed: ${e}`));
   });
@@ -1023,10 +1109,9 @@ const tender = definePanel(() => {
 
   addEventListener<DownloadProgressEvent>("download_progress", (data: DownloadProgressEvent) => {
     // A cancel is an explicit discard — drop the entry entirely so no
-    // "Cancelled" row lingers in the queue view or the QAM summary count
-    // (#149 downloads-round). Both the running-cancel and the paused-cancel
-    // backend paths emit this terminal frame, so this is the single place the
-    // store drops a cancelled download. Every other status updates in place.
+    // "Cancelled" row lingers in the queue view or the QAM summary count. Both
+    // the running-cancel and the paused-cancel backend paths emit this terminal
+    // frame. Every other status updates in place.
     if (data.status === "cancelled") {
       removeDownload(data.rom_id);
       return;
@@ -1061,31 +1146,6 @@ const tender = definePanel(() => {
       resumable: data.resumable ?? prev?.resumable ?? false,
     });
     showToast(`Downloaded ${data.rom_name}`);
-
-    // The ROM is now installed — its shortcut's launch options must carry the
-    // full launch command (was "" while uninstalled). The backend resolved
-    // the bound appId for this rom_id and put it on the payload, so confirm-set
-    // the new launch options directly. ``app_id`` is null when the ROM isn't
-    // synced yet (no shortcut) — no-op; the next sync writes the command at
-    // creation time.
-    if (data.app_id !== null) {
-      const appId = data.app_id;
-      detach(
-        (async () => {
-          try {
-            const ok = await withPruneLease(data.prune_lease_token, "Download completion", async (signal) => {
-              if (isPruneLeaseCancelled(signal)) return false;
-              return setLaunchOptionsConfirmed(appId, data.launch_options);
-            });
-            if (!ok) {
-              logError(`download_complete: failed to confirm launch options for rom ${data.rom_id} (appId ${appId})`);
-            }
-          } catch (e) {
-            logError(`download_complete: failed to set launch options for rom ${data.rom_id}: ${e}`);
-          }
-        })(),
-      );
-    }
   });
 
   addEventListener<DownloadFailedEvent>("download_failed", (data: DownloadFailedEvent) =>
@@ -1112,20 +1172,6 @@ const tender = definePanel(() => {
       new CustomEvent("romm_data_changed", {
         detail: { type: "save_sync", rom_id: data.rom_id, save_status: data, has_conflict: hasConflict },
       }),
-    );
-  });
-
-  // After a RetroDECK-home migration the backend rewrites each installed ROM's
-  // launch command to the new path and emits the new command per shortcut.
-  // Confirm-set each so existing shortcuts launch from the migrated location.
-  addEventListener<{
-    items: { app_id: number; launch_options: string }[];
-    prune_lease_token?: string;
-  }>("migration_relaunch_options", (data) => {
-    detach(
-      withPruneLease(data.prune_lease_token, "RetroDECK migration", (signal) =>
-        batchConfirmLaunchOptions(data.items, "migration_relaunch_options", signal),
-      ),
     );
   });
 
@@ -1196,13 +1242,17 @@ const tender = definePanel(() => {
  * Decky's; nothing else in the tree calls the factory, so without it the panel
  * is built for nobody.
  *
- * Nothing is awaited and nothing branches on the result: an installation that
- * found no renderer to patch says so on the console, and the panel simply never
- * appears — there is no second way to show it that a fallback could take.
+ * Nothing is awaited and nothing branches on the result: without a renderer to
+ * patch the panel never appears, and there is no second way to show it that a
+ * fallback could take. A module that is missing is the start-up check's to
+ * report, with its warning and, where a toast can be raised, its toast; what is
+ * left for this line is an installation that found no renderer in a module the
+ * check did find, which a change to either of the two predicates alone would
+ * bring about, and which raises no toast.
  */
 const quickAccessEntry = installQuickAccessEntry(tender);
-if (!quickAccessEntry.patched) {
-  console.error(
-    `[${DISPLAY_NAME}] Steam's Quick Access renderers were not found, so there is no tab to mount the panel behind.`,
+if (!quickAccessEntry.patched && QuickAccessMenuBrowserView !== undefined) {
+  logWarn(
+    "Steam's Quick Access module was found but holds no renderer Tender's entry can be installed into, so there is no tab to mount the panel behind.",
   );
 }

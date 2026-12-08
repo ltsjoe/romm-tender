@@ -179,13 +179,23 @@ describe("executeVersionSwitch", () => {
     expect(setSwitching).not.toHaveBeenCalled();
   });
 
+  it("no-ops for a version another shortcut of this game is on, installed or not", async () => {
+    for (const target of [
+      { ...mockTarget, bound_elsewhere: true },
+      { ...mockTarget, bound_elsewhere: true, installed: false },
+    ]) {
+      await executeVersionSwitch({ appId: 100, target, leaseOwner, askUnsyncedSaves, setSwitching });
+    }
+    expect(backend.switchVersion).not.toHaveBeenCalled();
+    expect(setSwitching).not.toHaveBeenCalled();
+  });
+
   it("switches version successfully without soft-block", async () => {
     vi.mocked(backend.switchVersion).mockResolvedValueOnce({
       success: true,
       app_id: 100,
       rom_id: 2,
       target_installed: true,
-      launch_options: "run",
     });
 
     await executeVersionSwitch({
@@ -207,23 +217,54 @@ describe("executeVersionSwitch", () => {
     );
   });
 
-  it("warns user if shortcut confirm fails on successful switch", async () => {
+  const committed = () =>
     vi.mocked(backend.switchVersion).mockResolvedValueOnce({
       success: true,
       app_id: 100,
       rom_id: 2,
       target_installed: true,
-      launch_options: "run",
     });
+
+  it("has the caller read the list again when a committed switch was stopped short of its broadcast", async () => {
+    committed();
     vi.mocked(versionApp.applyCommittedVersionSwitch).mockResolvedValueOnce(false);
+    const setSwitching = vi.fn();
+    const onUnbroadcastSwitch = vi.fn();
 
     await executeVersionSwitch({
       appId: 100,
       target: mockTarget,
       leaseOwner,
       askUnsyncedSaves,
+      setSwitching,
+      onUnbroadcastSwitch,
     });
-    expect(toast.showToast).toHaveBeenCalledWith("Switched — re-switch if launch fails");
+
+    expect(onUnbroadcastSwitch).toHaveBeenCalledTimes(1);
+    expect(setSwitching.mock.calls).toEqual([[true]]);
+  });
+
+  it("asks nothing when the caller went before a committed switch could broadcast", async () => {
+    committed();
+    vi.mocked(versionApp.applyCommittedVersionSwitch).mockImplementationOnce(async () => {
+      await pruneLease.releasePruneLeasesByOwner(leaseOwner);
+      return false;
+    });
+    const onUnbroadcastSwitch = vi.fn();
+
+    await executeVersionSwitch({ appId: 100, target: mockTarget, leaseOwner, askUnsyncedSaves, onUnbroadcastSwitch });
+
+    expect(onUnbroadcastSwitch).not.toHaveBeenCalled();
+    expect(toast.showToast).not.toHaveBeenCalled();
+  });
+
+  it("asks nothing when the switch broadcast", async () => {
+    committed();
+    const onUnbroadcastSwitch = vi.fn();
+
+    await executeVersionSwitch({ appId: 100, target: mockTarget, leaseOwner, askUnsyncedSaves, onUnbroadcastSwitch });
+
+    expect(onUnbroadcastSwitch).not.toHaveBeenCalled();
   });
 
   it("handles soft-block unsynced saves when user cancels", async () => {
@@ -266,7 +307,6 @@ describe("executeVersionSwitch", () => {
         app_id: 100,
         rom_id: 2,
         target_installed: true,
-        launch_options: "run",
       });
     askUnsyncedSaves.mockResolvedValueOnce("switch_anyway");
 
@@ -298,7 +338,6 @@ describe("executeVersionSwitch", () => {
         app_id: 100,
         rom_id: 2,
         target_installed: true,
-        launch_options: "run",
       });
     askUnsyncedSaves.mockResolvedValueOnce("sync_and_switch");
     vi.mocked(backend.syncRomSaves).mockResolvedValueOnce({
@@ -345,6 +384,68 @@ describe("executeVersionSwitch", () => {
     });
     expect(toast.showToast).toHaveBeenCalledWith("Couldn't sync saves — try again");
     expect(backend.refreshSaveStatus).toHaveBeenCalledWith(1);
+    expect(setSwitching).toHaveBeenCalledWith(false);
+  });
+
+  it("names the running game where the sync before the switch is refused because it runs", async () => {
+    vi.mocked(backend.switchVersion).mockResolvedValueOnce({
+      success: false,
+      reason: "unsynced_saves",
+      message: "Unsynced saves",
+      stranding: "unsynced",
+      unsynced_rom_id: 1,
+      unsynced_version_name: "Game (USA)",
+      server_reachable: true,
+    });
+    askUnsyncedSaves.mockResolvedValueOnce("sync_and_switch");
+    const running = "Game (USA) is running. Quit it first.";
+    vi.mocked(backend.syncRomSaves).mockResolvedValueOnce({
+      success: false,
+      reason: "game_running",
+      message: running,
+      synced: 0,
+    });
+
+    await executeVersionSwitch({
+      appId: 100,
+      target: mockTarget,
+      leaseOwner,
+      askUnsyncedSaves,
+      setSwitching,
+    });
+    expect(toast.showToast).toHaveBeenCalledWith(running);
+    expect(backend.switchVersion).toHaveBeenCalledTimes(1);
+    expect(setSwitching).toHaveBeenCalledWith(false);
+  });
+
+  it("says RomM no longer has the game where the sync before the switch is refused for it", async () => {
+    vi.mocked(backend.switchVersion).mockResolvedValueOnce({
+      success: false,
+      reason: "unsynced_saves",
+      message: "Unsynced saves",
+      stranding: "unsynced",
+      unsynced_rom_id: 1,
+      unsynced_version_name: "Game (USA)",
+      server_reachable: true,
+    });
+    askUnsyncedSaves.mockResolvedValueOnce("sync_and_switch");
+    const gone = "RomM no longer has this game — its saves stay on this device";
+    vi.mocked(backend.syncRomSaves).mockResolvedValueOnce({
+      success: false,
+      reason: "gone_from_romm",
+      message: gone,
+      synced: 0,
+    });
+
+    await executeVersionSwitch({
+      appId: 100,
+      target: mockTarget,
+      leaseOwner,
+      askUnsyncedSaves,
+      setSwitching,
+    });
+    expect(toast.showToast).toHaveBeenCalledWith(gone);
+    expect(backend.switchVersion).toHaveBeenCalledTimes(1);
     expect(setSwitching).toHaveBeenCalledWith(false);
   });
 

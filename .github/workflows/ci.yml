@@ -30,9 +30,12 @@ jobs:
         run: pip install -r requirements-dev.lock
 
       # The generator tests draw the mark, which means librsvg — the same
-      # reason the lint job installs it for the drift check.
-      - name: Install librsvg for the mark's renderer
-        run: sudo apt-get update && sudo apt-get install -y librsvg2-bin
+      # reason the lint job installs it for the drift check. Xvfb and
+      # libxcb-res0 are for the focus watcher's X tier
+      # (tests/adapters/test_x11_focus.py), which fails rather than skips in
+      # CI when Xvfb is missing.
+      - name: Install librsvg for the mark's renderer, and Xvfb for the X tier
+        run: sudo apt-get update && sudo apt-get install -y librsvg2-bin xvfb libxcb-res0
 
       - name: Run tests with coverage
         run: python -m pytest tests/ -q -n auto --cov=backend --cov-report=xml --cov-branch
@@ -59,8 +62,8 @@ jobs:
       - name: Install Python test dependencies
         run: pip install -r requirements-dev.lock
 
-      - name: Install librsvg for the mark's renderer
-        run: sudo apt-get update && sudo apt-get install -y librsvg2-bin
+      - name: Install librsvg for the mark's renderer, and Xvfb for the X tier
+        run: sudo apt-get update && sudo apt-get install -y librsvg2-bin xvfb libxcb-res0
 
       - name: Run tests
         run: python -m pytest tests/ -q -n auto
@@ -81,8 +84,8 @@ jobs:
       - name: Install Python test dependencies
         run: pip install -r requirements-dev.lock
 
-      - name: Install librsvg for the mark's renderer
-        run: sudo apt-get update && sudo apt-get install -y librsvg2-bin
+      - name: Install librsvg for the mark's renderer, and Xvfb for the X tier
+        run: sudo apt-get update && sudo apt-get install -y librsvg2-bin xvfb libxcb-res0
 
       - name: Run tests
         run: python -m pytest tests/ -q -n auto
@@ -98,7 +101,7 @@ jobs:
       # manifest there any more. Without it the step fails with "No pnpm version
       # is specified". Spelled out rather than left to the default, because a
       # default that is merely CORRECT today is invisible to a grep for the path.
-      - uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
         with:
           package_json_file: frontend/package.json
 
@@ -169,7 +172,7 @@ jobs:
       # manifest there any more. Without it the step fails with "No pnpm version
       # is specified". Spelled out rather than left to the default, because a
       # default that is merely CORRECT today is invisible to a grep for the path.
-      - uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
         with:
           package_json_file: frontend/package.json
 
@@ -204,7 +207,7 @@ jobs:
       # uv is the project's canonical Python package manager (mise pins 0.10.2;
       # `mise run setup` installs via uv). Use it in CI too for parity + speed,
       # and so the lock-sync check below can run `uv pip compile`.
-      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           version: "0.10.2"
 
@@ -277,6 +280,9 @@ jobs:
       - name: Check read-only module declarations
         run: python scripts/check_read_only_module.py
 
+      - name: Check the resolver's answer is read only in its reading modules
+        run: python scripts/check_resolver_reading.py
+
       - name: Check coverage exclusions name a property, not a place
         run: python scripts/check_coverage_exclusions.py
 
@@ -285,6 +291,9 @@ jobs:
 
       - name: Check local markdown links resolve (file + anchor)
         run: python scripts/check_markdown_links.py
+
+      - name: Check the invariant register's sizes and one home per entry
+        run: python scripts/check_invariant_register.py
 
       - name: Check stated RomM minimum matches the enforced one
         run: python scripts/check_romm_min_version.py
@@ -306,12 +315,27 @@ jobs:
       # set EQUALS its manifest as well as matching it byte for byte.
       - name: Check vendored trees against their manifests
         run: python scripts/check_vendored_trees.py
-      # The two scripts a user runs outside this repository — the installer and
-      # the packager whose tarball it takes. ubuntu-latest ships shellcheck, so
-      # there is nothing to install. The other scripts here are developer
-      # tooling and stay out of scope.
-      - name: Shellcheck the installer and the packager
-        run: shellcheck install.sh scripts/package.sh
+      # shellcheck at the version mise.toml pins (bump both together):
+      # ubuntu-latest's own copy is older, and two versions can disagree on a
+      # rule. The release publishes no checksum file, so the archive's SHA-256
+      # is pinned here; it is the digest GitHub records for that release asset.
+      - name: Install shellcheck 0.11.0
+        run: |
+          archive=shellcheck-v0.11.0.linux.x86_64.tar.xz
+          curl -fsSLo "$RUNNER_TEMP/$archive" \
+            "https://github.com/koalaman/shellcheck/releases/download/v0.11.0/$archive"
+          echo "8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198  $RUNNER_TEMP/$archive" \
+            | sha256sum -c -
+          tar -xJf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/shellcheck-v0.11.0" >> "$GITHUB_PATH"
+
+      # Which scripts, and why these: the shellcheck line of the lint task in
+      # mise.toml.
+      - name: Shellcheck the scripts that run outside this repository
+        run: |
+          shellcheck --version | grep -qx 'version: 0.11.0'
+          shellcheck install.sh scripts/package.sh scripts/dev_dispatch.sh scripts/dev_target_install.sh \
+            scripts/dev_target.sh scripts/dev_steam.sh scripts/dev_place_window.sh
       # shellcheck has no rule for this one: `exit` inside `$(...)` ends the
       # subshell, so a shell function that answers with a value and aborts on a
       # bad input does neither, and the caller runs on with an empty answer.
@@ -378,7 +402,7 @@ jobs:
           path: coverage
 
       - name: SonarCloud Scan
-        uses: SonarSource/sonarqube-scan-action@d209202bc7d53ff1cc128f7f907dac145c9d6ae9 # v8
+        uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
 
@@ -388,7 +412,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: DavidAnson/markdownlint-cli2-action@21c1be1b93ad9ed58fa840aacc3f279cde2a72ff # v24
+      - uses: DavidAnson/markdownlint-cli2-action@3ce8f712b5d8f31acd8e201be6d97e3d2bb23eb7 # v25
         with:
           # Identical to the `lint:md` task in mise.toml, which states why each
           # exclusion is anchored where it is.
@@ -399,6 +423,8 @@ jobs:
             !.claude/worktrees
             !CHANGELOG.md
             !site
+            !tests/adapters/atlas_vectors/vectors
+            !backend/_vendor/atlas
 
   markdown-format:
     runs-on: ubuntu-latest

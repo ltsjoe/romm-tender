@@ -7,8 +7,8 @@ paths:
 
 **Dev build only.** This surface reaches Steam only through `pnpm -C frontend build:desktop`; no shipped bundle carries
 it (`docs/architecture/frontend-bundles.md`, "The desktop dev build"). Why each rule below holds is
-`docs/architecture/desktop-dom-architecture.md`'s, in the section named beside it. Rules 1 and 2 are in `CLAUDE.md`'s
-invariant register with what checks them; the others have no mechanical check.
+`docs/architecture/desktop-dom-architecture.md`'s, in the section named beside it. Rules 1 and 2 are in the invariant
+register's `docs/architecture/invariants/desktop.md` with what checks them; the others have no mechanical check.
 
 1. **No hashed class names.** A selector never names a webpack-hashed class; it resolves through
    `watcher/elementSelectors.ts` ("The selector ladder"). ESLint fails a string or regex literal under
@@ -17,11 +17,12 @@ invariant register with what checks them; the others have no mechanical check.
    and mounted roots alike ("The restoration ledger"). A bare `el.style.x = …` or `addEventListener` on one of Steam's
    elements is never restored. A React component's own listener, removed by its effect's cleanup, and styles on a host
    Tender creates itself are outside the rule. A callback that can fire after the teardown does nothing once it has run
-   (the `stopped` / `disposed` flags in `navigationWatcher.ts` and `stickyPlayBarController.ts`). The test that holds it
-   compares `style` attributes only; a write to anything else is on you.
+   (the `stopped` / `disposed` flags in `navigationWatcher.ts` and `stickyPlayBarController.ts`). The tests that hold it
+   are the watcher's comparison of `style` attributes and a launch question's checks that its container and its window's
+   `pagehide` / `unload` listeners are gone; a write to anything else is on you.
 3. **Fiber is read, never written** ("Fiber, read-only").
 4. **A constructor used on the desktop window's nodes comes from that window**, and from the global scope only where
-   that window has none ("Two windows, two realms"); why is `CLAUDE.md`'s trap on `instanceof` and realms.
+   that window has none ("Two windows, two realms").
 5. **The adaptations in `pass()` run before the mount guard**, and another game's page is given back and a stale
    `GameView` torn down before them ("The pass order"). The guard gates only the `GameView` mount; a pass runs on a RomM
    page even when everything is mounted. Passes run on what Steam reports, never on a timer; a change that follows sizes

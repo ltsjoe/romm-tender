@@ -1,19 +1,33 @@
 import { describe, it, expect } from "vitest";
 import {
+  COPY_SAVE_ERROR_TOAST,
+  COPY_TO_SLOT_DESCRIPTION,
+  COPY_TO_SLOT_EMPTY_TARGETS,
   CREATE_SLOT_ERROR_MESSAGE,
+  DELETE_LOCAL_SAVES_DESCRIPTION,
+  DELETE_LOCAL_SAVES_ERROR_TOAST,
+  DELETE_LOCAL_SAVES_TITLE,
   DELETE_SLOT_ERROR_MESSAGE,
+  LAST_KNOWN_SLOTS_STALE_NOTE,
+  LEGACY_SLOT_NOTE,
+  RESTORE_CONFIRM_ERROR_TOAST,
   SLOT_DELETE_INFO_ERROR_MESSAGE,
   SWITCH_SLOT_ERROR_MESSAGE,
+  connectingToRommText,
   copyToSlotFeedback,
   createSlotFailureMessage,
   formatSlotDeleteDescription,
   formatSlotDeleteLines,
+  multiFileSaveHeading,
+  multiFileSaveNote,
+  partialSlotSwitchMessage,
   rollbackFeedback,
   slotDeletedMessage,
   strandedVersionNotice,
   switchSlotFailureMessage,
   unsupportedCopyMessage,
   unsupportedRestoreMessage,
+  versionHistoryLoadError,
 } from "./saveSlotWording";
 import type { EndpointFailure, SlotDeleteInfo, SyncConflict, WireReason } from "../types";
 
@@ -113,7 +127,8 @@ describe("copyToSlotFeedback", () => {
   it("formats target_slot_busy status", () => {
     expect(copyToSlotFeedback({ status: "target_slot_busy", message: "busy" }, "slotB")).toEqual({
       kind: "toast",
-      message: "Slot 'slotB' has newer changes on another device — sync it first, then copy again.",
+      message:
+        "Slot 'slotB' has newer changes from another device. Nothing was copied — activate that slot first, then copy again.",
     });
   });
 
@@ -248,6 +263,11 @@ describe("switchSlotFailureMessage", () => {
     expect(switchSlotFailureMessage("save_shape_unsupported", "custom shape msg")).toBe("custom shape msg");
   });
 
+  it("words a running game by the backend's message, which names the game", () => {
+    const running = "Celeste is running. Quit it first.";
+    expect(switchSlotFailureMessage("game_running", running)).toBe(running);
+  });
+
   it("answers an unknown reason with the fallback, even when the backend sent a message", () => {
     expect(switchSlotFailureMessage("unknown", "Specific backend error")).toBe("Failed to switch slot");
     expect(switchSlotFailureMessage("unknown", "Specific backend error", "Failed custom")).toBe("Failed custom");
@@ -256,15 +276,23 @@ describe("switchSlotFailureMessage", () => {
 });
 
 describe("createSlotFailureMessage", () => {
-  it("words pending_uploads and server_unreachable as a switch does", () => {
+  it("words pending_uploads as a switch does", () => {
     expect(createSlotFailureMessage("pending_uploads")).toBe(
       "Sync your saves first — local changes haven't been uploaded",
     );
-    expect(createSlotFailureMessage("server_unreachable")).toBe("Can't switch — RomM server is not reachable");
+  });
+
+  it("says a slot can't be created where RomM is not reachable", () => {
+    expect(createSlotFailureMessage("server_unreachable")).toBe("Can't create a slot — RomM server is not reachable");
   });
 
   it("tells the reader to download the game first where it is not installed", () => {
     expect(createSlotFailureMessage("not_installed")).toBe("Can't create a slot — download the game first");
+  });
+
+  it("words a running game by the backend's message, which names the game", () => {
+    const running = "Celeste is running. Quit it first.";
+    expect(createSlotFailureMessage("game_running", running)).toBe(running);
   });
 
   it("says the slot could not be created for every other reason, the ones a switch words included", () => {
@@ -450,5 +478,102 @@ describe("rollbackFeedback for a restore that RomM or this device refused", () =
       kind: "toast",
       message: `Couldn't restore the save: ${message}`,
     });
+  });
+});
+
+describe("a slot switch whose backup failed", () => {
+  it("says nothing was moved where the first backup failed", () => {
+    expect(switchSlotFailureMessage("backup_failed", "Could not move a.srm (denied). Nothing was moved.")).toBe(
+      "Can't switch — a save couldn't be moved to .romm-backup, nothing was moved",
+    );
+    expect(createSlotFailureMessage("backup_failed")).toBe(
+      "Can't create a slot — a save couldn't be moved to .romm-backup, nothing was moved",
+    );
+  });
+
+  it("names the saves a switch that stopped partway had already moved", () => {
+    expect(partialSlotSwitchMessage("switch_stopped", ["pokemon.srm", "pokemon.rtc"], "activate")).toBe(
+      "The slot wasn't switched: a save couldn't be moved to .romm-backup. " +
+        "Already moved there: pokemon.srm, pokemon.rtc.",
+    );
+  });
+
+  it("says a new slot wasn't created where creating it stopped partway", () => {
+    expect(partialSlotSwitchMessage("switch_stopped", ["pokemon.srm"], "create")).toBe(
+      "The slot wasn't created: a save couldn't be moved to .romm-backup. Already moved there: pokemon.srm.",
+    );
+  });
+
+  it("says a switch that downloaded only part of the new slot switched", () => {
+    expect(partialSlotSwitchMessage("switch_incomplete", [], "activate")).toBe(
+      "Switched slots, but not every save of the new slot downloaded. Sync Save Files to finish.",
+    );
+  });
+
+  it("has no partial sentence for any other answer", () => {
+    const reasons: WireReason[] = ["backup_failed", "pending_uploads", "server_unreachable", "not_found"];
+    for (const reason of reasons) {
+      expect(partialSlotSwitchMessage(reason, [], "activate")).toBeNull();
+    }
+  });
+});
+
+describe("a slot switch whose backup folder can't take backups", () => {
+  it("says the folder can't take backups and nothing was moved", () => {
+    expect(switchSlotFailureMessage("backup_folder_unusable", "Could not use the .romm-backup folder (denied).")).toBe(
+      "Can't switch — the .romm-backup folder can't take backups, nothing was moved",
+    );
+    expect(createSlotFailureMessage("backup_folder_unusable")).toBe(
+      "Can't create a slot — the .romm-backup folder can't take backups, nothing was moved",
+    );
+  });
+});
+
+describe("shared save-card wording and version-history load errors", () => {
+  it("keeps the manual archive, last-known, multi-file, copy-dialog, and delete-local-saves wording", () => {
+    expect(LEGACY_SLOT_NOTE).toBe(
+      "Saves uploaded to RomM without a slot. RomM keeps them as a manual archive and never syncs them between devices.",
+    );
+    expect(COPY_TO_SLOT_DESCRIPTION).toBe(
+      "Copies this save into the chosen slot, which becomes the active slot. The original save is kept.",
+    );
+    expect(COPY_TO_SLOT_EMPTY_TARGETS).toBe("No other slots yet — create one below.");
+    expect(LAST_KNOWN_SLOTS_STALE_NOTE).toBe(
+      "Slots as RomM last reported them — counts and times are from that answer, not from now.",
+    );
+    expect(multiFileSaveHeading(3)).toBe("Files in this save (3)");
+    expect(multiFileSaveNote(3)).toBe(
+      "This save spans 3 files. Per-version rollback isn't available for multi-file saves yet.",
+    );
+    expect(RESTORE_CONFIRM_ERROR_TOAST).toBe("Couldn't confirm the restore.");
+    expect(COPY_SAVE_ERROR_TOAST).toBe("Couldn't copy the save. Check your connection and try again.");
+    expect(DELETE_LOCAL_SAVES_TITLE).toBe("Delete Local Saves");
+    expect(DELETE_LOCAL_SAVES_DESCRIPTION).toBe(
+      "This will delete local save files for this game. Make sure saves are synced to RomM first — the next sync will re-download them from the server.",
+    );
+    expect(DELETE_LOCAL_SAVES_ERROR_TOAST).toBe("Failed to delete saves");
+  });
+
+  it("formats connecting progress lines with and without retry attempt counts", () => {
+    expect(connectingToRommText("Connecting to RomM", null)).toBe("Connecting to RomM…");
+    expect(connectingToRommText("Connecting to RomM", { attempt: 2, maxAttempts: 3 })).toBe(
+      "Connecting to RomM… (attempt 2/3)",
+    );
+  });
+
+  it("maps every version-history load error shape without misattributing 404 or refusals", () => {
+    expect(versionHistoryLoadError({ status: "not_found", message: "HTTP 404" })).toBe(
+      "RomM couldn't find this game's save data.",
+    );
+    expect(versionHistoryLoadError({ status: "romm_refused", message: "rate limited" })).toBe(
+      "Couldn't load the versions: rate limited",
+    );
+    expect(versionHistoryLoadError({ status: "device_not_registered", message: "unregistered" })).toBe(
+      "This device could not be registered with RomM. Tap retry.",
+    );
+    expect(versionHistoryLoadError({ status: "server_unreachable", message: "ECONNREFUSED" })).toBe(
+      "Couldn't reach RomM. Tap retry.",
+    );
+    expect(versionHistoryLoadError(null)).toBe("Couldn't reach RomM. Tap retry.");
   });
 });

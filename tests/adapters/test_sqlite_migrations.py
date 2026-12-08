@@ -89,8 +89,14 @@ def _set_user_version(db_path: str, version: int) -> None:
 # + 032_add_collection_skip_fetch_start_and_checksum
 # + 033_add_artwork_slot_choices + 034_clear_firmware_cache_filed_by_folder
 # + 035_add_artwork_slot_handovers + 036_add_firmware_store
-# + 037_add_rom_artwork_checked_at + 038_add_last_sync_content_size).
-_SHIPPED_VERSION = 38
+# + 037_add_rom_artwork_checked_at + 038_add_last_sync_content_size
+# + 039_add_rom_emulator_override_source + 040_drop_rom_install_launchable
+# + 041_replace_applied_launch_options_with_shortcut_applied
+# + 042_add_rom_install_fetched_size + 043_key_firmware_store_by_platform_folder
+# + 044_key_platform_sync_state_by_platform_folder
+# + 045_key_downloaded_bios_by_platform_folder
+# + 046_record_install_origin_and_folder).
+_SHIPPED_VERSION = 46
 
 # Tables after every shipped migration: the v1 set plus 006's play-session outbox,
 # 012's per-platform completion stamp, 019's per-collection completion stamp,
@@ -816,10 +822,10 @@ class Test012PlatformSyncState:
         assert _user_version(db_path) == _SHIPPED_VERSION
         assert "platform_sync_state" in _tables(db_path)
         # fetch_id is added by 020 (#1504), skip_revoked by 025, and
-        # fetch_started_at and rom_id_checksum by 031; after a full apply the
-        # table carries all four.
+        # fetch_started_at and rom_id_checksum by 031, and 044 keys the table by
+        # platform_folder; after a full apply the table carries all of them.
         assert _columns(db_path, "platform_sync_state") == {
-            "platform_slug",
+            "platform_folder",
             "completed_at",
             "rom_count",
             "fetch_id",
@@ -839,7 +845,7 @@ class Test012PlatformSyncState:
     def test_platform_slug_is_primary_key_upsert(self, tmp_path: Path):
         # platform_slug is the PK — a second write for the same slug replaces the row.
         db_path = str(tmp_path / "romm_sync.db")
-        apply_migrations(db_path)
+        apply_migrations(db_path, str(_only_migrations_through(tmp_path, 12)))
 
         conn = sqlite3.connect(db_path, isolation_level=None)
         try:
@@ -1071,11 +1077,12 @@ class Test015AppliedLaunchOptions:
 
     def test_adds_applied_launch_options_to_roms_only(self, tmp_path: Path):
         # 015 ALTERs only roms; rom_installs (and every other table) is untouched.
+        # 041 drops the column again, so the rung is read where it stood.
         db_path = str(tmp_path / "romm_sync.db")
 
-        apply_migrations(db_path)
+        apply_migrations(db_path, str(_only_migrations_through(tmp_path, 15)))
 
-        assert _user_version(db_path) == _SHIPPED_VERSION
+        assert _user_version(db_path) == 15
         assert "applied_launch_options" in _columns(db_path, "roms")
         assert "applied_launch_options" not in _columns(db_path, "rom_installs")
 
@@ -1093,7 +1100,7 @@ class Test015AppliedLaunchOptions:
         finally:
             conn.close()
 
-        assert apply_migrations(db_path) == _SHIPPED_VERSION
+        assert apply_migrations(db_path, str(_only_migrations_through(tmp_path, 15))) == 15
 
         conn = sqlite3.connect(db_path)
         try:
@@ -1400,7 +1407,7 @@ class Test020FetchGeneration:
         finally:
             conn.close()
 
-        apply_migrations(db_path)
+        apply_migrations(db_path, str(_only_migrations_through(tmp_path, 20)))
 
         conn = sqlite3.connect(db_path, isolation_level=None)
         try:
@@ -1436,9 +1443,9 @@ class Test021AddRomFsSize:
         # 021 ALTERs only roms; rom_installs (and every other table) is untouched.
         db_path = str(tmp_path / "romm_sync.db")
 
-        apply_migrations(db_path)
+        apply_migrations(db_path, str(_only_migrations_through(tmp_path, 21)))
 
-        assert _user_version(db_path) == _SHIPPED_VERSION
+        assert _user_version(db_path) == 21
         assert "fs_size_bytes" in _columns(db_path, "roms")
         assert "fs_size_bytes" not in _columns(db_path, "rom_installs")
 
@@ -1464,7 +1471,7 @@ class Test021AddRomFsSize:
         finally:
             conn.close()
 
-        assert apply_migrations(db_path) == _SHIPPED_VERSION
+        assert apply_migrations(db_path, str(_only_migrations_through(tmp_path, 21))) == 21
 
         conn = sqlite3.connect(db_path)
         try:
@@ -1475,7 +1482,7 @@ class Test021AddRomFsSize:
 
     def test_fs_size_bytes_round_trips(self, tmp_path: Path):
         db_path = str(tmp_path / "romm_sync.db")
-        apply_migrations(db_path)
+        apply_migrations(db_path, str(_only_migrations_through(tmp_path, 21)))
 
         conn = sqlite3.connect(db_path, isolation_level=None)
         try:
@@ -1565,9 +1572,9 @@ class Test023AddRomInstallLaunchable:
     def test_adds_launchable_to_rom_installs_only(self, tmp_path: Path):
         db_path = str(tmp_path / "romm_sync.db")
 
-        apply_migrations(db_path)
+        apply_migrations(db_path, str(_only_migrations_through(tmp_path, 23)))
 
-        assert _user_version(db_path) == _SHIPPED_VERSION
+        assert _user_version(db_path) == 23
         assert "launchable" in _columns(db_path, "rom_installs")
         assert "launchable" not in _columns(db_path, "roms")
 
@@ -1598,7 +1605,7 @@ class Test023AddRomInstallLaunchable:
         finally:
             conn.close()
 
-        assert apply_migrations(db_path) == _SHIPPED_VERSION
+        assert apply_migrations(db_path, str(_only_migrations_through(tmp_path, 23))) == 23
 
         conn = sqlite3.connect(db_path)
         try:
@@ -1609,7 +1616,7 @@ class Test023AddRomInstallLaunchable:
 
     def test_launchable_zero_round_trips(self, tmp_path: Path):
         db_path = str(tmp_path / "romm_sync.db")
-        apply_migrations(db_path)
+        apply_migrations(db_path, str(_only_migrations_through(tmp_path, 23)))
 
         conn = sqlite3.connect(db_path, isolation_level=None)
         try:
@@ -1752,7 +1759,7 @@ class Test025AddPlatformSkipRevoked:
         finally:
             conn.close()
 
-        assert apply_migrations(db_path) == _SHIPPED_VERSION
+        assert apply_migrations(db_path, str(_only_migrations_through(tmp_path, 25))) == 25
 
         conn = sqlite3.connect(db_path)
         try:
@@ -1765,7 +1772,7 @@ class Test025AddPlatformSkipRevoked:
 
     def test_skip_revoked_refuses_a_null(self, tmp_path: Path):
         db_path = str(tmp_path / "romm_sync.db")
-        apply_migrations(db_path)
+        apply_migrations(db_path, str(_only_migrations_through(tmp_path, 25)))
         conn = sqlite3.connect(db_path, isolation_level=None)
         try:
             with pytest.raises(sqlite3.IntegrityError):
@@ -1842,7 +1849,7 @@ class Test026AddRomHasFileOnDisk:
         finally:
             conn.close()
 
-        assert apply_migrations(db_path) == _SHIPPED_VERSION
+        assert apply_migrations(db_path, str(_only_migrations_through(tmp_path, 26))) == 26
 
         conn = sqlite3.connect(db_path)
         try:
@@ -2138,7 +2145,7 @@ class Test031AddPlatformSkipFetchStartAndChecksum:
         finally:
             conn.close()
 
-        assert apply_migrations(db_path) == _SHIPPED_VERSION
+        assert apply_migrations(db_path, str(_only_migrations_through(tmp_path, 31))) == 31
 
         conn = sqlite3.connect(db_path)
         try:
@@ -2183,7 +2190,7 @@ class Test032AddCollectionSkipFetchStartAndChecksum:
         finally:
             conn.close()
 
-        assert apply_migrations(db_path) == _SHIPPED_VERSION
+        assert apply_migrations(db_path, str(_only_migrations_through(tmp_path, 32))) == 32
 
         conn = sqlite3.connect(db_path)
         try:
@@ -2479,8 +2486,9 @@ class Test036AddFirmwareStore:
         try:
             with pytest.raises(sqlite3.IntegrityError):
                 conn.execute(
-                    "INSERT INTO firmware_store (platform_slug, file_name, folder, md5, size, downloaded_at) "
-                    "VALUES ('psx', 'scph5501.bin', '/home/deck/Tender', '', 1, 'now')"
+                    "INSERT INTO firmware_store "
+                    "(platform_folder, platform_slug, file_name, folder, md5, size, downloaded_at) "
+                    "VALUES ('psx', 'psx', 'scph5501.bin', '/home/deck/Tender', '', 1, 'now')"
                 )
         finally:
             conn.close()
@@ -2582,7 +2590,7 @@ class Test038AddLastSyncContentSize:
         finally:
             conn.close()
 
-        assert apply_migrations(db_path) == 38
+        assert apply_migrations(db_path) == _SHIPPED_VERSION
 
         conn = sqlite3.connect(db_path)
         try:
@@ -2594,3 +2602,498 @@ class Test038AddLastSyncContentSize:
             conn.close()
         assert row == (7, "deadbeef", 131072, None)
         assert "last_sync_content_size" not in _columns(db_path, "rom_save_sync_states")
+
+
+class Test039AddRomEmulatorOverrideSource:
+    """039 — adds the nullable emulator_override_source column to roms only (#2195 D20)."""
+
+    def test_the_column_does_not_exist_before_it(self, tmp_path: Path):
+        db_path = str(tmp_path / "romm_sync.db")
+        apply_migrations(db_path, str(_only_migrations_through(tmp_path, 38)))
+
+        assert _user_version(db_path) == 38
+        assert "emulator_override_source" not in _columns(db_path, "roms")
+
+    def test_a_pick_from_before_it_keeps_its_label_and_becomes_retrodecks(self, tmp_path: Path):
+        """The device's path: its database is at 038 when this rung arrives."""
+        db_path = str(tmp_path / "romm_sync.db")
+        apply_migrations(db_path, str(_only_migrations_through(tmp_path, 38)))
+        conn = sqlite3.connect(db_path, isolation_level=None)
+        try:
+            _insert_rom(conn, 1, 100)
+            conn.execute("UPDATE roms SET emulator_override = 'PCSX ReARMed' WHERE rom_id = 1")
+        finally:
+            conn.close()
+
+        assert apply_migrations(db_path) == _SHIPPED_VERSION
+
+        conn = sqlite3.connect(db_path)
+        try:
+            row = conn.execute(
+                "SELECT emulator_override, emulator_override_source FROM roms WHERE rom_id = 1"
+            ).fetchone()
+        finally:
+            conn.close()
+        assert row == ("PCSX ReARMed", "retrodeck")
+        assert "emulator_override_source" not in _columns(db_path, "rom_installs")
+
+    def test_a_row_without_a_pick_keeps_no_source(self, tmp_path: Path):
+        db_path = str(tmp_path / "romm_sync.db")
+        apply_migrations(db_path, str(_only_migrations_through(tmp_path, 38)))
+        conn = sqlite3.connect(db_path, isolation_level=None)
+        try:
+            _insert_rom(conn, 2, 101)
+        finally:
+            conn.close()
+
+        apply_migrations(db_path)
+
+        conn = sqlite3.connect(db_path)
+        try:
+            row = conn.execute(
+                "SELECT emulator_override, emulator_override_source FROM roms WHERE rom_id = 2"
+            ).fetchone()
+        finally:
+            conn.close()
+        assert row == (None, None)
+
+
+class Test040DropRomInstallLaunchable:
+    """040 — drops rom_installs.launchable: a game's launchability is asked, not stored (#2195 D13)."""
+
+    def test_the_column_is_there_before_it(self, tmp_path: Path):
+        db_path = str(tmp_path / "romm_sync.db")
+        apply_migrations(db_path, str(_only_migrations_through(tmp_path, 39)))
+
+        assert _user_version(db_path) == 39
+        assert "launchable" in _columns(db_path, "rom_installs")
+
+    def test_an_install_from_before_it_keeps_everything_but_the_column(self, tmp_path: Path):
+        """The device's path: its database is at 039 when this rung arrives, an unlaunchable row among it."""
+        db_path = str(tmp_path / "romm_sync.db")
+        apply_migrations(db_path, str(_only_migrations_through(tmp_path, 39)))
+        conn = sqlite3.connect(db_path, isolation_level=None)
+        try:
+            _insert_rom(conn, 7, 100)
+            conn.execute(
+                "INSERT INTO rom_installs "
+                "(rom_id, file_path, rom_dir, platform_slug, system, installed_at, launchable) "
+                "VALUES (7, '/roms/ps3/Game/game.pkg', '/roms/ps3/Game', 'ps3', 'ps3', '2026-07-20T10:00:00', 0)"
+            )
+        finally:
+            conn.close()
+
+        assert apply_migrations(db_path) == _SHIPPED_VERSION
+
+        assert "launchable" not in _columns(db_path, "rom_installs")
+        conn = sqlite3.connect(db_path)
+        try:
+            row = conn.execute(
+                "SELECT rom_id, file_path, rom_dir, platform_slug, system, installed_at FROM rom_installs"
+            ).fetchone()
+        finally:
+            conn.close()
+        assert row == (7, "/roms/ps3/Game/game.pkg", "/roms/ps3/Game", "ps3", "ps3", "2026-07-20T10:00:00")
+
+
+class Test041ReplaceAppliedLaunchOptionsWithShortcutApplied:
+    """041 — a row records whether its shortcut was applied, not the command (#2221 D17)."""
+
+    def test_the_recorded_command_is_there_before_it(self, tmp_path: Path):
+        db_path = str(tmp_path / "romm_sync.db")
+        apply_migrations(db_path, str(_only_migrations_through(tmp_path, 40)))
+
+        assert _user_version(db_path) == 40
+        assert "applied_launch_options" in _columns(db_path, "roms")
+        assert "shortcut_applied" not in _columns(db_path, "roms")
+
+    def test_a_row_with_a_recorded_command_is_applied_and_one_without_is_not(self, tmp_path: Path):
+        """The device's path: a recorded command (an empty one included) becomes applied; NULL does not."""
+        db_path = str(tmp_path / "romm_sync.db")
+        apply_migrations(db_path, str(_only_migrations_through(tmp_path, 40)))
+        conn = sqlite3.connect(db_path, isolation_level=None)
+        try:
+            for rom_id, recorded in ((1, "flatpak run net.retrodeck.retrodeck '/roms/snes/a.sfc'"), (2, ""), (3, None)):
+                _insert_rom(conn, rom_id, 100 + rom_id)
+                conn.execute("UPDATE roms SET applied_launch_options = ? WHERE rom_id = ?", (recorded, rom_id))
+        finally:
+            conn.close()
+
+        assert apply_migrations(db_path) == _SHIPPED_VERSION
+
+        assert "applied_launch_options" not in _columns(db_path, "roms")
+        conn = sqlite3.connect(db_path)
+        try:
+            rows = conn.execute("SELECT rom_id, shortcut_applied, shortcut_app_id FROM roms ORDER BY rom_id").fetchall()
+        finally:
+            conn.close()
+        assert rows == [(1, 1, 101), (2, 1, 102), (3, 0, 103)]
+
+    def test_a_row_inserted_after_it_is_not_applied(self, tmp_path: Path):
+        db_path = str(tmp_path / "romm_sync.db")
+        apply_migrations(db_path)
+        conn = sqlite3.connect(db_path, isolation_level=None)
+        try:
+            _insert_rom(conn, 1, 101)
+            value = conn.execute("SELECT shortcut_applied FROM roms WHERE rom_id = 1").fetchone()[0]
+        finally:
+            conn.close()
+        assert value == 0
+
+
+class Test042AddRomInstallFetchedSize:
+    """042 — an install records the size of the files it fetched (#2732 D1)."""
+
+    @staticmethod
+    def _insert_install(conn: sqlite3.Connection, rom_id: int) -> None:
+        conn.execute(
+            "INSERT INTO rom_installs (rom_id, file_path, rom_dir, platform_slug, system, installed_at) "
+            "VALUES (?, ?, NULL, 'snes', 'snes', '2026-01-01T00:00:00')",
+            (rom_id, f"/roms/snes/{rom_id}.sfc"),
+        )
+
+    def test_an_install_from_before_it_takes_the_size_of_the_whole_game(self, tmp_path: Path):
+        db_path = str(tmp_path / "romm_sync.db")
+        apply_migrations(db_path, str(_only_migrations_through(tmp_path, 41)))
+        conn = sqlite3.connect(db_path, isolation_level=None)
+        try:
+            for rom_id, size in ((1, 4096), (2, None)):
+                _insert_rom(conn, rom_id, 100 + rom_id)
+                conn.execute("UPDATE roms SET fs_size_bytes = ? WHERE rom_id = ?", (size, rom_id))
+                self._insert_install(conn, rom_id)
+        finally:
+            conn.close()
+        assert "fetched_size_bytes" not in _columns(db_path, "rom_installs")
+
+        assert apply_migrations(db_path) == _SHIPPED_VERSION
+
+        conn = sqlite3.connect(db_path)
+        try:
+            rows = conn.execute("SELECT rom_id, fetched_size_bytes FROM rom_installs ORDER BY rom_id").fetchall()
+        finally:
+            conn.close()
+        assert rows == [(1, 4096), (2, None)]
+
+    def test_an_install_recorded_after_it_has_no_size_until_one_is_written(self, tmp_path: Path):
+        db_path = str(tmp_path / "romm_sync.db")
+        apply_migrations(db_path, str(_only_migrations_through(tmp_path, 42)))
+        conn = sqlite3.connect(db_path, isolation_level=None)
+        try:
+            _insert_rom(conn, 1, 101)
+            self._insert_install(conn, 1)
+            value = conn.execute("SELECT fetched_size_bytes FROM rom_installs WHERE rom_id = 1").fetchone()[0]
+        finally:
+            conn.close()
+        assert value is None
+
+
+class Test043KeyFirmwareStoreByPlatformFolder:
+    """043 — the firmware store is keyed by the platform's folder in RomM, and a game records its platform's folder.
+
+    #2734, #2223 D25, D45, D46, D47: the key column is renamed and keeps its
+    values, the record gains the slug, the cache is rebuilt by folder and
+    starts empty, roms gain a nullable ``platform_fs_slug``, every platform
+    stamp is revoked and every collection stamp dropped.
+    """
+
+    @staticmethod
+    def _at_042(tmp_path: Path) -> str:
+        db_path = str(tmp_path / "romm_sync.db")
+        apply_migrations(db_path, str(_only_migrations_through(tmp_path, 42)))
+        conn = sqlite3.connect(db_path, isolation_level=None)
+        try:
+            conn.execute(
+                "INSERT INTO firmware_store (platform_slug, file_name, folder, md5, size, downloaded_at, firmware_id) "
+                "VALUES ('psx', 'scph5501.bin', '/home/deck/Tender', 'abc', 4, 'now', 7)"
+            )
+            conn.execute(
+                "INSERT INTO firmware_links (place, target, platform_slug, file_name, source, placed_at) "
+                "VALUES ('/bios/scph5501.bin', '/home/deck/Tender/bios/psx/scph5501.bin', 'psx', 'scph5501.bin', "
+                "'retrodeck', 'now')"
+            )
+            conn.execute(
+                "INSERT INTO firmware_cache (id, name, platform_slug, file_size_bytes, cached_at, md5_hash) "
+                "VALUES (1, 'scph5501.bin', 'psx', 4, 1000.0, 'abc')"
+            )
+            _insert_rom(conn, 1, 101)
+        finally:
+            conn.close()
+        return db_path
+
+    def test_a_store_record_keeps_its_value_under_the_folder_and_gains_the_slug(self, tmp_path: Path):
+        db_path = self._at_042(tmp_path)
+
+        assert apply_migrations(db_path) == _SHIPPED_VERSION
+
+        conn = sqlite3.connect(db_path)
+        try:
+            store = conn.execute(
+                "SELECT platform_folder, platform_slug, file_name, md5, firmware_id FROM firmware_store"
+            ).fetchall()
+            links = conn.execute("SELECT place, platform_folder, file_name FROM firmware_links").fetchall()
+        finally:
+            conn.close()
+        assert store == [("psx", "psx", "scph5501.bin", "abc", 7)]
+        assert links == [("/bios/scph5501.bin", "psx", "scph5501.bin")]
+        assert "platform_slug" not in _columns(db_path, "firmware_links")
+
+    def test_the_cache_is_rebuilt_by_folder_and_starts_empty(self, tmp_path: Path):
+        db_path = self._at_042(tmp_path)
+
+        apply_migrations(db_path)
+
+        conn = sqlite3.connect(db_path, isolation_level=None)
+        try:
+            count = conn.execute("SELECT COUNT(*) FROM firmware_cache").fetchone()[0]
+            # Two platforms sharing a slug keep a cached file of the same name each.
+            for folder in ("gc", "gamecube"):
+                conn.execute(
+                    "INSERT INTO firmware_cache (platform_folder, platform_slug, name, id, file_size_bytes, cached_at) "
+                    "VALUES (?, 'ngc', 'IPL.bin', NULL, 1, 1.0)",
+                    (folder,),
+                )
+            kept = conn.execute("SELECT COUNT(*) FROM firmware_cache WHERE name = 'IPL.bin'").fetchone()[0]
+        finally:
+            conn.close()
+        assert count == 0
+        assert kept == 2
+
+    def test_a_game_gains_its_platforms_folder_unknown_until_the_sync_writes_it(self, tmp_path: Path):
+        db_path = self._at_042(tmp_path)
+        assert "platform_fs_slug" not in _columns(db_path, "roms")
+
+        apply_migrations(db_path)
+
+        conn = sqlite3.connect(db_path)
+        try:
+            value = conn.execute("SELECT platform_fs_slug FROM roms WHERE rom_id = 1").fetchone()[0]
+        finally:
+            conn.close()
+        assert value is None
+
+    def test_every_platform_stamp_loses_its_skip_so_the_next_sync_writes_the_folder(self, tmp_path: Path):
+        db_path = self._at_042(tmp_path)
+        conn = sqlite3.connect(db_path, isolation_level=None)
+        try:
+            conn.execute(
+                "INSERT INTO platform_sync_state (platform_slug, completed_at, rom_count) VALUES ('psx', 'now', 1)"
+            )
+        finally:
+            conn.close()
+
+        apply_migrations(db_path, str(_only_migrations_through(tmp_path, 43)))
+
+        conn = sqlite3.connect(db_path)
+        try:
+            revoked = conn.execute("SELECT platform_slug, skip_revoked FROM platform_sync_state").fetchall()
+        finally:
+            conn.close()
+        assert revoked == [("psx", 1)]
+
+    def test_every_collection_stamp_is_dropped_so_its_collection_is_fetched_in_full(self, tmp_path: Path):
+        db_path = self._at_042(tmp_path)
+        conn = sqlite3.connect(db_path, isolation_level=None)
+        try:
+            conn.execute(
+                "INSERT INTO collection_sync_state "
+                "(collection_id, collection_kind, updated_at, completed_at, rom_count, member_rom_ids) "
+                "VALUES ('7', 'standard', '2026-10-01T09:00:00', '2026-10-15T10:00:00+00:00', 1, '[1]')"
+            )
+        finally:
+            conn.close()
+
+        apply_migrations(db_path)
+
+        conn = sqlite3.connect(db_path)
+        try:
+            count = conn.execute("SELECT COUNT(*) FROM collection_sync_state").fetchone()[0]
+        finally:
+            conn.close()
+        assert count == 0
+
+
+class Test044KeyPlatformSyncStateByPlatformFolder:
+    """044 — a platform's sync stamp is kept per RomM platform folder, rebuilt empty (#2796, #2452 D4)."""
+
+    def test_every_stamp_is_dropped_and_the_table_is_keyed_by_the_folder(self, tmp_path: Path):
+        db_path = str(tmp_path / "romm_sync.db")
+        apply_migrations(db_path, str(_only_migrations_through(tmp_path, 43)))
+        conn = sqlite3.connect(db_path, isolation_level=None)
+        try:
+            conn.execute(
+                "INSERT INTO platform_sync_state (platform_slug, completed_at, rom_count) VALUES ('snes', 'now', 3)"
+            )
+        finally:
+            conn.close()
+
+        assert apply_migrations(db_path, str(_only_migrations_through(tmp_path, 44))) == 44
+
+        assert "platform_slug" not in _columns(db_path, "platform_sync_state")
+        conn = sqlite3.connect(db_path, isolation_level=None)
+        try:
+            assert conn.execute("SELECT COUNT(*) FROM platform_sync_state").fetchone()[0] == 0
+            conn.execute(
+                "INSERT INTO platform_sync_state (platform_folder, completed_at, rom_count) VALUES ('snes', 'a', 1)"
+            )
+            conn.execute(
+                "INSERT INTO platform_sync_state (platform_folder, completed_at, rom_count) "
+                "VALUES ('snes-hacks', 'a', 2)"
+            )
+            with pytest.raises(sqlite3.IntegrityError):
+                conn.execute(
+                    "INSERT INTO platform_sync_state (platform_folder, completed_at, rom_count) VALUES ('snes', 'b', 4)"
+                )
+        finally:
+            conn.close()
+
+
+class Test045KeyDownloadedBiosByPlatformFolder:
+    """045 — an older BIOS download record is kept per RomM platform folder, its value kept (#2797, #2452 D6)."""
+
+    def test_a_record_keeps_its_value_under_the_folder_and_the_key_follows(self, tmp_path: Path):
+        db_path = str(tmp_path / "romm_sync.db")
+        apply_migrations(db_path, str(_only_migrations_through(tmp_path, 44)))
+        conn = sqlite3.connect(db_path, isolation_level=None)
+        try:
+            conn.execute(
+                "INSERT INTO downloaded_bios (platform_slug, file_name, file_path, downloaded_at, firmware_id) "
+                "VALUES ('psx', 'scph5501.bin', '/bios/scph5501.bin', 'now', 7)"
+            )
+        finally:
+            conn.close()
+
+        assert apply_migrations(db_path, str(_only_migrations_through(tmp_path, 45))) == 45
+
+        assert "platform_slug" not in _columns(db_path, "downloaded_bios")
+        conn = sqlite3.connect(db_path, isolation_level=None)
+        try:
+            rows = conn.execute(
+                "SELECT platform_folder, file_name, file_path, downloaded_at, firmware_id FROM downloaded_bios"
+            ).fetchall()
+            assert rows == [("psx", "scph5501.bin", "/bios/scph5501.bin", "now", 7)]
+            conn.execute(
+                "INSERT INTO downloaded_bios (platform_folder, file_name, file_path, downloaded_at) "
+                "VALUES ('ps', 'scph5501.bin', '/bios/ps/scph5501.bin', 'now')"
+            )
+            with pytest.raises(sqlite3.IntegrityError):
+                conn.execute(
+                    "INSERT INTO downloaded_bios (platform_folder, file_name, file_path, downloaded_at) "
+                    "VALUES ('psx', 'scph5501.bin', '/bios/other.bin', 'now')"
+                )
+        finally:
+            conn.close()
+
+
+class Test046RecordInstallOriginAndFolder:
+    """046 — an install records its origin and Tender's folder; its system may be empty (#2735, #2223 D20, D39)."""
+
+    def test_neither_column_is_there_before_it(self, tmp_path: Path):
+        db_path = str(tmp_path / "romm_sync.db")
+        apply_migrations(db_path, str(_only_migrations_through(tmp_path, 45)))
+
+        assert _user_version(db_path) == 45
+        assert {"origin", "folder"}.isdisjoint(_columns(db_path, "rom_installs"))
+        assert "fs_size_bytes" in _columns(db_path, "roms")
+
+    def test_every_existing_install_is_recognised_at_its_path(self, tmp_path: Path):
+        db_path = str(tmp_path / "romm_sync.db")
+        apply_migrations(db_path, str(_only_migrations_through(tmp_path, 45)))
+        conn = sqlite3.connect(db_path, isolation_level=None)
+        try:
+            _insert_rom(conn, 1, 101)
+            _insert_rom(conn, 2, 102)
+            conn.execute(
+                "INSERT INTO rom_installs "
+                "(rom_id, file_path, rom_dir, platform_slug, system, installed_at, fetched_size_bytes) VALUES "
+                "(1, '/roms/snes/a.sfc', NULL, 'snes', 'snes', '2026-01-01T00:00:00', 4096), "
+                "(2, '/roms/psx/B/B.m3u', '/roms/psx/B', 'psx', 'psx', '2026-01-02T00:00:00', NULL)"
+            )
+        finally:
+            conn.close()
+
+        assert apply_migrations(db_path) == _SHIPPED_VERSION
+
+        conn = sqlite3.connect(db_path)
+        try:
+            rows = conn.execute(
+                "SELECT rom_id, file_path, rom_dir, platform_slug, system, installed_at, fetched_size_bytes, "
+                "origin, folder FROM rom_installs ORDER BY rom_id"
+            ).fetchall()
+        finally:
+            conn.close()
+        assert rows == [
+            (1, "/roms/snes/a.sfc", None, "snes", "snes", "2026-01-01T00:00:00", 4096, "recognised", None),
+            (2, "/roms/psx/B/B.m3u", "/roms/psx/B", "psx", "psx", "2026-01-02T00:00:00", None, "recognised", None),
+        ]
+
+    def test_an_install_may_record_no_system_and_only_a_known_origin(self, tmp_path: Path):
+        db_path = str(tmp_path / "romm_sync.db")
+        apply_migrations(db_path)
+        conn = sqlite3.connect(db_path, isolation_level=None)
+        try:
+            _insert_rom(conn, 1, 101)
+            _insert_rom(conn, 2, 102)
+            conn.execute(
+                "INSERT INTO rom_installs (rom_id, file_path, platform_slug, system, installed_at, origin, folder) "
+                "VALUES (1, '/home/deck/Tender/roms/snes/a.sfc', 'snes', NULL, 't', 'downloaded', '/home/deck/Tender')"
+            )
+            for origin in ("adopted", None):
+                with pytest.raises(sqlite3.IntegrityError):
+                    conn.execute(
+                        "INSERT INTO rom_installs (rom_id, file_path, platform_slug, system, installed_at, origin) "
+                        "VALUES (2, '/roms/snes/b.sfc', 'snes', 'snes', 't', ?)",
+                        (origin,),
+                    )
+            stored = conn.execute("SELECT system, origin, folder FROM rom_installs WHERE rom_id = 1").fetchone()
+        finally:
+            conn.close()
+        assert stored == (None, "downloaded", "/home/deck/Tender")
+
+    def test_an_install_still_goes_with_its_rom(self, tmp_path: Path):
+        db_path = str(tmp_path / "romm_sync.db")
+        apply_migrations(db_path, str(_only_migrations_through(tmp_path, 45)))
+        conn = sqlite3.connect(db_path, isolation_level=None)
+        try:
+            _insert_rom(conn, 1, 101)
+            conn.execute(
+                "INSERT INTO rom_installs (rom_id, file_path, rom_dir, platform_slug, system, installed_at) "
+                "VALUES (1, '/roms/snes/a.sfc', NULL, 'snes', 'snes', 't')"
+            )
+        finally:
+            conn.close()
+
+        apply_migrations(db_path)
+
+        conn = sqlite3.connect(db_path, isolation_level=None)
+        try:
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute("DELETE FROM roms WHERE rom_id = 1")
+            remaining = conn.execute("SELECT COUNT(*) FROM rom_installs").fetchone()[0]
+            with pytest.raises(sqlite3.IntegrityError):
+                conn.execute(
+                    "INSERT INTO rom_installs (rom_id, file_path, platform_slug, system, installed_at, origin) "
+                    "VALUES (99, '/roms/snes/x.sfc', 'snes', 'snes', 't', 'downloaded')"
+                )
+        finally:
+            conn.close()
+        assert remaining == 0
+
+    def test_roms_loses_the_size_of_the_whole_game_and_keeps_the_rest(self, tmp_path: Path):
+        db_path = str(tmp_path / "romm_sync.db")
+        apply_migrations(db_path, str(_only_migrations_through(tmp_path, 45)))
+        conn = sqlite3.connect(db_path, isolation_level=None)
+        try:
+            _insert_rom(conn, 1, 101)
+            conn.execute("UPDATE roms SET fs_size_bytes = 4096, platform_fs_slug = 'sfc' WHERE rom_id = 1")
+        finally:
+            conn.close()
+
+        apply_migrations(db_path)
+
+        assert "fs_size_bytes" not in _columns(db_path, "roms")
+        conn = sqlite3.connect(db_path)
+        try:
+            row = conn.execute("SELECT rom_id, shortcut_app_id, platform_fs_slug FROM roms").fetchone()
+        finally:
+            conn.close()
+        assert row == (1, 101, "sfc")

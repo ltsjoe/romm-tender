@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
+import pytest
+
 from domain.rom import Rom
-from domain.rom_install import RomInstall
+from domain.rom_install import InstallOrigin, RomInstall
 
 if TYPE_CHECKING:
     from adapters.repositories.unit_of_work import SqliteUnitOfWork
@@ -29,7 +32,6 @@ def _install(
     *,
     path: str = "/roms/snes/game.sfc",
     rom_dir: str | None = None,
-    launchable: bool = True,
 ) -> RomInstall:
     return RomInstall(
         rom_id=rom_id,
@@ -38,7 +40,7 @@ def _install(
         platform_slug="snes",
         system="snes",
         installed_at="2026-02-02T00:00:00Z",
-        launchable=launchable,
+        origin=InstallOrigin.DOWNLOADED,
     )
 
 
@@ -61,24 +63,48 @@ class TestRoundTrip:
         assert loaded.rom_dir is None
         assert loaded == install
 
-    def test_unlaunchable_round_trips_as_bool(self, uow: SqliteUnitOfWork):
-        """``launchable`` crosses the STRICT-table INTEGER column and reads back a bool (#1652)."""
+    def test_the_fetched_size_round_trips(self, uow: SqliteUnitOfWork):
         _seed_rom(uow, 7)
-        install = _install(7, path="/roms/ps3/Game/Game.pkg", rom_dir="/roms/ps3/Game", launchable=False)
+        install = RomInstall.mark_installed(
+            rom_id=7,
+            file_path="/roms/gc/Game.rvz/Game.rvz",
+            rom_dir="/roms/gc/Game.rvz",
+            platform_slug="gc",
+            system="gc",
+            installed_at="2026-02-02T00:00:00Z",
+            fetched_size_bytes=1000,
+            origin=InstallOrigin.DOWNLOADED,
+        )
         uow.rom_installs.save(install)
 
         loaded = uow.rom_installs.get(7)
         assert loaded is not None
-        assert loaded.launchable is False
-        assert loaded == install
+        assert loaded.fetched_size_bytes == 1000
 
-    def test_launchable_round_trips_as_bool(self, uow: SqliteUnitOfWork):
+
+class TestOriginAndFolder:
+    @pytest.mark.parametrize("origin", list(InstallOrigin))
+    def test_the_origin_round_trips(self, uow: SqliteUnitOfWork, origin: InstallOrigin):
         _seed_rom(uow, 8)
-        uow.rom_installs.save(_install(8, launchable=True))
+        install = replace(_install(8), origin=origin)
+        uow.rom_installs.save(install)
 
-        loaded = uow.rom_installs.get(8)
+        assert uow.rom_installs.get(8) == install
+
+    def test_the_tender_folder_round_trips(self, uow: SqliteUnitOfWork):
+        _seed_rom(uow, 9)
+        install = replace(_install(9, path="/home/deck/Tender/roms/snes/game.sfc"), folder="/home/deck/Tender")
+        uow.rom_installs.save(install)
+
+        assert uow.rom_installs.get(9) == install
+
+    def test_an_install_under_no_folder_reads_back_none(self, uow: SqliteUnitOfWork):
+        _seed_rom(uow, 10)
+        uow.rom_installs.save(_install(10))
+
+        loaded = uow.rom_installs.get(10)
         assert loaded is not None
-        assert loaded.launchable is True
+        assert loaded.folder is None
 
 
 class TestMiss:

@@ -65,26 +65,34 @@ class RomRepository(Protocol):
     def get_by_app_id(self, app_id: int) -> Rom | None:
         """Return the ROM bound to Steam *app_id*, or ``None``.
 
-        (library/reporter.py app_id reverse lookup, game_detail.py:64)
+        (game_detail.py, running_games.py, version_switch.py, prune/registry.py, migration/service.py)
         """
         ...
 
     def save(self, rom: Rom) -> None:
-        """Upsert *rom*. (library/reporter.py apply_sync upsert)"""
+        """Upsert *rom*.
+
+        (library/reporter.py per-chunk commit, library/run_finalizer.py gone marks, shortcut_removal.py unbinds,
+        and others)
+        """
         ...
 
     def delete(self, rom_id: int) -> None:
-        """Remove the ROM with *rom_id*. Idempotent. (library/reporter.py, shortcut_removal.py)"""
+        """Remove the ROM with *rom_id*. Idempotent. (prune/registry.py)"""
         ...
 
     def iter_all(self) -> Iterator[Rom]:
-        """Iterate every ROM in the registry. (library/reporter.py full scan, startup_healing.py, data_inventory.py)"""
+        """Iterate every ROM in the registry.
+
+        (a full scan; library/run_finalizer.py, library/views.py, library/local_library_reader.py, prune/,
+        shortcut_removal.py and others)
+        """
         ...
 
-    def iter_by_platform(self, platform_slug: str) -> Iterator[Rom]:
-        """Iterate ROMs on *platform_slug*.
+    def iter_by_platform_folder(self, platform_folder: str) -> Iterator[Rom]:
+        """Iterate ROMs whose platform's ``fs_slug`` is *platform_folder*; a row with none recorded is never one.
 
-        (cores.py, shortcut_removal.py, library/fetcher.py, library/local_library_reader.py)
+        (library/fetcher.py, library/local_library_reader.py, saves/service.py, shortcut_removal.py)
         """
         ...
 
@@ -97,30 +105,29 @@ class RomRepository(Protocol):
         ...
 
     def count(self) -> int:
-        """Return the number of ROMs in the registry. (library/reporter.py len registry, shortcut_removal.py stats)"""
+        """Return the number of ROMs in the registry."""
         ...
 
     def count_bound(self) -> int:
-        """Return the number of ROMs that carry a Steam-shortcut binding. (library/reporter.py sync totals)"""
+        """Return the number of ROMs that carry a Steam-shortcut binding. (library/run_finalizer.py sync totals)"""
         ...
 
-    def get_bound_platform_slugs(self) -> set[str]:
-        """Return the platform slugs with at least one ROM bound to a Steam shortcut, an empty slug left out.
+    def get_bound_platform_folders(self) -> set[str]:
+        """Return the platforms' ``fs_slug`` values with at least one ROM bound to a Steam shortcut.
+
+        A ROM with no ``fs_slug`` recorded is on none (#2452 D17).
 
         (firmware/status.py synced platforms)
         """
         ...
 
-    def set_emulator_override(self, rom_id: int, label: str | None) -> None:
-        """Pin (or clear with ``None``) the per-game emulator override for *rom_id*.
+    def set_emulator_override(self, rom_id: int, label: str | None, source: str | None) -> None:
+        """Pin (or clear with ``None``) the per-game emulator override for *rom_id*, with its emulator source.
 
-        The only write path for ``emulator_override``; the sync upsert in
-        :meth:`save` never touches it, so a re-sync preserves the pin.
+        The only write path for ``emulator_override`` and
+        ``emulator_override_source``; the sync upsert in :meth:`save` never
+        touches them, so a re-sync preserves the pin.
         """
-        ...
-
-    def get_all_emulator_overrides(self) -> dict[int, str]:
-        """Return ``rom_id`` -> pinned core label for every ROM with an override (NULL rows omitted)."""
         ...
 
     def set_selected_disc(self, rom_id: int, filename: str | None) -> None:
@@ -131,12 +138,13 @@ class RomRepository(Protocol):
         """
         ...
 
-    def set_applied_launch_options(self, rom_id: int, launch_options: str | None) -> None:
-        """Record the ``launch_options`` last written to *rom_id*'s shortcut (#1383).
+    def set_shortcut_applied(self, rom_id: int, applied: bool) -> None:
+        """Store whether the sync applied *rom_id*'s shortcut (#2221 D17).
 
-        The only write path for ``applied_launch_options``; the sync upsert in
-        :meth:`save` never touches it, so a re-sync of an unchanged (un-re-acked)
-        row preserves the recorded value the delta apply reads back.
+        The only write path for ``shortcut_applied`` but
+        :meth:`clear_all_shortcut_applied`; the sync upsert in :meth:`save`
+        never touches it, so a re-sync of an unchanged (un-re-acked) row keeps
+        what the delta apply reads back.
         """
         ...
 
@@ -156,22 +164,11 @@ class RomRepository(Protocol):
         """
         ...
 
-    def clear_all_applied_launch_options(self) -> None:
-        """Reset every recorded launch command to "unknown" (NULL).
+    def clear_all_shortcut_applied(self) -> None:
+        """Mark every shortcut as not applied.
 
-        NULL never matches a target, so the next apply re-touches everything —
-        Force Full Sync's escape hatch for Steam-side drift the recorded value
-        cannot see.
-        """
-        ...
-
-    def set_fs_size_bytes(self, rom_id: int, size: int | None) -> None:
-        """Write the server-reported ROM size for *rom_id* — the download write-back (#1395).
-
-        A between-syncs freshness top-up. Unlike the pin columns above,
-        ``fs_size_bytes`` ALSO rides the sync upsert in :meth:`save`, so a later
-        re-sync re-writes the same authoritative server value — no conflict.
-        ``size`` is the byte count, or ``None`` for SQL NULL.
+        The next apply then re-touches everything — Force Full Sync's escape
+        hatch for Steam-side drift the record cannot see.
         """
         ...
 
@@ -384,38 +381,34 @@ class ArtworkSlotHandoverRepository(Protocol):
 class BiosFileRepository(Protocol):
     """Persistence seam for the ``BiosFile`` aggregate (downloaded BIOS records).
 
-    Identity is the composite ``(platform_slug, file_name)``.
+    Identity is the composite ``(platform_folder, file_name)``.
     """
 
-    def get(self, platform_slug: str, file_name: str) -> BiosFile | None:
-        """Return the BIOS record for the composite key, or ``None``. (no consumer today)"""
+    def get(self, platform_folder: str, file_name: str) -> BiosFile | None:
+        """Return the BIOS record for the composite key, or ``None``. (platform_refiling.py)"""
         ...
 
     def save(self, bios_file: BiosFile) -> None:
-        """Upsert *bios_file*. (firmware/downloads.py, the only writer of a download record)"""
+        """Upsert *bios_file*. (migration/service.py, platform_refiling.py)"""
         ...
 
-    def delete(self, platform_slug: str, file_name: str) -> None:
-        """Remove the BIOS record for the composite key. Idempotent. (firmware/deletion.py prune)"""
+    def delete(self, platform_folder: str, file_name: str) -> None:
+        """Remove the BIOS record for the composite key. Idempotent. (firmware/deletion.py, platform_refiling.py)"""
         ...
 
     def iter_all(self) -> Iterator[BiosFile]:
-        """Iterate every downloaded BIOS record. (migration/service.py sweep, firmware/status.py delete count)"""
-        ...
-
-    def iter_by_platform(self, platform_slug: str) -> Iterator[BiosFile]:
-        """Iterate BIOS records on *platform_slug*. (firmware/deletion.py delete platform BIOS)"""
+        """Iterate every downloaded BIOS record. (migration sweep, firmware status count and delete, refiling)"""
         ...
 
 
 class FirmwareCacheRepository(Protocol):
     """Persistence seam for the ``FirmwareCacheEntry`` aggregate (cached firmware listing).
 
-    Identity is the composite ``(platform_slug, name)``. The cache is refreshed
+    Identity is the composite ``(platform_folder, name)``. The cache is refreshed
     wholesale on a TTL, not mutated per row.
     """
 
-    def get(self, platform_slug: str, name: str) -> FirmwareCacheEntry | None:
+    def get(self, platform_folder: str, name: str) -> FirmwareCacheEntry | None:
         """Return the firmware entry for the composite key, or ``None``."""
         ...
 
@@ -439,10 +432,10 @@ class FirmwareCacheRepository(Protocol):
 class FirmwareStoreRepository(Protocol):
     """Persistence seam for the ``StoredFirmware`` aggregate (a file in Tender's firmware store).
 
-    Identity is the composite ``(platform_slug, file_name)``.
+    Identity is the composite ``(platform_folder, file_name)``.
     """
 
-    def get(self, platform_slug: str, file_name: str) -> StoredFirmware | None:
+    def get(self, platform_folder: str, file_name: str) -> StoredFirmware | None:
         """Return the store file for the composite key, or ``None``."""
         ...
 
@@ -450,7 +443,7 @@ class FirmwareStoreRepository(Protocol):
         """Upsert *stored*. (firmware/store.py, after a download or a takeover)"""
         ...
 
-    def delete(self, platform_slug: str, file_name: str) -> None:
+    def delete(self, platform_folder: str, file_name: str) -> None:
         """Remove the store file's record for the composite key. Idempotent."""
         ...
 
@@ -494,11 +487,11 @@ class SyncRunRepository(Protocol):
         ...
 
     def save(self, run: SyncRun) -> None:
-        """Upsert *run*. (library/reporter.py create at start, update at terminal)"""
+        """Upsert *run*. (library/sync_run_recorder.py create at start, update at terminal)"""
         ...
 
     def get_latest_completed(self) -> SyncRun | None:
-        """Return the newest run with status ``completed``, or ``None``. (library/reporter.py last_sync read)"""
+        """Return the newest run with status ``completed``, or ``None``. (library/views.py last_sync read)"""
         ...
 
     def get_latest_terminal(self) -> SyncRun | None:
@@ -507,7 +500,7 @@ class SyncRunRepository(Protocol):
         Terminal = ``completed`` / ``cancelled`` / ``paused`` / ``interrupted`` /
         ``errored``, ordered by ``finished_at``. Backs the "Last sync" last-attempt hint: when
         the newest terminal run did NOT complete, it is surfaced so a cancelled,
-        interrupted, or crash-resumed run reads as an attempt instead of "Never". (library/reporter.py)
+        interrupted, or crash-resumed run reads as an attempt instead of "Never". (library/views.py)
         """
         ...
 
@@ -520,11 +513,11 @@ class SyncRunRepository(Protocol):
 
         Any status includes ``running``, so a run in flight is in the list.
         *limit* is non-negative — the caller passes
-        ``services.library.reporter.SYNC_RUN_HISTORY_LIMIT`` — because the two
+        ``services.library.views.SYNC_RUN_HISTORY_LIMIT`` — because the two
         implementations disagree below zero: SQLite reads ``LIMIT -1`` as every
         row, while the in-memory fake sorts newest first, so its slice drops
         the oldest one.
-        (library/reporter.py run-history read)
+        (library/views.py run-history read)
         """
         ...
 
@@ -532,34 +525,34 @@ class SyncRunRepository(Protocol):
 class PlatformSyncStateRepository(Protocol):
     """Persistence seam for the ``PlatformSyncState`` aggregate (per-platform completion stamp).
 
-    Identity is the ``platform_slug``. Backs the incremental-skip gate's honoring
-    of durable per-platform progress a cancelled/crashed run leaves behind
-    (ADR-0023).
+    Identity is the ``platform_folder``, the platform's ``fs_slug``.
+    Backs the incremental-skip gate's honoring of durable
+    per-platform progress a cancelled/crashed run leaves behind (ADR-0023).
     """
 
-    def get(self, platform_slug: str) -> PlatformSyncState | None:
-        """Return the completion stamp for *platform_slug*, or ``None``. (library/fetcher.py skip gate)"""
+    def get(self, platform_folder: str) -> PlatformSyncState | None:
+        """Return the completion stamp for *platform_folder*, or ``None``. (library/fetcher.py skip gate)"""
         ...
 
     def save(self, state: PlatformSyncState) -> None:
         """Upsert the completion stamp. (library/reporter.py final-chunk commit)"""
         ...
 
-    def delete(self, platform_slug: str) -> None:
-        """Drop *platform_slug*'s stamp so that one platform full-fetches next run.
+    def delete(self, platform_folder: str) -> None:
+        """Drop *platform_folder*'s stamp so that one platform full-fetches next run.
 
         A no-op when no stamp exists. Called at a platform unit's apply start
-        (library/sync_orchestrator.py) so an interrupted re-apply leaves no stale
+        (library/unit_apply.py) so an interrupted re-apply leaves no stale
         stamp (ADR-0023).
         """
         ...
 
-    def revoke_skip(self, platform_slug: str) -> None:
-        """Keep *platform_slug*'s stamp but take away its skip authority.
+    def revoke_skip(self, platform_folder: str) -> None:
+        """Keep *platform_folder*'s stamp but take away its skip authority.
 
-        A no-op when no stamp exists; the next ``save`` for the slug clears it.
+        A no-op when no stamp exists; the next ``save`` for the ``fs_slug`` clears it.
         Called by the end-of-run stale removal on a platform the run did not
-        process (library/reporter.py) and by the local destructive flows
+        process (library/run_finalizer.py) and by the local destructive flows
         (services/shortcut_removal.py). ``get`` still returns the stamp, flagged
         ``skip_revoked``, so removed-game discovery keeps its fetch generation.
         """
@@ -571,10 +564,10 @@ class PlatformSyncStateRepository(Protocol):
         One of the two skip authorities the panel's resume offer reads: a
         surviving stamp means the next run passes over that whole platform at
         fetch time, so there is something to resume even when no individual game
-        carries a recorded launch command (a row predating migration 015). A
+        is recorded as applied (``roms.shortcut_applied``). A
         revoked stamp does not count, since the next run full-fetches that
         platform. The run history cannot answer this — Force Full Sync preserves it
-        while clearing every stamp (#1789). (library/reporter.py)
+        while clearing every stamp (#1789). (library/views.py)
         """
         ...
 
@@ -613,7 +606,7 @@ class CollectionSyncStateRepository(Protocol):
         the only way to find the stamps. Called in the write UoW that removes,
         unbinds or deletes those ROMs: the local destructive flows
         (services/shortcut_removal.py), the end-of-run stale removal
-        (library/reporter.py) and removed-game cleanup's row delete
+        (library/run_finalizer.py) and removed-game cleanup's row delete
         (prune/registry.py). There is no single-stamp delete: one would let a
         caller drop one stamp and leave another holding the same ROM.
         """
@@ -629,7 +622,7 @@ class CollectionSyncStateRepository(Protocol):
         The collection sibling of ``PlatformSyncStateRepository.has_any`` and read
         with it: a collection unit is part of a sync's enabled scope exactly as a
         platform unit is, so its surviving stamp answers the resume offer the same
-        way (#1789). (library/reporter.py)
+        way (#1789). (library/views.py)
         """
         ...
 

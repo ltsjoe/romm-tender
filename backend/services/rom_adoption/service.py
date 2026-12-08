@@ -27,6 +27,8 @@ from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from domain.emulator_sources import RETRODECK
+from domain.game_files import download_size_bytes
+from domain.platform_system import PlatformKeys
 from domain.refusal import DomainRefused
 from domain.retrodeck_folders import GAME_DOWNLOAD, FolderRefused, folder_of
 from domain.rom_adoption import (
@@ -48,12 +50,12 @@ from domain.rom_adoption import (
 from domain.rom_candidates import DIR, FILE
 from domain.rom_files import (
     detect_launch_file,
-    is_multi_file_download,
     resolve_extract_dir_name,
     resolve_local_file_name,
     synthetic_rom_name,
 )
-from domain.served_shape import replace_covers, served_shapes, unpacked_manifest
+from domain.rom_install import InstallOrigin
+from domain.served_shape import fetches_one_zip, replace_covers, served_shapes, unpacked_manifest
 from lib.background_tasks import BackgroundTasks
 from lib.errors import Refused, RommApiError, classify_error, romm_error_log_level
 from lib.path_safety import PathTraversalError, coerce_safe_component, is_inside_folder, safe_join
@@ -66,6 +68,7 @@ if TYPE_CHECKING:
     import logging
     from collections.abc import Callable
 
+    from domain.platform_system import SystemPair
     from domain.rom_candidates import Kind
     from services.protocols import (
         ActiveCoreReader,
@@ -312,7 +315,7 @@ class RomAdoptionService:
                     size_bytes=existing["size_bytes"],
                     modified_at=existing["modified_at"],
                     incoming_name=os.path.basename(path),
-                    incoming_size=rom_detail.get("fs_size_bytes", 0),
+                    incoming_size=download_size_bytes(rom_detail),
                     served_dir=path == folder_path or FILE not in served_shapes(rom_detail),
                 )
         for path, existing in occupied:
@@ -326,7 +329,7 @@ class RomAdoptionService:
 
     # ── Candidate search ────────────────────────────────────────────
 
-    def has_adoption_candidate(self, platform_slug: str, fs_name: str) -> bool:
+    def has_adoption_candidate(self, keys: PlatformKeys, fs_name: str) -> bool:
         """Whether this platform folder holds an entry that could be this ROM.
 
         The game-detail read's half of the search: enough to label the button, not
@@ -348,9 +351,9 @@ class RomAdoptionService:
         that could not run must never make a game look uninstallable.
         """
         try:
-            return bool(self._search.name_matches(platform_slug, fs_name))
+            return bool(self._search.name_matches(keys, fs_name))
         except Exception as e:
-            self._logger.warning(f"Adoption candidate probe failed for {platform_slug}/{fs_name}: {e}")
+            self._logger.warning(f"Adoption candidate probe failed for {keys.kept_as}/{fs_name}: {e}")
             return False
 
     def _is_own_install(self, rom_detail: dict[str, Any], checked_path: str) -> bool:
@@ -390,9 +393,10 @@ class RomAdoptionService:
         :meth:`_remove_under_roms` directly: a candidate under a different name is
         never the thing ``os.replace`` swaps, so leaving it would leave it.
         """
-        system = self._download_system(rom_detail)
-        if isinstance(system, FolderRefused):
-            raise system
+        answer = self._download_system(rom_detail)
+        if isinstance(answer, FolderRefused):
+            raise answer
+        _, system = answer
         if not is_dir and own_file_path:
             if not is_inside_folder(checked_path, self._rom_folder(system)):
                 raise Refused("unsafe_replace_target", _UNSAFE_REPLACE_MESSAGE)
@@ -517,18 +521,12 @@ class RomAdoptionService:
     ) -> dict[str, Any] | AdoptionIncomplete:
         """Adopt content already on disk for the ``adopt_existing_rom`` endpoint.
 
-        :meth:`_adopt_existing_rom` under the endpoint's conflict rules. Only a
-        bound ROM's adoption carries an ``adopt_existing_rom`` lease in
-        ``prune_lease_token``: the lease covers the frontend's write of the
-        launch command onto the shortcut, and an unbound ROM has no shortcut to
-        write to, so its lease would hold off every cleanup until it expired. A
-        download's ``download_complete`` is leased on the same condition.
+        :meth:`_adopt_existing_rom` under the endpoint's conflict rules. It
+        touches no shortcut: the shortcut's launch options are its appId, and the
+        next start asks with the adopted install.
         """
         async with self._rules.hold("adopt_existing_rom", update=True, migration=True, prune=True):
-            result = await self._adopt_existing_rom(rom_id, candidate_path, collision_choice)
-            if isinstance(result, dict) and result["app_id"] is not None:
-                result["prune_lease_token"] = await self._rules.acquire_lease("adopt_existing_rom")
-            return result
+            return await self._adopt_existing_rom(rom_id, candidate_path, collision_choice)
 
     async def _adopt_existing_rom(
         self, rom_id, candidate_path, collision_choice
@@ -539,9 +537,9 @@ class RomAdoptionService:
         path — the case the occupied-target dialog opens on — and names an entry
         elsewhere in the platform directory when the user picked one the search
         offered. A candidate is **renamed into place**, saves and savestates with
-        it, so an adopted install is what ADR-0028 says it is: indistinguishable
-        from a downloaded one. *collision_choice* answers the second dialog, and
-        is empty until that dialog has been shown.
+        it, so an adopted install is named as a downloaded one would be
+        (ADR-0028). *collision_choice* answers the second dialog, and is empty
+        until that dialog has been shown.
 
         Nothing is downloaded or generated. Every path is re-validated
         immediately before it is used, so content that vanished between the
@@ -682,28 +680,17 @@ class RomAdoptionService:
             file_path=file_path,
             rom_dir=rom_dir,
             system=target.system,
+            origin=InstallOrigin.RECOGNISED,
             cleanup=lambda: None,
         )
         if error is not None or recorded is None:
             raise Refused("invalid_install", error or "Could not record the install")
-        app_id, launch_options = self._install_recorder.do_resolve_launch_bake(rom_id, rom_detail, recorded)
-        # Record the freshly baked command as this ROM's applied state (the value
-        # the frontend writes onto the shortcut on this result), so the next sync
-        # skips the now-correct shortcut instead of re-touching it (delta apply,
-        # #1383). Only when the ROM has a bound shortcut — an unbound ROM has none
-        # to record, and the next sync creates + records it. Third of the six
-        # writer sites, immediately after download-complete: the same moment in
-        # the flow, because an adopted install is an install (ADR-0028).
-        if app_id is not None:
-            self._install_recorder.do_record_applied_launch_options(rom_id, launch_options)
         self._logger.info(f"Adopted existing content for rom {rom_id}: {recorded}")
         return {
             "success": True,
             "message": "Using the files already on this device",
             "file_path": recorded,
             "rom_dir": rom_dir,
-            "app_id": app_id,
-            "launch_options": launch_options,
         }
 
     def _adopted_launch_file(self, target: _Target) -> str:
@@ -712,8 +699,7 @@ class RomAdoptionService:
         No ``.m3u`` is generated and nothing is renamed: the directory is
         recorded as it stands, so the ES-DE collapse a downloaded ROM gets does
         not apply here. Falls back to the directory itself when it holds no
-        files, which the recorder's launchable check then reads as a folder-boot
-        or unlaunchable target.
+        files.
         """
         files = self._download_file_store.scan_files_with_sizes(target.path)
         detected = detect_launch_file(files, self._m3u_support(target.system))
@@ -776,7 +762,7 @@ class RomAdoptionService:
         if self._download_file_store.describe_path(target.path) is None:
             return {"status": "missing", "message": "There is nothing at this game's location", "differences": []}
         manifest = server_manifest(rom_detail)
-        if target.is_multi and not is_multi_file_download(rom_detail):
+        if target.is_multi and fetches_one_zip(rom_detail):
             manifest = unpacked_manifest(manifest)
             if not manifest:
                 return {"status": "unverifiable", "message": _NO_MEMBERS_MESSAGE, "differences": []}
@@ -977,10 +963,11 @@ class RomAdoptionService:
         rom_detail = self._romm_api.get_rom(rom_id)
         return rom_detail, self._resolve_target(rom_detail, candidate_path)
 
-    def _download_system(self, rom_detail: dict[str, Any]) -> str | FolderRefused:
-        """The system a download of this ROM lands under in RetroDECK, or the download's refusal where it has none."""
-        platform = self._platform_systems.platform_system(rom_detail.get("platform_slug", ""), source=RETRODECK)
-        return platform.taken or platform.refusal(GAME_DOWNLOAD)
+    def _download_system(self, rom_detail: dict[str, Any]) -> tuple[str | SystemPair, str] | FolderRefused:
+        """The system a download of this ROM lands under in RetroDECK, as its platform's answer names it and as the
+        install record keeps it — or the download's refusal where it has not one."""
+        keys = PlatformKeys.of_detail(rom_detail)
+        return self._platform_systems.platform_system(keys, source=RETRODECK).download_system(GAME_DOWNLOAD)
 
     def _resolve_target(self, rom_detail: dict[str, Any], candidate_path=None) -> _Target | FolderRefused:
         """Resolve the path this ROM's content occupies, or why RetroDECK names no folder for it.
@@ -996,10 +983,11 @@ class RomAdoptionService:
         user picked an entry, else whatever sits at the zip's own path, else at
         the folder's. Nothing at either is the file.
         """
-        system = self._download_system(rom_detail)
-        if isinstance(system, FolderRefused):
-            return system
-        folder = self._retrodeck_folders.download_folder(system)
+        answer = self._download_system(rom_detail)
+        if isinstance(answer, FolderRefused):
+            return answer
+        named, system = answer
+        folder = self._retrodeck_folders.download_folder(named)
         if isinstance(folder, FolderRefused):
             return folder
         roms_dir = folder

@@ -7,8 +7,16 @@ import {
 } from "./sectionRefresh";
 import * as backend from "../api/backend";
 import { _resetSharedReadsForTests } from "../api/sharedReads";
-import { libretroEmu } from "../test-utils/coreFixtures";
-import type { AnsweringSource, EmulatorDataReason, EmulatorOption, PlatformSystemAnswer } from "../types";
+import { coreInfo, libretroEmu } from "../test-utils/coreFixtures";
+import type {
+  AnsweringSource,
+  EmulatorDataReason,
+  EmulatorOption,
+  EmulatorStart,
+  PlatformSystemAnswer,
+  UnlistedSystem,
+  VanishedPick,
+} from "../types";
 
 interface BiosState {
   biosNeeded: boolean;
@@ -23,10 +31,13 @@ interface CoreState {
   emulators: EmulatorOption[];
   emulatorDataAvailable: boolean;
   emulatorDataReason: EmulatorDataReason | null;
+  emulatorDataSystem: UnlistedSystem | null;
   emulatorSource: AnsweringSource | null;
   emulatorPlatformSystem: PlatformSystemAnswer | null;
   platformCoreLabel: string | null;
   hasGameOverride: boolean;
+  emulatorStart: EmulatorStart | null;
+  vanishedPick: VanishedPick | null;
   unrelated: string;
 }
 
@@ -201,20 +212,23 @@ describe("refreshCoreInfoInBackground", () => {
   beforeEach(() => vi.restoreAllMocks());
 
   it("keys on rom_id and flows a non-default per-game core back (gold icon, #945)", async () => {
-    vi.mocked(backend.getPlatformCoreInfo).mockResolvedValueOnce({
-      active_core: "parallel_n64_libretro.so",
-      active_core_label: "ParaLLEl N64",
-      platform_core_label: null,
-      has_game_override: false,
-      emulator_data_available: true,
-      emulator_data_reason: null,
-      emulator_source: { kind: "retrodeck", starts_games: true },
-      platform_system: null,
-      emulators: [
-        libretroEmu("mupen64plus_next_libretro.so", "Mupen64Plus-Next", true),
-        libretroEmu("parallel_n64_libretro.so", "ParaLLEl N64"),
-      ],
-    });
+    vi.mocked(backend.getPlatformCoreInfo).mockResolvedValueOnce(
+      coreInfo({
+        active_core: "parallel_n64_libretro.so",
+        active_core_label: "ParaLLEl N64",
+        platform_core_label: null,
+        has_game_override: false,
+        emulator_data_available: true,
+        emulator_data_reason: null,
+        emulator_data_system: null,
+        emulator_source: { kind: "retrodeck", starts_games: true },
+        platform_system: null,
+        emulators: [
+          libretroEmu("mupen64plus_next_libretro.so", "Mupen64Plus-Next", true),
+          libretroEmu("parallel_n64_libretro.so", "ParaLLEl N64"),
+        ],
+      }),
+    );
 
     const setter = vi.fn<(updater: (prev: CoreState) => CoreState) => void>();
     refreshCoreInfoInBackground(404, () => false, setter as unknown as Dispatch<SetStateAction<CoreState>>);
@@ -230,10 +244,13 @@ describe("refreshCoreInfoInBackground", () => {
       emulators: [],
       emulatorDataAvailable: true,
       emulatorDataReason: null,
+      emulatorDataSystem: null,
       emulatorSource: { kind: "retrodeck", starts_games: true },
       emulatorPlatformSystem: null,
       platformCoreLabel: null,
       hasGameOverride: false,
+      emulatorStart: null,
+      vanishedPick: null,
       unrelated: "keep",
     });
     expect(next.activeCoreLabel).toBe("ParaLLEl N64");
@@ -244,17 +261,20 @@ describe("refreshCoreInfoInBackground", () => {
   });
 
   it("skips the setter when cancelled at call time", async () => {
-    vi.mocked(backend.getPlatformCoreInfo).mockResolvedValueOnce({
-      active_core: null,
-      active_core_label: null,
-      platform_core_label: null,
-      has_game_override: false,
-      emulator_data_available: true,
-      emulator_data_reason: null,
-      emulator_source: { kind: "retrodeck", starts_games: true },
-      platform_system: null,
-      emulators: [],
-    });
+    vi.mocked(backend.getPlatformCoreInfo).mockResolvedValueOnce(
+      coreInfo({
+        active_core: null,
+        active_core_label: null,
+        platform_core_label: null,
+        has_game_override: false,
+        emulator_data_available: true,
+        emulator_data_reason: null,
+        emulator_data_system: null,
+        emulator_source: { kind: "retrodeck", starts_games: true },
+        platform_system: null,
+        emulators: [],
+      }),
+    );
     const setter = vi.fn();
     refreshCoreInfoInBackground(404, () => true, setter);
     await flushMicrotasks();
@@ -272,17 +292,20 @@ describe("refreshCoreInfoInBackground", () => {
     refreshCoreInfoInBackground(404, () => cancelled, setter);
 
     cancelled = true;
-    d.resolve({
-      active_core: null,
-      active_core_label: null,
-      platform_core_label: null,
-      has_game_override: false,
-      emulator_data_available: true,
-      emulator_data_reason: null,
-      emulator_source: { kind: "retrodeck", starts_games: true },
-      platform_system: null,
-      emulators: [],
-    });
+    d.resolve(
+      coreInfo({
+        active_core: null,
+        active_core_label: null,
+        platform_core_label: null,
+        has_game_override: false,
+        emulator_data_available: true,
+        emulator_data_reason: null,
+        emulator_data_system: null,
+        emulator_source: { kind: "retrodeck", starts_games: true },
+        platform_system: null,
+        emulators: [],
+      }),
+    );
     await flushMicrotasks();
 
     expect(setter).not.toHaveBeenCalled();
@@ -300,6 +323,31 @@ describe("refreshCoreInfoInBackground", () => {
     expect(vi.mocked(backend.debugLog)).toHaveBeenCalledWith(
       expect.stringContaining("Background core info fetch error"),
     );
+  });
+});
+
+describe("refreshCoreInfoInBackground — a failed check (#2195 D32)", () => {
+  beforeEach(() => vi.restoreAllMocks());
+
+  it("tells the caller what went wrong where the read fails", async () => {
+    const error = new Error("network");
+    vi.mocked(backend.getPlatformCoreInfo).mockRejectedValueOnce(error);
+    vi.mocked(backend.debugLog).mockResolvedValue(undefined);
+    const onFailure = vi.fn();
+    refreshCoreInfoInBackground(404, () => false, vi.fn(), onFailure);
+    await flushMicrotasks();
+
+    expect(onFailure).toHaveBeenCalledWith(error);
+  });
+
+  it("tells a cancelled caller nothing", async () => {
+    vi.mocked(backend.getPlatformCoreInfo).mockRejectedValueOnce(new Error("network"));
+    vi.mocked(backend.debugLog).mockResolvedValue(undefined);
+    const onFailure = vi.fn();
+    refreshCoreInfoInBackground(404, () => true, vi.fn(), onFailure);
+    await flushMicrotasks();
+
+    expect(onFailure).not.toHaveBeenCalled();
   });
 });
 

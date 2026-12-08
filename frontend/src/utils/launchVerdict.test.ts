@@ -2,7 +2,6 @@ import { describe, it, expect, vi, beforeEach, type Mock } from "vitest";
 import { toaster } from "../api/host";
 import * as launchGate from "./launchGate";
 import { actOnGateVerdict, runGateLoop, type LaunchPrompts } from "./launchVerdict";
-import { NO_LAUNCH_TARGET_TOAST_BODY } from "./launchTarget";
 import { startingSourceOffSentence } from "./emulatorSourceWording";
 import type { GateVerdict, LaunchGateOps } from "./launchGate";
 import type { SyncConflict } from "../types";
@@ -98,13 +97,6 @@ describe("actOnGateVerdict", () => {
     expect(toaster.toast).not.toHaveBeenCalled();
   });
 
-  it("a missing launch target is toasted, then declined", async () => {
-    const verdict: GateVerdict = { decision: "block", reason: "no_launch_target" };
-    expect(await actOnGateVerdict(verdict, ROM_ID, hooks)).toBe("done");
-    expectOnly(hooks, ["onDeclined"]);
-    expect(toaster.toast).toHaveBeenCalledWith(expect.objectContaining({ body: NO_LAUNCH_TARGET_TOAST_BODY }));
-  });
-
   it("a switched-off source is toasted by its kind, then declined", async () => {
     const verdict: GateVerdict = { decision: "block", reason: "source_switched_off", source: "retrodeck" };
     expect(await actOnGateVerdict(verdict, ROM_ID, hooks)).toBe("done");
@@ -172,16 +164,26 @@ describe("actOnGateVerdict", () => {
     expect(await actOnGateVerdict({ decision: "sync_failed", message: "Server said no" }, ROM_ID, hooks)).toBe("done");
     expect(hooks.prompts.confirmFallbackLaunch).toHaveBeenCalledWith("Server said no");
     expectOnly(hooks, ["launch"]);
-    expect(hooks.launch).toHaveBeenCalledWith({ skipReconfirm: false });
+    expect(hooks.launch).toHaveBeenCalledWith();
   });
 
-  it("sync failed with no answer: a yes launches without the re-confirm", async () => {
+  it("sync failed with no answer: a yes launches the same way, the start prepared like any other", async () => {
     hooks.prompts.confirmFallbackLaunch.mockResolvedValue(true);
     const verdict = { decision: "sync_failed", message: "Couldn't check your saves in time", noAnswer: true } as const;
     expect(await actOnGateVerdict(verdict, ROM_ID, hooks)).toBe("done");
     expectOnly(hooks, ["launch"]);
-    expect(hooks.launch).toHaveBeenCalledWith({ skipReconfirm: true });
+    expect(hooks.launch).toHaveBeenCalledWith();
   });
+
+  it.each([false, true])(
+    "play anyway launches the same way whether Tender answered or not (no answer: %s)",
+    async (noAnswer) => {
+      expect(await actOnGateVerdict({ decision: "play_anyway", noAnswer }, ROM_ID, hooks)).toBe("done");
+      expectOnly(hooks, ["launch"]);
+      expect(hooks.launch).toHaveBeenCalledWith();
+      expect(hooks.prompts.confirmFallbackLaunch).not.toHaveBeenCalled();
+    },
+  );
 
   it("sync failed: a no is a decline", async () => {
     hooks.prompts.confirmFallbackLaunch.mockResolvedValue(false);

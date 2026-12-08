@@ -1,19 +1,19 @@
 # Frontend dev loop
 
 Iterate on the panel from Desktop Mode on the Steam Deck: edit code next to one of Steam's windows — windowed Big
-Picture or the desktop client — with the backend running beside it. Nothing is deployed anywhere and no plugin loader is
-involved.
+Picture or the desktop client — with the backend running beside it. The tasks below run the panel and the backend
+straight from your checkout, with no install and no plugin loader involved.
 
 ## The loop
 
 ```bash
-mise run dev                           # build, restart Steam into the remembered window, run the backend
-mise run dev:bpm [display]             # the same into windowed Big Picture on <display>, and remember that
-mise run dev:desktop [display]         # the same into the desktop client on <display>, and remember that
-mise run dev:backend                   # build and run the backend against the Steam already running
-mise run dev:frontend [display]        # build and restart Steam; the running backend loads the panel
-mise run dev:bpm-reset [display]       # second terminal, wrong display: only the restart, into Big Picture
-mise run dev:desktop-reset [display]   # ...or into the desktop client
+mise run dev [--surface]                      # build, restart Steam into the remembered window, run the backend
+mise run dev:bpm [display] [--surface]        # the same into windowed Big Picture on <display>, and remember that
+mise run dev:desktop [display] [--surface]    # the same into the desktop client on <display>, and remember that
+mise run dev:backend [--surface]              # build and run the backend against the Steam already running
+mise run dev:frontend [display] [--surface]   # build and restart Steam; the running backend loads the panel
+mise run dev:bpm-reset [display]              # second terminal, wrong display: only the restart, into Big Picture
+mise run dev:desktop-reset [display]          # ...or into the desktop client
 ```
 
 `mise run dev` is the everyday command. It builds the three bundles, restarts Steam into the window and display you last
@@ -31,6 +31,9 @@ builds and runs the backend against the Steam that is already there and restarts
 reset, or beside a Steam that is up and carrying no panel. `dev:frontend` is the mirror: it builds and restarts Steam,
 and leaves the backend you already have running alone, so the rebuilt panel reaches a fresh context without a sync in
 flight being killed to get it there.
+
+`--surface`, on any of the five tasks that build, builds the desktop surface into the panel —
+[Desktop surface dev loop](#desktop-surface-dev-loop-dev-build-only).
 
 `dev:backend` is the wrong task beside a panel that is already loaded: the injector refuses a context that carries its
 marker, and the panel already in that context cannot reach the new backend, because every backend process mints its own
@@ -109,10 +112,11 @@ A frontend change and a backend change are therefore the same step: Ctrl-C, and 
 ## Why the window is remembered rather than read
 
 Steam does not come back in the window it was shut down from: a plain start after a shutdown opens the desktop client,
-even when windowed Big Picture was open before. So the restart has to be told which window to open, and asking the
-running Steam does not answer it — `SteamUIStore.m_mainInstanceUIMode` describes Steam's main instance, not the window
-on screen, and reads as the desktop client while a windowed Big Picture is open; which display a window sits on is
-KWin's to know, not Steam's. Remembering the last explicit choice needs no detection and comes out the same every time.
+even when windowed Big Picture was open before. So the restart has to be told which window to open, and the running
+Steam cannot answer all of it: which display a window sits on is KWin's to know, not Steam's. What Steam's main-UI mode
+reads in each of its windows is recorded in
+[Which window is Steam's main UI](../architecture/desktop-dom-architecture.md#which-window-is-steams-main-ui).
+Remembering the last explicit choice needs no detection and comes out the same every time.
 
 The memory is one plain-text file per machine, `${XDG_STATE_HOME:-~/.local/state}/tender-dev/steam-window`:
 
@@ -369,24 +373,319 @@ Validate a panel at 1.5 (the device) and at 2.4 (the worst case) before calling 
 ## Desktop surface dev loop (dev build only)
 
 The desktop surface (`frontend/src/desktop/`) adapts Steam's game page for a RomM shortcut in the desktop client's
-library window. No shipped bundle carries it, and neither does anything the loop above builds: `mise run dev` and its
-siblings build with `build:dev`, which leaves it out. It reaches Steam only through its own build
-([the desktop dev build](../architecture/frontend-bundles.md#the-desktop-dev-build-dev-build-only)), so the loop is the
-one above with that build put in place of theirs:
+library window. No shipped bundle carries it, and `build:dev`, which the tasks above build by default, leaves it out. It
+reaches Steam only through its own build
+([the desktop dev build](../architecture/frontend-bundles.md#the-desktop-dev-build-dev-build-only)), which every task
+above that builds runs in place of `build:dev` when given `--surface`. So the loop is one command:
 
-1. **Run a backend**: `mise run dev:desktop` starts one with Steam in the desktop client. `mise run dev`, `dev:bpm` and
-   `dev:backend` start one too; `dev:frontend` and the two resets do not.
-2. **Build the desktop dev bundle** over what that task built:
+```bash
+mise run dev:desktop [display] --surface
+```
 
-   ```bash
-   pnpm -C frontend build:desktop
-   ```
+It builds the desktop dev bundle, restarts Steam into the desktop client and runs the backend, which loads it. The flag
+is not remembered: **a task that builds, run without `--surface`, puts `build:dev`'s bundle back**, and with it Steam's
+own game page. The two resets build nothing, so they leave whichever bundle is in `dist/`.
 
-3. **Restart Steam into it** with `mise run dev:desktop-reset`. It builds nothing, so the running backend loads the
-   bundle step 2 left in `dist/`; a task that builds would replace it with `build:dev`'s.
-4. **Inspect it**: open a RomM shortcut in the desktop client's library, and select the desktop client window's target
-   in DevTools (below). What the watcher found and what failed is in the backend's log, on the lines starting
-   `desktop:`: its failures at any log level, the rest only with Tender's log level at Info or Debug.
+To inspect it, open a RomM shortcut in the desktop client's library, and select the desktop client window's target in
+DevTools (below). What the watcher found and what failed is in the backend's log, on the lines starting `desktop:`: its
+failures at any log level, the rest only with Tender's log level at Info or Debug.
+
+## A remote target
+
+`setup:remote-target` prepares another machine than the one you write code on — a Steam Deck beside a build host, say —
+as a **target** with a name, for the dev tasks' `--target` ([below](#the-dev-tasks-on-a-target)) and the install test
+([`install --target`](#installing-the-release-on-a-target)). The target needs no checkout and no toolchain; it is
+prepared once, from the build host:
+
+```bash
+mise run setup:remote-target <name> <destination>           # log in, install, and record the target here
+mise run setup:remote-target <name> <destination> --print   # print a script to run on the target instead
+```
+
+`<destination>` is anything your own `ssh` reaches: `deck@192.168.1.20`, or an alias from your `~/.ssh/config`, which
+the setup reads with `ssh -G` and never writes. `<name>` is yours to choose — letters, digits, `.`, `_` and `-`.
+
+### What the setup does
+
+1. **It checks the login before it writes anything**, here or on the target. Where the build host already holds the dev
+   loop's key, it logs in with that key alone first, asking for no password and reading none of your SSH config. It logs
+   in through your own `ssh` instead — with whatever access that already has: a password, or a key from your agent or
+   your SSH config — when there is no key yet, when the target refuses the key, when the target takes the key but its
+   dispatcher runs no install (gone, or older than the setup request), and when a jump host on the way refuses the key's
+   login, since your own config may pass it.
+2. **It creates the build host's key for targets** if there is none: `~/.config/romm-tender-dev/id_ed25519`. One key
+   serves every target.
+3. **It records the target's host key** in the dev loop's own known-hosts file. At first contact `ssh` shows the
+   fingerprint and asks, as it always does — even for a machine your own `~/.ssh/known_hosts` already knows, because
+   that file is not the one the dev loop's entries name. The record is filed under the target's name
+   (`romm-tender-dev.<name>`) rather than its address, so a target at a new address keeps it. Your own login sees the
+   target by its address, and so do its prompts — `deck@192.168.1.20's password` — and a key already filed under the
+   name holds for it too.
+4. **It installs on the target**, under `~/.local/lib/romm-tender-dev/`: `current/` (the running tree), `incoming/` (the
+   copy the build host sends), and `dispatch.sh` beside them, where no copy reaches it. It rebuilds
+   `~/.ssh/authorized_keys` with one line for the key, a comment above it naming the build host and the time, and every
+   other line as it was; a rebuilt file that came out short, or without the new line last, is not put in place. A
+   symlinked `authorized_keys` is written through: the file it names is replaced, and the link stays; a link into a
+   place that cannot be written stops the setup with the line to add there through whatever manages it. The install is
+   the script `scripts/dev_target_install.sh`, sent with its values filled in.
+5. **It writes the target into the dev loop's own SSH config**, `~/.config/romm-tender-dev/ssh_config`: the address,
+   port, user and jump host or proxy command the destination resolved to, the dev loop's key and nothing else, and its
+   known-hosts file. Your `~/.ssh/config` serves only the setup's `ssh -G` and its login through your own `ssh`; the
+   entry is written to be read with this file alone, and so with the restricted key alone. A jump host is written out as
+   `user@address:port`, since an alias from your config means nothing in this one; a proxy command goes in as `ssh -G`
+   prints it.
+6. **It checks that the dev loop can reach the target** with that file alone: one more login, through the entry just
+   written and the dev loop's key, which sends an empty setup request. Its leg to the target runs in batch mode and asks
+   for nothing, the target's host key being recorded by then; a jump host's leg reads that file too, but no entry the
+   setup writes names it, and the batch mode given on the command line reaches only the target's leg, so it may still
+   ask, about its host key among others. Only when the login gets in does the setup end as done. Otherwise the target is
+   set up all the same, and so is its entry, but the setup ends saying the dev loop cannot reach it with its own config,
+   with what `ssh` said and that the dev loop's config carries none of yours — a jump host your own config lets past,
+   with settings of its own there, is the likely case.
+
+Run again, it changes what changed: one key, one `authorized_keys` line and one config entry, however often it runs.
+That is also how a target is repaired. While the build host's address is the one the line names, the repair needs no
+password: the dev loop's key logs in, and the dispatcher's setup request runs the same install. After the build host's
+address changed, the target refuses the key, and the repair needs a login of your own — or, on a target without one,
+`--print`.
+
+### What the key may do on the target
+
+The `authorized_keys` line restricts the key three ways:
+
+- **`from=`** — to the build host's address **as the target sees it**: the one `$SSH_CLIENT` shows in the setup login,
+  which behind a jump host is the jump host's. This is the bound that holds: the key may copy a tree in and run a script
+  out of it, so a copy of the key used from anywhere else would run code on the target. When the build host's address
+  changes, the target refuses the key — run the setup again.
+- **`command=`** — to the dispatcher, which runs instead of whatever the key asks for and decides from that request
+  alone. It lets four kinds through: the setup's install script; `rsync` receiving into `incoming/` and nowhere else;
+  the incoming copy's `scripts/dev_target.sh`; and reads of the backend's log — once, or followed — and of its database.
+  Everything else, a login among it, is refused; the exact requests are in the header of `scripts/dev_dispatch.sh`. The
+  setup request puts the dispatcher itself within the key's reach, which grants nothing the key lacks: `dev_target.sh`
+  already runs whatever tree the key copied in, so `from=` is the bound either way.
+- **`restrict`** — no terminal, no forwarding of any kind.
+
+### A target you cannot log into yet: `--print`
+
+A target with no password login and no key of yours on it cannot be logged into, so `--print` contacts nothing and
+prints a script instead:
+
+```bash
+mise run setup:remote-target deck deck@192.168.1.20 --print > setup-deck.sh
+```
+
+Copy it to the target by any means and run it there with `sh setup-deck.sh`. It does the same install, and shows the
+target's host key fingerprints. By default it restricts the key to the address the build host sends from towards the
+target (`ip route get`), written into the script, and the script says which before it writes anything; if the target
+sees the build host at another address — through NAT, say — give that one instead: `sh setup-deck.sh 10.8.0.6`. Then run
+the setup on the build host again, without `--print`: it logs in with the key, `ssh` shows the fingerprint for you to
+compare with the script's, and the setup installs through the key once more, records the target and finishes. If the key
+is refused at that point, the message names the script's default address as the likely cause.
+
+`--print` refuses a destination behind a jump host or a proxy command: the target would see that hop's address, which
+the build host cannot know.
+
+### When the setup refuses
+
+Four ways the login can fail end the setup with what to do next, and **nothing changed, here or on the target**:
+
+| `ssh` reports                   | What to do                                                                                   |
+| ------------------------------- | -------------------------------------------------------------------------------------------- |
+| a name it cannot resolve        | give the target's address, or a name the network resolves                                    |
+| no SSH server answering         | check the address, and that the target runs an SSH server                                    |
+| no login accepted               | `--print`, as above — behind a jump host or proxy command, a login of yours on the target    |
+| a host key not the recorded one | another machine may answer at that address; if the target was reinstalled, remove its record |
+
+When `ssh` names a jump host on the way as the one that failed — a name this machine cannot resolve, a host key your own
+files record differently, a login it refused, no server answering — the message names the hop, and the setup leaves your
+files alone; where `ssh` names no host, the message names the target or the hop. A host key you decline, or one `ssh`
+cannot ask about without a terminal, ends the setup the same way. A login that runs no install at all ends it too, and
+there the message gives what `ssh` said; when the target took the dev loop's key and its forced command failed, the
+message says so as well.
+
+A failure once the install has started is the target's, not the login's. Where the install refuses to go on, the setup
+gives its reason and this machine is unchanged; running it again as it stands changes nothing, so the reason says what
+to do. The install refuses on three things:
+
+- no address it can restrict the key to;
+- a rebuilt `authorized_keys` that did not come out whole;
+- a symlinked `authorized_keys` that cannot be resolved, or that resolves into a place that cannot be written — the
+  message gives the line to add there through whatever manages it.
+
+Anything else that stops the install is no fault of its own: it builds its files first and moves them into place last,
+so the setup says it stopped part-way, this machine is unchanged, and running it again finishes it. A failure writing
+this machine's side after the target is set up is named with its file, and running the setup again finishes that too.
+
+A target whose address changed is set up again with the new one, and needs no password for it: the key still holds,
+because `from=` bounds the build host's address, not the target's.
+
+### The dev tasks on a target
+
+Every dev task but `dev:fake-github` takes `--target <name>`, a name `setup:remote-target` recorded. What is built is
+built here; Steam and the backend are the target's:
+
+```bash
+mise run dev --target <name> [--surface]                      # build here, restart Steam there, run the backend there
+mise run dev:bpm [display] --target <name> [--surface]        # ...into windowed Big Picture on the target's <display>
+mise run dev:desktop [display] --target <name> [--surface]    # ...into the desktop client
+mise run dev:backend --target <name> [--surface]              # build here, run the backend there, restart nothing
+mise run dev:frontend [display] --target <name> [--surface]   # build here, restart Steam there; its backend loads it
+mise run dev:bpm-reset [display] --target <name>              # only the restart, there
+mise run dev:desktop-reset [display] --target <name>
+mise run dev:ui-scale [mode] --target <name>                  # emulate Game Mode's metrics there
+mise run dev:ui-scale --stop --target <name>                  # stop one whose terminal is gone
+mise run dev:stop --target <name>                             # stop the backend there, or the installed service
+mise run dev:log --target <name> [--follow]                   # its backend.log, once or followed
+mise run dev:status --target <name>                           # who holds the lock there, and whether dev:ui-scale runs
+```
+
+Without `--target`, every task does what the sections above describe and nothing else. With it, the task hands over to
+`scripts/dev_target.py`, which works in this order:
+
+1. **It finds the target** in `~/.config/romm-tender-dev/ssh_config`, and refuses before anything else when there is no
+   such target.
+2. **It builds here**, for the five tasks that build: `build:dev`, or `build:desktop` with `--surface`, source maps
+   kept.
+3. **It copies the tree to the target's `incoming/`**, for every task but `dev:log`: the paths a release ships —
+   `SHIPPED` in `scripts/package.sh`, read from that list — plus `scripts/`, without this machine's compiled modules.
+   The copy is a mirror that `rsync` keeps up to date, so only what changed travels. It lands beside the running tree,
+   `current/`, not over it, and a task that builds nothing leaves `current/` alone. A task that builds copies the tree
+   whole: a path that list names and the checkout lacks stops it before the copy, as it stops `scripts/package.sh`. The
+   others copy what there is, so a checkout never built can still stop or ask a target. The lock is asked only after the
+   build and the copy, by the copy's own scripts, so a refusal costs both; asking it earlier would have to go through
+   the previous copy's scripts, and a first run has none.
+4. **It runs the task on the target**, through `scripts/dev_target.sh` from that copy. The tasks that start a backend
+   ask the single-instance lock first and refuse as they do locally — `dev:frontend` the other way round, and stricter
+   than locally (below) — and only once the answer lets them on does the copy replace `current/`. A lock that cannot be
+   read refuses too, where locally the task carries on, and so does a `romm-tender-dev` unit that runs without holding
+   the lock: `dev:stop` stops it. Then Steam restarts through `scripts/dev_steam.sh`, as it does locally, and the
+   backend starts as the user unit `romm-tender-dev`, so it outlives the connection. It runs on the Python the installed
+   service runs on, read from that unit's `ExecStart` — `/usr/bin/python3` where no service is installed — and is
+   refused below 3.12. `TENDER_PYTHON` is not read there: a login over `ssh` carries none of the installer's
+   environment. The display a task names is one of the target's, and the
+   [remembered window](#why-the-window-is-remembered-rather-than-read) is the target's memory file.
+5. **It follows what it started** — the backend's log, or what `dev:ui-scale` prints (below).
+
+On the target everything runs in the user manager's environment: the units do by being units, and the steps between take
+the display and the session bus from it, since a login over `ssh` carries neither. It needs nothing beyond `/usr/bin`. A
+user manager that cannot be asked — no session of the user running there — stops the task before it starts anything or
+replaces the running tree; lost after a start, the message names what was started and how to stop it. One that names no
+display gets a warning: placing Steam's window and `dev:ui-scale` need one. The hints the scripts there give name the
+task to run here, with `--target <name>`.
+
+**The tasks that start a backend follow its `backend.log` until Ctrl-C.** The log shows from where it stood before the
+start, so a start that fails is seen: when the backend stops, the following ends and shows what the backend wrote to
+stderr since it started — an import that failed before the log was opened among it. **Ctrl-C ends the following and
+stops the dev backend there**, as it ends the backend locally: the task catches it here, since a Ctrl-C does not reach
+the target, and stops the `romm-tender-dev` unit — never the installed service — and says so. A stop that cannot be
+sent, the connection gone, says the backend may still run and names `dev:stop`; a second Ctrl-C abandons the stop and
+says the same. A following that ends without a Ctrl-C here leaves the backend running: a connection lost says so and
+names `dev:stop`; a terminal closed says nothing, and `dev:status` shows what runs.
+
+**`dev:stop` stops whichever holds the lock on the target**: the dev backend, or the installed service. It is for a dev
+backend whose following ended without a Ctrl-C, and for the installed service. It leaves Steam as it is — the next task
+that starts a backend restarts it, or has it reload its JS context, anyway — and leaves the installed service enabled,
+so it starts again at the next login; the message names `systemctl --user start romm-tender` to start it now. A lock
+held by any other process is named and left alone. When the installed service holds the lock, a task that starts a
+backend refuses with `mise run dev:stop --target <name>` in its message.
+
+**`dev:frontend --target` needs the dev backend to hold the lock**, not just any backend: on a target the installed
+service is the likely holder, and it loads the panel it was installed with, never the copy. So beside the installed
+service it refuses and names `mise run dev:stop --target <name>`, then `mise run dev:backend --target <name>`; beside
+any other process it names that process, to be stopped by hand. Without `--target` it refuses only when nothing holds
+the lock, as above.
+
+**`dev:ui-scale` runs on the target as the user unit `romm-tender-dev-ui-scale`**, and the task follows what it prints
+until the unit stops, which the task then says, or until Ctrl-C, which stops the unit there as Ctrl-C does locally: it
+restores the scale and the window, and the task shows what it said doing so. `dev:ui-scale --stop --target <name>` does
+the same for one whose terminal is gone. Either way the task waits for the restore's last line, which says whether the
+scale and the window were put back and read back as they were before; a restore that did not land, could not be read
+back, or ends without saying — or a stop that failed — ends the task with 1 and says so. A stop that cannot be sent
+after a Ctrl-C names `dev:ui-scale --stop`. `dev:stop` leaves it running. `auto`, the rescue, runs once and ends, as it
+does locally.
+
+**`dev:log`** shows the target's `backend.log` once; with `--follow` it shows its end and follows it, by name, so a log
+rotated away or not written yet is picked up. **`dev:status`** says what holds the lock — the dev backend, the installed
+service, another process, or nothing — whether `romm-tender-dev` runs without holding it, and whether a `dev:ui-scale`
+runs.
+
+The calls run `ssh` and `rsync` with the dev loop's config alone. The target's leg asks nothing; a jump host on the way
+may ask as your own `ssh` would, about its host key or a key's passphrase, and the task waits for the answer. A target
+whose dispatcher is older than the checkout — one that refuses `dev:log --follow`, say — is brought up to date by
+running `setup:remote-target` again.
+
+**A lost connection ends the call within a minute.** Every call gives up on a target it cannot reach within 10 seconds,
+and on one that stops answering for 45 — a Deck gone to sleep, a network gone. A copy that sends anything says
+`copying to <name> …` as its first changed file goes, so a long first copy is not a silent one, and
+`copied <n> changed files to <name>.` at its end; a copy with nothing to send says nothing. A connection lost while a
+task follows ends the following with `the connection to <name> ended while following`; what the task started there may
+still run, and `dev:status` says whether it does.
+
+#### When a target cannot be used
+
+A task that cannot reach the target says why and what to do, and nothing is done on the target:
+
+| What happened                   | What to do                                                                                     |
+| ------------------------------- | ---------------------------------------------------------------------------------------------- |
+| no such target                  | `mise run setup:remote-target <name> <destination>`                                            |
+| no answer at its address        | it may have a new one: run the setup with it                                                   |
+| a host key not the recorded one | another machine answers there: no connection; reinstalled, remove its record and run the setup |
+| the build host's key refused    | this machine's address may have changed: run the setup again                                   |
+
+No such target is found before the build; the other three at the first connection — the copy, or for `dev:log` the read.
+
+A Ctrl-C before a task follows anything, or a connection lost then, ends this side, and with it the far side's output:
+`ssh` gives it no terminal, so what the task was doing there stops at its next write, possibly part-way — a Steam
+restart among it. For a task that changes the target the message says so: `dev:status` says what holds the lock, and
+Steam there is to be checked by eye; `dev:status` and `dev:log` change nothing, and say only that they were interrupted
+or lost the connection. A Ctrl-C during the build or the copy says only `interrupted`: nothing on the target but
+`incoming/` was touched by then. A connection lost after the task there has printed output or one of its `tender-dev:`
+messages, or one `ssh` reports in words only a lost login gives, is not read as a target that did not answer.
+
+### Installing the release on a target
+
+`install --target <name>` is the install test: the release tarball `mise run package` built here, installed on the
+target with `install.sh --from`, as a user installs a release there:
+
+```bash
+mise run package                          # build the release tarball into build/, here
+mise run install --target <name>          # install it on the target
+mise run install --target <name> --yes    # ...passing --yes to install.sh, for a first install
+```
+
+It sends the newest `build/romm-tender-*.tar.gz` — the one written last, whatever its version — and the checksum
+`scripts/package.sh` wrote beside it, `<tarball>.sha256`. With no tarball there it refuses before it connects and names
+`mise run package`; so it does when the newest tarball's `.sha256` is missing, is not one `sha256sum` line naming that
+tarball, or records another digest — it checks the checksum as `scripts/check_release_tarball.py` checks a release's,
+and never falls back to an older tarball. It copies the tree to `incoming/` as the tasks that build nothing do, and
+leaves `current/` alone; then `scripts/dev_target.sh` from that copy receives the tarball on the stdin of the call that
+runs it, writes it and its checksum to a directory of its own under `~/.local/lib/romm-tender-dev/`, runs the copy's
+`install.sh` with `--from` on it, and removes both again. `install.sh` verifies the tarball against the checksum beside
+it, as it verifies a download, and refuses one that does not match. The task shows what `install.sh` says and ends with
+its status. The installer is the copy's, not the one inside the tarball: this checkout's, as `curl … | bash` hands a
+user the installer from `main` whatever release it installs.
+
+`install.sh` runs there with `TENDER_PYTHON` set to the interpreter the installed service runs on, read from its unit as
+the dev backend's is, so an update keeps the unit on the interpreter it was installed with; where no service is
+installed, `install.sh` picks its own default.
+
+**`--yes` reaches `install.sh` only when given.** The login has no terminal, so the question a first install asks —
+whether you come from the Decky plugin, asked before the date `ACK_UNTIL` in `install.sh` names — cannot be answered
+there: without `--yes`, such a first install ends with `install.sh`'s own refusal, `there is no terminal to ask on`, and
+installs nothing. Read the migration notes it names, then run it again with `--yes`. An update asks nothing and needs no
+`--yes`, and neither does any install from that date on.
+
+**Beside the dev backend the install refuses** — the dev backend holding the lock, or its `romm-tender-dev` unit running
+whoever holds it — before `install.sh` runs, and names `mise run dev:stop --target <name>`: the installed service could
+not take the lock beside the dev backend, and `install.sh`'s own refusal there points at a terminal the target does not
+have. Over the installed service the install is an update, which `install.sh` handles itself; any other holder of the
+lock `install.sh` names.
+
+A target that cannot be used ends the install as it ends a dev task, [above](#when-a-target-cannot-be-used): no such
+target before the tarball is looked for, the other three at the copy. A Ctrl-C during the install, or a connection lost
+then, ends `install.sh` on the target at its next line of output, and what it says about where it stopped goes to the
+connection that is gone. So the task says the install may have stopped part-way — an update cut short can leave the
+installed service stopped — and to run it again; `dev:status` says whether the service runs.
 
 ## DevTools
 

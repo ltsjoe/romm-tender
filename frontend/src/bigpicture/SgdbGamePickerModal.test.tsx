@@ -1,9 +1,10 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { render, act, fireEvent } from "@testing-library/react";
 import { createElement } from "react";
-import { toaster } from "../api/host";
+import { HostTransportError, toaster } from "../api/host";
 import * as backend from "../api/backend";
 import * as artwork from "../utils/artwork";
+import { mountPruneLeaseOwner, PruneLeaseAdmissionCancelled, releasePruneLeasesByOwner } from "../utils/pruneLease";
 import { SgdbGamePickerModalContent } from "./SgdbGamePickerModal";
 
 // applyAutomaticArtwork is mocked so the modal's apply path is observable without
@@ -35,6 +36,8 @@ describe("SgdbGamePickerModal", () => {
     vi.mocked(backend.applySgdbGameId).mockResolvedValue({ success: true });
     vi.mocked(backend.searchSgdbGames).mockResolvedValue({ success: true, games: [] });
     vi.mocked(backend.debugLog).mockResolvedValue(undefined);
+    // The game page under the picker holds its prune-lease owner while it is open.
+    mountPruneLeaseOwner("game-detail:6000");
   });
 
   // ----- needs_pick / candidate entry point -----
@@ -203,6 +206,25 @@ describe("SgdbGamePickerModal", () => {
       expect(container.textContent).toContain("Link's Awakening");
     });
 
+    it("shows the throbber while the search is out, and none once it answered", async () => {
+      let answer: (v: { success: true; games: never[] }) => void = () => {};
+      vi.mocked(backend.searchSgdbGames).mockReturnValue(
+        new Promise((resolve) => {
+          answer = resolve;
+        }),
+      );
+      const { container } = renderPicker();
+      expect(container.querySelector('[data-testid="spinner"]')).toBeNull();
+      await act(async () => {
+        fireEvent.click(buttonContaining(container, "Search"));
+      });
+      expect(container.querySelector('[data-testid="spinner"]')).not.toBeNull();
+
+      await act(async () => answer({ success: true, games: [] }));
+      await flushAsync();
+      expect(container.querySelector('[data-testid="spinner"]')).toBeNull();
+    });
+
     it("Enter in the search field runs a search (on-screen keyboard)", async () => {
       vi.mocked(backend.searchSgdbGames).mockResolvedValue({
         success: true,
@@ -349,6 +371,38 @@ describe("SgdbGamePickerModal", () => {
       expect(closeModal).not.toHaveBeenCalled();
     });
 
+    it("puts the throbber on the chosen tile while its game is applied, on no other, and takes it away after", async () => {
+      let answer: (v: Awaited<ReturnType<typeof backend.applySgdbGameId>>) => void = () => {};
+      vi.mocked(backend.applySgdbGameId).mockReturnValue(
+        new Promise((resolve) => {
+          answer = resolve;
+        }),
+      );
+      const { container } = render(
+        createElement(SgdbGamePickerModalContent, {
+          romId: 88,
+          appId: 6000,
+          romName: "Mario",
+          candidates: [
+            { id: 1, name: "Super Mario", release_year: null, thumb_url: null },
+            { id: 2, name: "Mario Kart", release_year: null, thumb_url: null },
+          ],
+          onApplied: vi.fn(),
+          closeModal: vi.fn(),
+        }),
+      );
+      await act(async () => {
+        fireEvent.click(buttonContaining(container, "Mario Kart"));
+      });
+
+      expect(container.querySelectorAll('[data-testid="spinner"]')).toHaveLength(1);
+      expect(buttonContaining(container, "Mario Kart").querySelector('[data-testid="spinner"]')).not.toBeNull();
+
+      await act(async () => answer({ success: false, reason: "prune_active", message: "busy" }));
+      await flushAsync();
+      expect(container.querySelector('[data-testid="spinner"]')).toBeNull();
+    });
+
     it("applySgdbGameId rejection → 'Failed to apply artwork selection' + debugLogs (non-vacuous catch)", async () => {
       vi.mocked(backend.applySgdbGameId).mockRejectedValue(new Error("net"));
       const { container } = renderCandidate();
@@ -386,20 +440,76 @@ describe("SgdbGamePickerModal", () => {
       );
     });
 
-    it("applyAutomaticArtwork rejection → treated as 0 applied + debugLogs (non-vacuous catch)", async () => {
-      vi.mocked(artwork.applyAutomaticArtwork).mockRejectedValue(new Error("io"));
+    it.each([
+      ["an error of its own", new Error("io"), "Failed to apply artwork"],
+      ["an endpoint that raised", new HostTransportError("backend_exception", "KeyError"), "Failed to apply artwork"],
+      [
+        "a stranded panel",
+        new HostTransportError("stranded_panel", "Tender was restarted — restart Steam to use it again."),
+        "Tender was restarted — restart Steam to use it again.",
+      ],
+    ])(
+      "an apply that throws %s says it failed, never 'No artwork available' (#2776 D9)",
+      async (_kind, error, body) => {
+        vi.mocked(artwork.applyAutomaticArtwork).mockRejectedValue(error);
+        const { container, onApplied } = renderCandidate();
+        await act(async () => {
+          fireEvent.click(buttonContaining(container, "Super Mario"));
+        });
+        await flushAsync();
+        expect(vi.mocked(toaster.toast)).toHaveBeenCalledWith(expect.objectContaining({ body }));
+        expect(vi.mocked(toaster.toast)).not.toHaveBeenCalledWith(
+          expect.objectContaining({ body: "No artwork available for this game" }),
+        );
+        expect(vi.mocked(backend.debugLog)).toHaveBeenCalledWith(
+          expect.stringContaining("applyAutomaticArtwork rejected"),
+        );
+        expect(onApplied).toHaveBeenCalledWith(0);
+      },
+    );
+
+    it("an apply cancelled by leaving the game page says nothing and closes (#2776)", async () => {
+      vi.mocked(artwork.applyAutomaticArtwork).mockRejectedValue(new PruneLeaseAdmissionCancelled("cancelled"));
+      const { container, onApplied, closeModal } = renderCandidate();
+      await act(async () => {
+        fireEvent.click(buttonContaining(container, "Super Mario"));
+      });
+      await flushAsync();
+      expect(vi.mocked(toaster.toast)).not.toHaveBeenCalled();
+      expect(onApplied).not.toHaveBeenCalled();
+      expect(closeModal).toHaveBeenCalled();
+      expect(vi.mocked(artwork.applySteamGridDbCover)).not.toHaveBeenCalled();
+      expect(vi.mocked(backend.debugLog)).toHaveBeenCalledWith(expect.stringContaining("was cancelled"));
+    });
+
+    it("an apply that fails after the game page was left says nothing (#2776)", async () => {
+      vi.mocked(artwork.applyAutomaticArtwork).mockImplementation(async () => {
+        await releasePruneLeasesByOwner("game-detail:6000");
+        throw new Error("io");
+      });
       const { container, onApplied } = renderCandidate();
       await act(async () => {
         fireEvent.click(buttonContaining(container, "Super Mario"));
       });
       await flushAsync();
+      expect(vi.mocked(toaster.toast)).not.toHaveBeenCalled();
+      expect(onApplied).not.toHaveBeenCalled();
+      expect(vi.mocked(artwork.applySteamGridDbCover)).not.toHaveBeenCalled();
+    });
+
+    it("a lost connection while applying says so instead of 'No artwork available' (#2776 D3)", async () => {
+      vi.mocked(artwork.applyAutomaticArtwork).mockRejectedValue(new HostTransportError("connection_lost", "closed"));
+      const { container } = renderCandidate();
+      await act(async () => {
+        fireEvent.click(buttonContaining(container, "Super Mario"));
+      });
+      await flushAsync();
       expect(vi.mocked(toaster.toast)).toHaveBeenCalledWith(
+        expect.objectContaining({ body: "Failed to apply artwork: the connection to Tender's backend was lost." }),
+      );
+      expect(vi.mocked(toaster.toast)).not.toHaveBeenCalledWith(
         expect.objectContaining({ body: "No artwork available for this game" }),
       );
-      expect(vi.mocked(backend.debugLog)).toHaveBeenCalledWith(
-        expect.stringContaining("applyAutomaticArtwork rejected"),
-      );
-      expect(onApplied).toHaveBeenCalledWith(0);
     });
   });
 });

@@ -1,74 +1,40 @@
-"""Sync result reporter and registry-query sub-service.
+"""Sync result reporter: the apply's ack, each chunk's commit and Force Full Sync's reset.
 
 Owns the post-apply path: the ``report_unit_results`` ack the frontend
-sends (event signal only) and the orchestrator-driven
+sends (event signal only) and the chunk-dispatcher-driven
 ``commit_unit_results`` that finalises artwork file names and upserts
 each acked ROM into the ``roms`` aggregate, stamping its cached
 ``rom_metadata`` in the same write UoW (Rom row first, then metadata —
-FK-safe). The terminal
-``finalize_per_unit_run`` step builds the cross-unit collection
-mappings, refreshes the ``platform_slug → name`` cache, and
-emits the ``sync_complete`` event. Also owns the registry- and
-run-history-derived query methods (``get_registry_platforms``,
-``get_sync_stats``, ``get_sync_runs``) and the ``clear_sync_cache``
-reset.
-Anything that mutates the ``roms`` registry as a side-effect of a
-finished sync run belongs here; anything that decides "what should
-this sync do?" belongs in the orchestrator.
+FK-safe). Also owns the ``clear_sync_cache`` reset of the completion stamps and
+the applied-shortcut records that commit writes. It emits nothing. The end of a
+run — its closing registry write, the collection maps and the terminal signals —
+belongs in :class:`RunFinalizer`; the façade's reads of the registry and the run
+history in :class:`LibraryViews`; anything that decides "what should this sync
+do?" in the orchestrator, the preview or the unit applier.
 """
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from domain.artwork_slot import ArtworkSlot
 from domain.artwork_slot_outcome import binding_forgets_cover_record
-from domain.collection_label import steam_collection_key
-from domain.collection_name import fold_collection_name
-from domain.fetch_generation import gone_from_romm_ids
-from domain.platform_names import decode_platform_names
-from domain.rom import DeliveryRoute, GoneEvidence, Rom
+from domain.rom import DeliveryRoute, Rom
 from domain.rom_file import has_file_on_romm
 from domain.rom_metadata_mapping import build_rom_metadata
-from domain.sibling_resolution import reachable_rom_ids
-from domain.sync_diff import BIND_ROM_ID_KEY, platform_collection_name
-from domain.sync_stage import SyncStage
+from domain.sync_diff import BIND_ROM_ID_KEY
 from domain.version_metadata import VersionMetadata
+from services.library._followed_keys import record_followed_keys
 
 if TYPE_CHECKING:
     import asyncio
     import logging
-    from collections.abc import Awaitable, Callable, Collection, Mapping
 
     from domain.collection_sync_state import CollectionSyncState
     from domain.platform_sync_state import PlatformSyncState
-    from domain.sync_run import SyncRun
-    from services.library._state import CollectionMembership, LibrarySyncStateBox
-    from services.protocols import (
-        ArtworkManager,
-        Clock,
-        ConflictRules,
-        EventEmitter,
-        SteamConfigStore,
-        UnitOfWork,
-        UnitOfWorkFactory,
-    )
-
-    EmitProgressFn = Callable[..., Awaitable[None]]
-
-
-# kv_config key for the offline ``platform_slug → name`` cache, refreshed on
-# every sync from the run's platform listing, plus the name already kept for each
-# platform outside it that a bound game is still on. Its readers are listed in
-# ``domain/platform_names.py``'s module docstring.
-_PLATFORM_NAMES_KEY = "platform_names"
-
-# How many of the newest sync runs ``get_sync_runs`` answers with — the run
-# list is a recent-history panel, not an archive, and its repository offers no
-# delete, so ``sync_runs`` only grows.
-SYNC_RUN_HISTORY_LIMIT = 10
+    from services.library._state import LibrarySyncStateBox
+    from services.protocols import ArtworkManager, Clock, SteamConfigStore, UnitOfWorkFactory
 
 
 @dataclass(frozen=True)
@@ -77,56 +43,37 @@ class SyncReporterConfig:
 
     Holds the Protocol-typed Steam-config adapter (used for grid-dir
     lookup and Steam-Input mode application), the live settings dict,
-    runtime infrastructure (loop, logger), event emitter, clock,
+    runtime infrastructure (loop, logger), clock,
     the SQLite Unit-of-Work factory (the transactional seam over the
-    ``roms`` / ``rom_installs`` / ``sync_runs`` / ``kv_config``
+    ``roms`` / ``rom_metadata`` / completion-stamp / artwork-slot
     repositories), the shared ``LibrarySyncStateBox`` (the reporter reads
     the pending-sync dicts staged by :class:`ChunkDispatcher`; the run-lifecycle
-    reset is owned by the orchestrator's terminal ``finally``, not here), an
-    orchestrator-supplied ``emit_progress`` callback for the terminal "done"
-    event, the ``ArtworkManager`` peer used for cover-path finalisation, and
-    the ``ConflictRules`` the ``sync_complete`` event's lease is taken through.
+    reset is owned by the orchestrator's terminal ``finally``, not here), and
+    the ``ArtworkManager`` peer used for cover-path finalisation.
     """
 
     steam_config: SteamConfigStore
     settings: dict[str, Any]
     loop: asyncio.AbstractEventLoop
     logger: logging.Logger
-    emit: EventEmitter
     clock: Clock
     uow_factory: UnitOfWorkFactory
     sync_state_box: LibrarySyncStateBox
-    emit_progress: EmitProgressFn
     artwork: ArtworkManager
-    conflict_rules: ConflictRules
-
-
-@dataclass(frozen=True)
-class _SyncStatsReading:
-    """One read of everything ``get_sync_stats`` takes from SQLite."""
-
-    last_sync: str | None
-    last_attempt: dict[str, str] | None
-    rom_count: int
-    resumable_games: int
-    has_completion_stamp: bool
 
 
 class SyncReporter:
-    """Post-apply reporter + the ``roms``-derived queries + cache reset."""
+    """Post-apply reporter: the ack, each chunk's commit, and the cache reset."""
 
     def __init__(self, *, config: SyncReporterConfig) -> None:
         self._steam_config = config.steam_config
         self._settings = config.settings
         self._loop = config.loop
         self._logger = config.logger
-        self._emit = config.emit
         self._clock = config.clock
         self._uow_factory = config.uow_factory
         self._sync_state = config.sync_state_box
-        self._emit_progress = config.emit_progress
         self._artwork = config.artwork
-        self._rules = config.conflict_rules
 
     # ── Report sync results (frontend callback) ──────────────────
 
@@ -139,410 +86,6 @@ class SyncReporter:
         file even if the per-item API call failed, and costs no renderer heap.
         """
         return self._artwork.finalize_cover_path(grid, cover_path, app_id, rom_id_str)
-
-    def _build_collection_app_ids(
-        self,
-        uow: UnitOfWork,
-        pending_platform_rom_ids: set[int] | None,
-        pending_collection_memberships: dict[tuple[str, str], CollectionMembership],
-        platform_names: dict[str, str],
-    ) -> tuple[dict[str, list[int]], dict[str, list[int]]]:
-        """Build platform_app_ids and romm_collection_app_ids from ``uow.roms``.
-
-        Platform collections are grouped from the full ``roms`` table
-        (every bound ROM, including ones an incremental sync skipped —
-        they remain rows), keyed by the platform's display name
-        resolved from *platform_names*, falling back to the slug when
-        absent.
-
-        RomM collections keep the per-run membership accumulator (keyed by a
-        collision-free ``(collection_kind, collection_id)`` identity, name in the
-        value) and resolve each member ``rom_id`` to a Steam appId with a
-        **sibling-group fallback** (ADR-0021): a bound member uses its own
-        binding; an unbound member maps to its group's bound sibling's appId, so
-        favouriting / collecting ANY version of a game puts the game's single
-        shortcut into the Steam collection. Per-collection appIds are
-        de-duplicated — several siblings of one group collapse onto the one
-        shortcut — and collections sharing a resolved key UNION into the one Steam
-        collection (the key is name-only under ``merge`` (#1503) or name + type
-        label under ``by_label`` (#1539), a standard collection's name alone; see
-        :meth:`_resolve_collection_memberships`). The platform loop still excludes
-        rows whose ``shortcut_app_id`` is ``None``.
-        """
-        platform_app_ids, group_bound_app_id = self._scan_bound_rows(uow, pending_platform_rom_ids, platform_names)
-        romm_collection_app_ids = self._resolve_collection_memberships(
-            uow, pending_collection_memberships, group_bound_app_id
-        )
-        return platform_app_ids, romm_collection_app_ids
-
-    def _scan_bound_rows(
-        self,
-        uow: UnitOfWork,
-        pending_platform_rom_ids: set[int] | None,
-        platform_names: dict[str, str],
-    ) -> tuple[dict[str, list[int]], dict[str, int]]:
-        """One pass over the bound rows: platform buckets + each group's bound appId.
-
-        When a group carries several bound rows (grandfathered duplicates) the
-        smallest rom_id's binding wins, deterministically.
-
-        Platform display names are grouped **case-insensitively** (keyed by
-        :func:`domain.collection_name.fold_collection_name`, first-seen original
-        casing kept for display): Steam collapses collection names by a
-        case-insensitive identity, so two display names differing only in case
-        must land in one Steam collection or the second create overwrites the
-        first. Two distinct slugs colliding this way is rare, but the union keeps
-        it lossless and matches the collection-map rule
-        (:meth:`_resolve_collection_memberships`).
-        """
-        create_groups = self._settings.get("collection_create_platform_groups", False)
-        display_by_fold: dict[str, str] = {}
-        platform_app_ids_by_fold: dict[str, list[int]] = {}
-        group_bound: dict[str, tuple[int, int]] = {}
-        for rom in uow.roms.iter_all():
-            if rom.shortcut_app_id is None:
-                continue
-            display = platform_collection_name(
-                rom.rom_id, rom.platform_slug, pending_platform_rom_ids, platform_names, create_groups
-            )
-            if display is not None:
-                fold = fold_collection_name(display)
-                display_by_fold.setdefault(fold, display)
-                platform_app_ids_by_fold.setdefault(fold, []).append(rom.shortcut_app_id)
-            self._note_group_binding(group_bound, rom)
-        platform_app_ids = {display_by_fold[fold]: app_ids for fold, app_ids in platform_app_ids_by_fold.items()}
-        return platform_app_ids, {key: app_id for key, (_rid, app_id) in group_bound.items()}
-
-    @staticmethod
-    def _note_group_binding(group_bound: dict[str, tuple[int, int]], rom: Rom) -> None:
-        """Record the group's winning binding: smallest bound rom_id wins."""
-        group_key = rom.sibling_group_key
-        if group_key is None or rom.shortcut_app_id is None:
-            return
-        current = group_bound.get(group_key)
-        if current is None or rom.rom_id < current[0]:
-            group_bound[group_key] = (rom.rom_id, rom.shortcut_app_id)
-
-    def _resolve_collection_memberships(
-        self,
-        uow: UnitOfWork,
-        pending_collection_memberships: dict[tuple[str, str], CollectionMembership],
-        group_bound_app_id: dict[str, int],
-    ) -> dict[str, list[int]]:
-        """Resolve each collection's member rom_ids to de-duplicated appIds, UNION by key.
-
-        A bound member uses its own binding; an unbound member falls back to its
-        sibling group's bound appId (ADR-0021). Steam's collection namespace is
-        by-name, so collections that share the resolved key merge into one entry:
-        their resolved appIds are UNIONed, order-preserving and de-duplicated
-        ACROSS collections (each collection's own resolution already dedups
-        within). Names that resolve to no appId are omitted.
-
-        The key is the Steam-collection name-part built from the
-        ``collection_naming_mode`` setting
-        (:func:`domain.collection_label.steam_collection_key`): under
-        ``merge`` (default) it is the bare display name, so same-named
-        collections of any kind union into one ``RomM: [<name>]`` collection
-        (#1503) — byte-for-byte the pre-mode output. Under ``by_label`` every
-        kind but standard gets its type label appended (``"<name> (Franchise)"``),
-        and collections union exactly where those keys match
-        (``docs/architecture/steam-non-steam-shortcuts.md`` § Collection naming
-        mode). Injecting the label here (not in the frontend) keeps the
-        create-name and the reconcile ``activeNames`` derived from this one key.
-
-        Grouping is **case-insensitive** (keyed by
-        :func:`domain.collection_name.fold_collection_name`, first-seen original
-        casing kept for display): Steam collapses collection names by a
-        case-insensitive identity, so two keys differing only in case ("7 up" vs
-        "7 Up") must union or the second Steam create overwrites the first and its
-        games are lost (#1569). Under ``by_label`` this merges case variants of
-        one key, and keeps apart variants whose labels differ (the folded keys
-        differ).
-        """
-        naming_mode = self._settings.get("collection_naming_mode", "merge")
-        display_key_by_fold: dict[str, str] = {}
-        app_ids_by_fold: dict[str, list[int]] = {}
-        seen_by_fold: dict[str, set[int]] = {}
-        for membership in pending_collection_memberships.values():
-            key = steam_collection_key(membership.name, membership.kind, membership.virtual_type, naming_mode)
-            fold = fold_collection_name(key)
-            display_key_by_fold.setdefault(fold, key)
-            app_ids = app_ids_by_fold.setdefault(fold, [])
-            seen = seen_by_fold.setdefault(fold, set())
-            for rid in membership.rom_ids:
-                app_id = self._member_app_id(uow, rid, group_bound_app_id)
-                if app_id is not None and app_id not in seen:
-                    seen.add(app_id)
-                    app_ids.append(app_id)
-        return {display_key_by_fold[fold]: app_ids for fold, app_ids in app_ids_by_fold.items() if app_ids}
-
-    @staticmethod
-    def _member_app_id(uow: UnitOfWork, rid: int, group_bound_app_id: dict[str, int]) -> int | None:
-        """A member's appId: its own binding, else its sibling group's bound appId."""
-        rom = uow.roms.get(rid)
-        if rom is None:
-            return None
-        if rom.shortcut_app_id is not None:
-            return rom.shortcut_app_id
-        if rom.sibling_group_key is None:
-            return None
-        return group_bound_app_id.get(rom.sibling_group_key)
-
-    # ── Finalise per-unit run ────────────────────────────────────
-
-    def _finalize_per_unit_run_io(
-        self,
-        pending_collection_memberships: dict[tuple[str, str], CollectionMembership],
-        pending_platform_rom_ids: set[int] | None,
-        platform_names: dict[str, str],
-        stale_rom_ids: list[int] | None,
-        processed_platform_slugs: frozenset[str],
-        gone_marks: Mapping[int, GoneEvidence | None],
-    ) -> tuple[dict[str, list[int]], dict[str, list[int]]]:
-        """Unbind stale ROMs, refresh the name cache, and build collection maps.
-
-        By the time this runs, every per-unit ``commit_unit_results``
-        has already upserted its ROMs into ``uow.roms``, so we only need
-        to: (1) unbind the stale ROMs (clear ``shortcut_app_id``, keeping
-        the row per ADR-0007 — never delete), revoke the skip of the
-        platforms :meth:`finalize_per_unit_run` says to and delete the stamp of
-        every collection whose member set holds an unbound ROM, (2) refresh the offline
-        ``platform_slug → name`` cache — the run's listed names plus
-        each bound platform's kept name
-        (:meth:`_names_with_bound_platforms_kept`) — and
-        (3) build the cross-unit collection mappings. Before (2) it writes
-        *gone_marks* onto their rows: a mark where one is given, a clear for
-        ``None``. The last-sync timestamp
-        and the synced platform/collection lists live on the ``SyncRun``
-        record :class:`SyncRunRecorder` writes — they are not persisted here.
-
-        Everything happens inside one write UoW so the unbind, the revocations,
-        the stamp deletions, the cache refresh and the reads commit atomically.
-        """
-        with self._uow_factory() as uow:
-            unbound_rom_ids: set[int] = set()
-            unprocessed_slugs_unbound: set[str] = set()
-            for rid in stale_rom_ids or []:
-                rom = uow.roms.get(rid)
-                if rom is None or rom.shortcut_app_id is None:
-                    continue
-                rom.unbind_shortcut()
-                uow.roms.save(rom)
-                unbound_rom_ids.add(rom.rom_id)
-                if rom.platform_slug not in processed_platform_slugs:
-                    unprocessed_slugs_unbound.add(rom.platform_slug)
-            for slug in unprocessed_slugs_unbound:
-                uow.platform_sync_state.revoke_skip(slug)
-            uow.collection_sync_state.delete_intersecting(unbound_rom_ids)
-            self._write_gone_marks(uow, gone_marks)
-
-            names = self._names_with_bound_platforms_kept(uow, platform_names)
-            uow.kv_config.set(_PLATFORM_NAMES_KEY, json.dumps(names))
-
-            return self._build_collection_app_ids(
-                uow,
-                pending_platform_rom_ids,
-                pending_collection_memberships,
-                names,
-            )
-
-    @staticmethod
-    def _write_gone_marks(uow: UnitOfWork, gone_marks: Mapping[int, GoneEvidence | None]) -> None:
-        """Record on each row what the run established about RomM still serving it."""
-        for rom_id, evidence in gone_marks.items():
-            rom = uow.roms.get(rom_id)
-            if rom is None or rom.gone_from_romm == evidence:
-                continue
-            if evidence is None:
-                rom.clear_gone_from_romm()
-            else:
-                rom.mark_gone_from_romm(evidence)
-            uow.roms.save(rom)
-
-    @staticmethod
-    def _names_with_bound_platforms_kept(uow: UnitOfWork, platform_names: dict[str, str]) -> dict[str, str]:
-        """*platform_names*, plus the cached name of every platform outside it that a bound row is still on.
-
-        A platform RomM no longer lists keeps its games, and its Steam collection
-        is found by this name: written over with the listed names alone, the
-        next run would key that collection by the slug, and the frontend would
-        remove the old one. This runs on every finalize, a stopped run's included,
-        since each of them rewrites the cache.
-        """
-        kept = decode_platform_names(uow.kv_config.get(_PLATFORM_NAMES_KEY))
-        outside = {
-            rom.platform_slug
-            for rom in uow.roms.iter_all()
-            if rom.shortcut_app_id is not None and rom.platform_slug not in platform_names
-        }
-        return {**{slug: kept[slug] for slug in outside if slug in kept}, **platform_names}
-
-    async def finalize_per_unit_run(
-        self,
-        pending_collection_memberships: dict[tuple[str, str], CollectionMembership],
-        pending_platform_rom_ids: set[int] | None,
-        platform_names: dict[str, str] | None = None,
-        stale_rom_ids: list[int] | None = None,
-        *,
-        processed_platform_slugs: Collection[str],
-        gone_marks: Mapping[int, GoneEvidence | None] | None = None,
-    ):
-        """Unbind stale ROMs, rebuild Steam-collection maps, and emit ``sync_collections``.
-
-        Stale-removal is emitted separately by the orchestrator via
-        ``sync_stale`` so the frontend can apply removals before
-        collections are recomputed. ``stale_rom_ids`` (default ``None`` =
-        unbind nothing) have their Steam-shortcut binding cleared in the
-        ``roms`` table (the row survives) before collections are built,
-        keeping the backend registry in sync with the frontend removals.
-        ``platform_names`` is the ``platform_slug → name`` map of every
-        platform the run's listing named, synced or not, cached for the offline
-        ``roms``-derived queries.
-
-        ``processed_platform_slugs`` names the platform units this run
-        processed, skipped and fetched alike. A stale unbind on any other
-        platform — one whose sync is turned off, or one RomM no longer lists —
-        revokes that platform's skip; a processed platform keeps its skip. A
-        stale unbind also deletes the stamp of every collection whose member
-        set holds the unbound ROM, with no processed set to consult. Why, and why a platform's
-        stamp itself stays, is in docs/architecture/backend-architecture.md,
-        "Incremental skip".
-
-        ``gone_marks`` is the stale removal's verdict per row on whether RomM
-        still serves it (:meth:`domain.sync_diff.StaleSort.gone_from_romm_marks`), written
-        in the same UoW. Who may pass it is docs/architecture/backend-architecture.md,
-        "The stale removal keeps a game gone from RomM".
-
-        Returns the ``(platform_app_ids, romm_collection_app_ids)`` maps the caller
-        needs for the completed-run ``SyncRun`` write and the terminal emit. The
-        terminal ``sync_complete`` + progress frame is deliberately NOT emitted here
-        — it is the orchestrator's separate :meth:`emit_sync_complete` call made
-        AFTER the terminal ``SyncRun`` status is persisted, so a frontend stats
-        refetch triggered by those terminal signals reads the fresh run status
-        instead of racing the DB write (#39).
-        """
-        names = platform_names or {}
-        platform_app_ids, romm_collection_app_ids = await self._loop.run_in_executor(
-            None,
-            self._finalize_per_unit_run_io,
-            pending_collection_memberships,
-            pending_platform_rom_ids,
-            names,
-            stale_rom_ids,
-            frozenset(processed_platform_slugs),
-            gone_marks or {},
-        )
-
-        await self._emit(
-            "sync_collections",
-            {
-                "platform_app_ids": platform_app_ids,
-                "romm_collection_app_ids": romm_collection_app_ids,
-            },
-        )
-
-        return platform_app_ids, romm_collection_app_ids
-
-    async def emit_sync_complete(
-        self,
-        *,
-        platform_app_ids: dict[str, list[int]],
-        romm_collection_app_ids: dict[str, list[int]],
-        total_games: int,
-        cancelled: bool,
-        interrupt_reason: str | None,
-        restart_recommended: bool,
-    ) -> None:
-        """Emit the terminal ``sync_complete`` event + the terminal progress frame.
-
-        Called by the orchestrator AFTER the terminal ``SyncRun`` status is
-        persisted — this is the "emit last" ordering that closes the emit-before-
-        persist race (#39): a frontend stats refetch triggered by these terminal
-        signals now reads the freshly-written run status, not the prior run's.
-
-        Session-budget surfacing (#1383): ``interrupt_reason`` (present only when a
-        run was paused by the budget gate) rides the ``sync_complete`` payload and
-        becomes the terminal progress message, so the UI shows the resume-friendly
-        pause guidance distinctly instead of the generic cancelled/interrupted
-        wording. ``restart_recommended`` (only on a clean run whose post-run RSS is
-        high) sets an additive payload flag the UI turns into a "restart Steam" nudge.
-
-        Heartbeat-timeout surfacing (#1384): an interrupted run (an external death —
-        frontend crash/reload — flagged by the box's ``run_interrupted``) routes
-        through the same cancelled finalize, so the payload carries an additive
-        ``interrupted: True`` alongside ``cancelled`` and the completion toast can
-        say "interrupted" instead of blaming a Cancel the user never pressed. A
-        budget pause sets ``interrupt_reason`` (not ``run_interrupted``) and never
-        carries the flag.
-        """
-        complete_payload: dict[str, Any] = {
-            "platform_app_ids": platform_app_ids,
-            "romm_collection_app_ids": romm_collection_app_ids,
-            "total_games": total_games,
-        }
-        if cancelled:
-            complete_payload["cancelled"] = True
-            if self._sync_state.run_interrupted:
-                complete_payload["interrupted"] = True
-            if interrupt_reason:
-                complete_payload["interrupt_reason"] = interrupt_reason
-        elif restart_recommended:
-            complete_payload["restart_recommended"] = True
-        await self._rules.emit_under_lease(
-            "sync_complete",
-            lambda token: self._emit("sync_complete", {**complete_payload, "prune_lease_token": token}),
-        )
-
-        if cancelled:
-            await self._emit_cancelled_frame(total_games=total_games, interrupt_reason=interrupt_reason)
-        else:
-            total = await self._loop.run_in_executor(None, self._count_bound_roms)
-            await self._emit_progress(
-                SyncStage.DONE,
-                current=total,
-                total=total,
-                message=f"Sync complete: {total} games from {len(platform_app_ids)} platforms",
-                running=False,
-            )
-
-    async def _emit_cancelled_frame(self, *, total_games: int, interrupt_reason: str | None) -> None:
-        """Emit the terminal progress frame for a cancelled/interrupted run.
-
-        A budget pause carries its own full-sentence guidance — used as the
-        terminal message verbatim so the QAM status reads the resume-friendly
-        reason. Otherwise a heartbeat-timeout run routes through this same
-        cancelled finalize, so the leading word keys on the box's
-        ``run_interrupted`` flag — the frame then reads "interrupted" instead of
-        blaming the user's Cancel button (stage stays CANCELLED; last_attempt
-        already reads "interrupted"). The frame's denominator is the run's
-        PLANNED total (the sync_plan count stamped in the box) so "N of M games
-        processed" compares against the plan, not the bound-ROM registry count
-        (which equals N on a first sync); the registry count is only the
-        fallback when the box was wiped before plan time (backend restart).
-        """
-        planned_total = self._sync_state.run_total_items
-        total = (
-            planned_total
-            if planned_total is not None
-            else await self._loop.run_in_executor(None, self._count_bound_roms)
-        )
-        if interrupt_reason:
-            message = interrupt_reason
-        else:
-            lead = "Sync interrupted" if self._sync_state.run_interrupted else "Sync cancelled"
-            message = f"{lead}: {total_games} of {total} games processed"
-        await self._emit_progress(
-            SyncStage.CANCELLED,
-            current=total_games,
-            total=total,
-            message=message,
-            running=False,
-        )
-
-    def _count_bound_roms(self) -> int:
-        """Count ROMs that still carry a Steam-shortcut binding."""
-        with self._uow_factory() as uow:
-            return uow.roms.count_bound()
 
     # ── Report unit results (per-unit pipeline) ──────────────────
 
@@ -572,7 +115,8 @@ class SyncReporter:
         ADR-0006 two-pass: cover-file RENAME is filesystem I/O so it runs FIRST
         (outside any UoW); the final paths are collected, then one short write
         UoW upserts every ROM (Rom row first, cached metadata second — FK-safe),
-        so a ROM and its metadata land atomically.
+        so a ROM and its metadata land atomically. The same UoW writes the key
+        each row the unit's listing left out follows (``pending_followed_keys``).
 
         ``platform_stamp`` (set by :class:`ChunkDispatcher` on the final chunk of
         a platform unit, ADR-0023) is saved inside that same write UoW, so the
@@ -614,6 +158,7 @@ class SyncReporter:
                     self._persist_synced_rom(
                         uow, int(raw["id"]), binding, finalized, roms_by_id, fetch_id, delivered_through
                     )
+            record_followed_keys(uow, box.pending_followed_keys)
             if platform_stamp is not None:
                 uow.platform_sync_state.save(platform_stamp)
             if collection_stamp is not None:
@@ -659,8 +204,11 @@ class SyncReporter:
                 synced_at=self._clock.now().isoformat(),
                 igdb_id=built.get("igdb_id"),
                 version=VersionMetadata.from_mapping(built),
-                fs_size_bytes=built.get("fs_size_bytes"),
                 has_file_on_disk=has_file_on_romm(built),
+                # A dict the skip rebuilt from stored rows carries no folder,
+                # so the stored one stands.
+                platform_fs_slug=built.get("platform_fs_slug")
+                or (existing.platform_fs_slug if existing is not None else None),
             )
         except ValueError as e:
             self._logger.warning(f"Skipping invalid ROM {rom_id} during commit: {e}")
@@ -672,17 +220,15 @@ class SyncReporter:
             rom.record_delivery(route)
         uow.roms.save(rom)
 
-        # Record the applied launch command for a binding TARGET this cycle (the
-        # value the frontend just wrote onto the shortcut), so the next sync skips
-        # this now-correct shortcut (delta-restricted apply, #1383). A skipped or
-        # non-representative row is absent from ``binding`` and keeps its recorded
-        # value — the pin-only ``set_applied_launch_options`` write never wipes it,
-        # unlike ``save()``. This is the first of the six recorded-state writer
-        # sites (the others: download-complete, adopt-complete, uninstall, home
-        # migration, version switch).
+        # Record that the shortcut of a binding TARGET was applied this cycle, so
+        # the next sync skips it while its identity holds (delta-restricted
+        # apply, #1383). A skipped or non-representative row is absent from
+        # ``binding`` and keeps its record — the pin-only
+        # ``set_shortcut_applied`` write never wipes it, unlike ``save()``. The
+        # one writer of the record (#2221 D17).
         if rom_id in binding:
-            rom.record_applied_launch_options(built.get("launch_options", ""))
-            uow.roms.set_applied_launch_options(rom_id, rom.applied_launch_options)
+            rom.record_shortcut_applied()
+            uow.roms.set_shortcut_applied(rom_id, rom.shortcut_applied)
             self._forget_cover_record_on_bind(uow, rom_id, binding[rom_id], existing)
 
         self._stamp_rom_metadata(uow, rom_id, roms_by_id.get(rom_id))
@@ -899,65 +445,7 @@ class SyncReporter:
         )
         self._sync_state.committed_app_ids.update(int(aid) for aid in rom_id_to_app_id.values())
 
-    # ── ``roms``-derived queries ─────────────────────────────────
-
-    def _read_platform_name_cache(self, uow) -> dict[str, str]:
-        """Decode the ``platform_slug → name`` cache, ``{}`` when absent/corrupt."""
-        return decode_platform_names(uow.kv_config.get(_PLATFORM_NAMES_KEY))
-
-    def get_registry_platforms(self):
-        """Return synced platforms from ``uow.roms`` (works offline, no RomM API call).
-
-        Two counts per platform, and they answer different questions.
-        ``count`` is bound ROMs — how many Steam shortcuts exist, which is
-        what the Remove group acts on. ``reachable_count`` is how many of
-        the platform's ROMs are reachable through one of those shortcuts,
-        less the ones RomM no longer serves (:func:`_reachable_row_count`),
-        which is what the header line states beside RomM's own total.
-        Display names come from the ``platform_names`` cache refreshed each
-        sync, degrading to the slug when a name is absent (RomM never seen
-        for that slug).
-
-        A platform with no bound row is omitted entirely, as it always has
-        been. Nothing is lost with it: no group there holds a binding, so
-        its ``reachable_count`` is 0 by construction, and the frontend
-        reads an absent platform as zero on both counts.
-        """
-        return self._read_registry_platforms_io()
-
-    def _read_registry_platforms_io(self):
-        with self._uow_factory() as uow:
-            names = self._read_platform_name_cache(uow)
-            platforms: dict[str, dict[str, Any]] = {}
-            rows: dict[str, list[Rom]] = {}
-            by_slug: dict[str, list[Rom]] = {}
-            for rom in uow.roms.iter_all():
-                slug = rom.platform_slug
-                display = names.get(slug, slug)
-                rows.setdefault(display, []).append(rom)
-                by_slug.setdefault(slug, []).append(rom)
-                if rom.shortcut_app_id is None:
-                    continue
-                platforms.setdefault(display, {"count": 0, "slug": slug})
-                platforms[display]["count"] += 1
-            dropped = {
-                rom_id
-                for slug, slug_rows in by_slug.items()
-                for rom_id in gone_from_romm_ids(slug_rows, uow.platform_sync_state.get(slug))
-            }
-        return {
-            "platforms": [
-                {
-                    "name": k,
-                    "slug": v["slug"],
-                    "count": v["count"],
-                    "reachable_count": _reachable_row_count(rows[k], dropped),
-                }
-                for k, v in sorted(platforms.items())
-            ],
-        }
-
-    # ── Cache / stats ────────────────────────────────────────────
+    # ── Cache reset ──────────────────────────────────────────────
 
     def clear_sync_cache(self):
         """Force a full re-fetch AND a full re-apply on the next sync.
@@ -967,12 +455,12 @@ class SyncReporter:
         (ADR-0023) and the per-collection ``CollectionSyncState`` stamp (#742),
         each of which is its own ``effective_last_sync``. So the full re-fetch is
         armed by clearing every stamp — no platform or collection then holds skip
-        authority and each full-fetches next time. The recorded
-        ``applied_launch_options`` are reset to NULL in the same write UoW, so
-        the delta apply (ADR-0025) skips nothing on that run: "force" also means
-        force past the per-item skip — the one repair path for Steam-side drift
-        the recorded value cannot see (a manually edited or corrupted shortcut).
-        The re-apply re-records every value.
+        authority and each full-fetches next time. Every row's
+        ``shortcut_applied`` is cleared in the same write UoW, so the delta
+        apply (ADR-0025) skips nothing on that run: "force" also means force
+        past the per-item skip — the one repair path for Steam-side drift the
+        record cannot see (a manually edited or corrupted shortcut). The
+        re-apply records every shortcut again.
 
         The ``SyncRun`` history is deliberately **preserved**: it feeds no skip
         gate (the fetcher never reads it), and it is the source of the "Last
@@ -985,165 +473,14 @@ class SyncReporter:
 
         What the preserved history does **not** carry is a resumable run. This
         clear takes away BOTH kinds of skip authority — every completion stamp and
-        every recorded launch command — and the panel's resume offer reads those,
+        every applied shortcut — and the panel's resume offer reads those,
         never the history, so there is nothing left to continue here. That the two
         are cleared together is what makes the offer's rule hold; see
-        :meth:`_read_sync_stats_io` (#1789).
+        :meth:`LibraryViews._read_sync_stats_io` (#1789).
         """
         with self._uow_factory() as uow:
             uow.platform_sync_state.clear()
             uow.collection_sync_state.clear()
-            uow.roms.clear_all_applied_launch_options()
+            uow.roms.clear_all_shortcut_applied()
         self._logger.info("Sync cache cleared — next sync will fully re-fetch and re-apply")
         return {"success": True, "message": "Next sync will fully re-fetch and re-apply"}
-
-    def get_sync_stats(self):
-        enabled_platforms = self._settings.get("enabled_platforms", {})
-        enabled_platform_count = sum(1 for v in enabled_platforms.values() if v)
-        enabled_collections = self._settings.get("enabled_collections", {})
-        if isinstance(enabled_collections, dict):
-            enabled_collection_count = sum(
-                1 for bucket in enabled_collections.values() if isinstance(bucket, dict) for v in bucket.values() if v
-            )
-        else:
-            enabled_collection_count = 0
-        stats = self._read_sync_stats_io()
-        return {
-            "last_sync": stats.last_sync,
-            "last_attempt": stats.last_attempt,
-            "platforms": enabled_platform_count,
-            "collections": enabled_collection_count,
-            "roms": stats.rom_count,
-            "total_shortcuts": stats.rom_count,
-            "resumable_games": stats.resumable_games,
-            "has_completion_stamp": stats.has_completion_stamp,
-        }
-
-    def _read_sync_stats_io(self) -> _SyncStatsReading:
-        """Read the run history, the bound-ROM count and the surviving skip authority from SQLite.
-
-        ``last_sync`` is the ``finished_at`` of the latest completed ``SyncRun``;
-        ``last_attempt`` surfaces the newest cancelled/interrupted/paused/errored run when
-        it is newer than that (see :meth:`_last_attempt`); the ROM count is the
-        bound-shortcut count in ``roms``.
-
-        The last two are what makes the panel's resume offer honest, and
-        they are two facts rather than one because Tender keeps **two** kinds
-        of durable progress. A **completion stamp** makes the next run pass over a
-        whole platform or collection at fetch time; a **recorded launch command**
-        makes it pass over one game at apply time. Both survive a stopped run and
-        both are cleared together by Force Full Sync, which is the entire #1789
-        defect: the offer used to be derived from the run history, which Force
-        Full Sync deliberately preserves (#1318), so it outlived the progress it
-        promised to continue.
-
-        Neither fact subsumes the other, so the offer reads both. A run cancelled
-        inside its very first platform unit has written shortcuts and recorded
-        their launch commands but reached no final chunk, so it holds recorded
-        games and no stamp — and it is a genuine resume, because the next run
-        really does less work. In the other direction, a row predating migration
-        015 carries a NULL recorded value while its platform's stamp survives, so
-        an upgraded install can hold stamps with zero recorded games and still
-        skip those platforms wholesale. Counting only one kind declares one of
-        these two a fresh start when it is not.
-
-        Everything here rides in the read UoW that already scans ``roms``: the
-        recorded-game count is one more condition inside that same loop (``iter_all``
-        already selects ``applied_launch_options``), and each stamp probe is a
-        ``SELECT 1 … LIMIT 1`` over a leaf table. The panel mount pays nothing
-        measurable for any of it.
-        """
-        with self._uow_factory() as uow:
-            completed = uow.sync_runs.get_latest_completed()
-            terminal = uow.sync_runs.get_latest_terminal()
-            rom_count = 0
-            resumable_games = 0
-            for rom in uow.roms.iter_all():
-                if rom.shortcut_app_id is None:
-                    continue
-                rom_count += 1
-                # Bound AND recorded, never recorded alone. ``classify_roms``
-                # (``domain/sync_diff.py``) sends an unbound row down the NEW branch
-                # — ``if not reg or not reg.get("app_id")`` — before it ever reads
-                # the recorded value, so a recorded command with no shortcut is not
-                # skip authority: the next run has to mint the shortcut regardless.
-                # Requiring the binding is therefore what makes this count fall to
-                # zero after Data Management's remove-all by construction: unbinding
-                # keeps the row and its recorded command on purpose (ADR-0007), so
-                # a count over all rows would keep offering a resume of shortcuts
-                # that no longer exist. Do not "simplify" this to every row.
-                if rom.applied_launch_options is not None:
-                    resumable_games += 1
-            has_completion_stamp = uow.platform_sync_state.has_any() or uow.collection_sync_state.has_any()
-        return _SyncStatsReading(
-            last_sync=completed.finished_at if completed is not None else None,
-            last_attempt=self._last_attempt(completed, terminal),
-            rom_count=rom_count,
-            resumable_games=resumable_games,
-            has_completion_stamp=has_completion_stamp,
-        )
-
-    @staticmethod
-    def _last_attempt(completed: SyncRun | None, terminal: SyncRun | None) -> dict[str, str] | None:
-        """The newest cancelled/interrupted/paused/errored run, but only when it is newer than the last completed one.
-
-        A run that ended without completing (cancelled, interrupted, paused, or errored)
-        still applied shortcuts; without this the last-completed-only ``last_sync``
-        read reports "Never" even after thousands of games synced. Returns ``None``
-        when the newest terminal run completed cleanly (``last_sync`` already covers
-        it) or when a completed run is at least as recent as the attempt.
-        ``finished_at`` is guaranteed set on a terminal run
-        (mark_cancelled/mark_interrupted/mark_errored stamp it).
-        """
-        if terminal is None or terminal.status == "completed":
-            return None
-        if completed is not None and (terminal.finished_at or "") <= (completed.finished_at or ""):
-            return None
-        return {"finished_at": terminal.finished_at or "", "status": terminal.status}
-
-    def get_sync_runs(self) -> dict[str, Any]:
-        """Return the newest recorded sync runs, newest first.
-
-        At most :data:`SYNC_RUN_HISTORY_LIMIT` runs of any status, each carrying
-        its plan, its outcome and its timestamps verbatim from the ``SyncRun``
-        aggregate. A field the run never recorded stays ``None`` — a run that
-        did not complete has no completed platform/collection lists, and its
-        status is what says so, so an empty list would claim it finished having
-        synced nothing.
-        """
-        return {"success": True, "runs": self._read_sync_runs_io()}
-
-    def _read_sync_runs_io(self) -> list[dict[str, Any]]:
-        with self._uow_factory() as uow:
-            runs = uow.sync_runs.iter_recent(SYNC_RUN_HISTORY_LIMIT)
-        return [
-            {
-                "id": run.id,
-                "started_at": run.started_at,
-                "finished_at": run.finished_at,
-                "status": run.status,
-                "platforms_planned": run.platforms_planned,
-                "roms_planned": run.roms_planned,
-                "platforms_completed": run.platforms_completed,
-                "collections_completed": run.collections_completed,
-                "error": run.error,
-            }
-            for run in runs
-        ]
-
-
-def _reachable_row_count(rows: list[Rom], dropped: set[int]) -> int:
-    """How many of *rows* the platform count states: the reachable ones, less *dropped*.
-
-    What a binding reaches is :func:`domain.sibling_resolution.reachable_rom_ids`.
-    *dropped* is the rows the last completed fetch of their platform did not
-    return, and the rows carrying a gone-from-RomM mark
-    (:func:`domain.fetch_generation.gone_from_romm_ids`) — the same set the
-    removed-game cleanup lists. They stay
-    reachable and are left out because RomM no longer serves them — the rule and
-    its edges are ``docs/architecture/qam-panel.md``'s. They are excluded from
-    the count and not from the GROUPING, because the group's membership and its
-    binding are facts about every row: a group whose binding sits on a dropped
-    row still reaches its surviving versions through that shortcut.
-    """
-    return len(reachable_rom_ids(rows) - dropped)

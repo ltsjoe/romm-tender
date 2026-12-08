@@ -13,6 +13,7 @@ import { getRommConnectionState, onRommConnectionChange } from "../utils/connect
 import type { SaveStatus, SyncConflict, SaveSlotSummary, LastKnownSlots } from "../types";
 import { scrollFocusedToCenter } from "../utils/scrollHelpers";
 import { MUTED_COLOR, sortSaveSlots, filterSaveSlotsForDisplay } from "../utils/saveHelpers";
+import { emptySlotLine } from "../utils/saveSyncStatement";
 import { renderLastKnownSlots } from "./saves/LastKnownSlotList";
 import { NewSlotModal } from "./saves/NewSlotModal";
 import { SlotPanel } from "./saves/SlotPanel";
@@ -20,8 +21,9 @@ import { ConnectingIndicator } from "./saves/ConnectingIndicator";
 import { renderSaveFileRow } from "./saves/SaveFileRow";
 import { useCopyToSlot } from "./saves/useCopyToSlot";
 import { detach } from "../utils/detach";
+import { showToast } from "../utils/toast";
 import { announceSaveSync } from "../utils/saveSyncEvents";
-import { strandedVersionNotice } from "../utils/saveSlotWording";
+import { SLOT_SWITCHING_OFFLINE_NOTICE, strandedVersionNotice } from "../utils/saveSlotWording";
 import { executeSlotSwitch, findStrandedVersion, type StrandedVersion } from "../utils/saveSlotFlow";
 
 interface SavesTabProps {
@@ -40,6 +42,8 @@ interface SavesTabProps {
    *  landed — read-only, and never a source for `activeSlot` (#1755). */
   lastKnownSlots: LastKnownSlots | null;
   slotsLoading: boolean;
+  /** What the active slot reads while it holds no save (#2149 D3). */
+  noSaveLine: string;
   onSlotSwitched: (newSlot: string, newStatus: SaveStatus) => void;
 }
 
@@ -53,6 +57,7 @@ export const SavesTab: FC<SavesTabProps> = ({
   availableSlots,
   lastKnownSlots,
   slotsLoading,
+  noSaveLine,
   onSlotSwitched,
 }) => {
   const [newSlotError, setNewSlotError] = useState<string | null>(null);
@@ -121,7 +126,7 @@ export const SavesTab: FC<SavesTabProps> = ({
         color: "#d94126",
       }}
     >
-      {"RomM is offline — slot switching is disabled until the server is reachable. This prevents save sync conflicts."}
+      {SLOT_SWITCHING_OFFLINE_NOTICE}
     </div>
   ) : null;
 
@@ -175,6 +180,12 @@ export const SavesTab: FC<SavesTabProps> = ({
               onSlotSwitched(name, outcome.saveStatus);
               return;
             }
+            if (outcome.partial) {
+              // Toasted as a slot panel toasts it, so both surfaces show a
+              // partial answer the same way.
+              showToast(outcome.message);
+              return;
+            }
             if (outcome.reason !== null) {
               detach(debugLog(`SavesTab: new slot switch failed: ${outcome.reason}`));
             }
@@ -209,11 +220,16 @@ export const SavesTab: FC<SavesTabProps> = ({
         </div>
       );
     } else {
-      unslottedFilesSection = (
-        <div key="no-files" style={{ fontSize: "13px", color: MUTED_COLOR, fontStyle: "italic", marginBottom: "12px" }}>
-          No save files tracked yet
-        </div>
-      );
+      const line = emptySlotLine(saveStatus, noSaveLine);
+      unslottedFilesSection =
+        line === null ? null : (
+          <div
+            key="no-files"
+            style={{ fontSize: "13px", color: MUTED_COLOR, fontStyle: "italic", marginBottom: "12px" }}
+          >
+            {line}
+          </div>
+        );
     }
   }
 
@@ -235,14 +251,17 @@ export const SavesTab: FC<SavesTabProps> = ({
           <SlotPanel
             // Whether the slot is active is part of the key: a panel reads
             // `defaultExpanded` once, so only a remount opens the new active slot
-            // and closes the old one, and every other panel keeps its state.
-            key={`panel-${slot.slot}-${isActive ? "active" : "inactive"}`}
+            // and closes the old one, and every other panel keeps its state. So is
+            // the ROM: what a panel loads belongs to the ROM it was mounted for
+            // (docs/architecture/save-file-sync-architecture.md, "The Saves tab across a game-version switch").
+            key={`panel-${romId}-${slot.slot}-${isActive ? "active" : "inactive"}`}
             romId={romId}
             slot={slot}
             isActive={isActive}
             defaultExpanded={isActive}
             saveStatus={isActive ? saveStatus : null}
             conflicts={isActive ? conflicts : []}
+            noSaveLine={noSaveLine}
             isOffline={isOffline}
             onSlotSwitched={onSlotSwitched}
             onVersionRestored={handleVersionRestored}

@@ -39,6 +39,7 @@ utilities) / `models/` (data shapes). `import-linter` enforces direction. `[CP]`
   bare-param ctors, no mixed ctors.
 - `[ours]` **Debug logging: inject the `DebugLogger` Protocol.** No per-service `_log_debug` that re-reads settings at
   call time, and no reaching for a module-level logger to bypass log-level filtering — a service is handed its logger.
+  Neither this nor the constructor shape above has a mechanical check.
 - `[ours]` **A service refuses by raising, never by returning the failure shape** — `Refused` (`lib/errors.py`), with
   the reason spelled as `.claude/rules/endpoints.md` says, or a `NamedRefused` subclass that declares only
   `reason = "…"`; a domain rule raises `DomainRefused` or a `NamedDomainRefused` subclass (`domain/refusal.py`). Work
@@ -53,8 +54,9 @@ utilities) / `models/` (data shapes). `import-linter` enforces direction. `[CP]`
 
 A Protocol (in `services/protocols/`) + an adapter implementing it + a `FakeXxxAdapter` in `conftest` + `*ServiceConfig`
 ctor decomposition. `services/saves/` and `services/library/` are the reference decompositions for shared-state
-sub-services. Sequencing for a new vertical: cross-cutting Protocols first, domain extraction next, the biggest service
-last.
+sub-services. For their wiring, `services/library/` and `services/downloads/` are the reference: `bootstrap/` builds the
+parts and hands them in, and the façade builds none of them. Sequencing for a new vertical: cross-cutting Protocols
+first, domain extraction next, the biggest service last.
 
 If a refactor breaks a `[CP]` rule, that's an architectural regression — call it out and fix it in the same PR or open a
 follow-up. `[ours]` deviations should be flagged in review but can be debated.

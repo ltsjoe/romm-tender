@@ -33,13 +33,15 @@ def _rewind_to_v4(db_path: str) -> None:
     (006's play-session outbox table absent and ``note_id`` present, 007's
     ``last_played`` column absent, 008's version-metadata columns absent, 009's
     ``last_session_start_monotonic`` column absent, 010's sibling_group_key index
-    absent, 012's platform_sync_state table absent, 015's
-    ``applied_launch_options`` column absent, 016's ``cover_source`` column
+    absent, 012's platform_sync_state table absent, 041's
+    ``shortcut_applied`` column absent, 016's ``cover_source`` column
     absent, 017's ``last_sync_server_hash`` column absent, 018's save-sync
     scalar table under its pre-rename name ``rom_save_states``, 019's
     collection_sync_state table absent, 020's fetch-generation columns
     absent, 021's ``fs_size_bytes`` column absent, 023's ``launchable``
-    column absent, and 024's answered_save_directories table absent) so the
+    column absent, 024's answered_save_directories table absent, 042's
+    ``fetched_size_bytes`` column absent, 043's ``platform_fs_slug`` column
+    absent, and 046's ``origin`` and ``folder`` columns absent) so the
     sequential 005→…→024 re-run applies cleanly.
     """
     conn = sqlite3.connect(db_path, isolation_level=None)
@@ -59,24 +61,21 @@ def _rewind_to_v4(db_path: str) -> None:
         # Reverse 008 so its ADD COLUMNs re-apply instead of duplicating.
         for column in ("sibling_group_key", "regions", "languages", "revision", "tags", "is_main_sibling"):
             conn.execute(f"ALTER TABLE roms DROP COLUMN {column}")
-        # Reverse 015 so its ADD COLUMN re-applies instead of duplicating.
-        conn.execute("ALTER TABLE roms DROP COLUMN applied_launch_options")
+        # Reverse 041 so its ADD COLUMN re-applies instead of duplicating. 015's
+        # column needs no reversal: 041 dropped it, and 015 re-adds it for 041.
+        conn.execute("ALTER TABLE roms DROP COLUMN shortcut_applied")
         # Reverse 016 so its ADD COLUMN re-applies instead of duplicating.
         conn.execute("ALTER TABLE roms DROP COLUMN cover_source")
         # Reverse 020 so its ADD COLUMN re-applies instead of duplicating. Its
         # platform_sync_state column needs no reversal — 012's whole table is
         # dropped above, so 020 re-adds the column to the re-created table.
         conn.execute("ALTER TABLE roms DROP COLUMN last_fetch_id")
-        # Reverse 021 so its ADD COLUMN re-applies instead of duplicating.
-        conn.execute("ALTER TABLE roms DROP COLUMN fs_size_bytes")
         # Reverse 026 so its ADD COLUMN re-applies instead of duplicating.
         conn.execute("ALTER TABLE roms DROP COLUMN has_file_on_disk")
         # Reverse 029 so its ADD COLUMN re-applies instead of duplicating.
         conn.execute("ALTER TABLE roms DROP COLUMN delivered_through")
         # Reverse 030 so its ADD COLUMN re-applies instead of duplicating.
         conn.execute("ALTER TABLE roms DROP COLUMN gone_from_romm")
-        # Reverse 023 so its ADD COLUMN re-applies instead of duplicating.
-        conn.execute("ALTER TABLE rom_installs DROP COLUMN launchable")
         # Reverse 024 so its CREATE TABLE re-applies instead of duplicating.
         conn.execute("DROP TABLE answered_save_directories")
         # Reverse 027 so its CREATE TABLE re-applies instead of duplicating.
@@ -86,6 +85,8 @@ def _rewind_to_v4(db_path: str) -> None:
         conn.execute("ALTER TABLE roms DROP COLUMN chosen_sgdb_id")
         # Reverse 038 so its ADD COLUMN re-applies instead of duplicating.
         conn.execute("ALTER TABLE rom_save_files DROP COLUMN last_sync_content_size")
+        # Reverse 039 so its ADD COLUMN re-applies instead of duplicating.
+        conn.execute("ALTER TABLE roms DROP COLUMN emulator_override_source")
         # Reverse 036 so its CREATE TABLEs and ADD COLUMN re-apply instead of duplicating.
         conn.execute("DROP TABLE firmware_store")
         conn.execute("DROP TABLE firmware_links")
@@ -96,6 +97,16 @@ def _rewind_to_v4(db_path: str) -> None:
         conn.execute("ALTER TABLE roms DROP COLUMN artwork_checked_at")
         # Reverse 017 so its ADD COLUMN re-applies instead of duplicating.
         conn.execute("ALTER TABLE rom_save_files DROP COLUMN last_sync_server_hash")
+        # Reverse 042 so its ADD COLUMN re-applies instead of duplicating. 021's
+        # column needs no reversal: 046 dropped it, and 021 re-adds it for 042.
+        conn.execute("ALTER TABLE rom_installs DROP COLUMN fetched_size_bytes")
+        # Reverse 046's rom_installs columns; its rebuild re-adds them.
+        conn.execute("ALTER TABLE rom_installs DROP COLUMN origin")
+        conn.execute("ALTER TABLE rom_installs DROP COLUMN folder")
+        # Reverse 043's roms column so its ADD COLUMN re-applies instead of duplicating.
+        conn.execute("ALTER TABLE roms DROP COLUMN platform_fs_slug")
+        # Reverse 045 so its RENAME re-applies instead of failing.
+        conn.execute("ALTER TABLE downloaded_bios RENAME COLUMN platform_folder TO platform_slug")
         # Reverse 018 so 005's `UPDATE rom_save_states` finds the table under its
         # pre-rename name and 018 re-applies the rename cleanly.
         conn.execute("ALTER TABLE rom_save_sync_states RENAME TO rom_save_states")

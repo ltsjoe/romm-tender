@@ -302,6 +302,36 @@ class TestListFileVersions:
         assert entry["device_syncs"][0]["device_name"] == "steamdeck"
 
     @pytest.mark.asyncio
+    async def test_a_version_names_only_the_devices_that_synced_it(self, tmp_path):
+        """RomM's placeholder for this device is left out of each version's ``device_syncs``."""
+        svc, fake = make_service(tmp_path)
+        _set_device_id(svc, "abc")
+
+        fake.saves[100] = _server_save(save_id=100, rom_id=42, slot="default", updated_at="2026-03-10T10:00:00Z")
+        synced_by_other = _server_save(save_id=60, rom_id=42, slot="default", updated_at="2026-03-05T10:00:00Z")
+        synced_by_other["device_syncs"] = [
+            {
+                "device_id": "other",
+                "device_name": "desktop",
+                "last_synced_at": "2026-03-05T10:00:00Z",
+                "is_untracked": False,
+                "is_current": True,
+            }
+        ]
+        fake.saves[60] = synced_by_other
+        synced_by_none = _server_save(save_id=50, rom_id=42, slot="default", updated_at="2026-03-01T10:00:00Z")
+        synced_by_none["device_syncs"] = []
+        fake.saves[50] = synced_by_none
+        self._setup_state(svc, tracked_id=100)
+
+        result = await svc.list_file_versions(42, "default", "pokemon.srm")
+
+        assert result["status"] == "ok"
+        by_id = {v["id"]: v for v in result["versions"]}
+        assert [ds["device_name"] for ds in by_id[60]["device_syncs"]] == ["desktop"]
+        assert by_id[50]["device_syncs"] == []
+
+    @pytest.mark.asyncio
     async def test_list_file_versions_populates_uploaded_by_us(self, tmp_path):
         """uploaded_by_us is True for IDs in own_upload_ids, False for others."""
         svc, fake = make_service(tmp_path)
@@ -944,6 +974,26 @@ class TestRollbackToVersion:
         assert save_path.read_bytes() == b"current bytes"
 
     @pytest.mark.asyncio
+    async def test_the_restore_s_download_sends_no_acknowledgement(self, tmp_path):
+        """#2664 D2: the PUT right after records this device on RomM, so the download is not acknowledged."""
+        svc, fake = make_service(tmp_path)
+        _create_save(tmp_path)
+        local_hash = _file_md5(str(tmp_path / "saves" / "gba" / "pokemon.srm"))
+        self._setup_state(svc, tmp_path, tracked_id=100, last_sync_hash=local_hash)
+        fake.saves[100] = self._tracked_save(100)
+        fake.saves[50] = _server_save(save_id=50, rom_id=42, slot="default", updated_at="2026-02-01T10:00:00Z")
+
+        result = await svc.rollback_to_version(42, "default", 50)
+
+        assert result["status"] == "ok"
+        steps = [
+            (c[0], c[1][0], c[2].get("optimistic"))
+            for c in fake.call_log
+            if c[0] in ("download_save_content", "confirm_download", "upload_save")
+        ]
+        assert steps[:2] == [("download_save_content", 50, False), ("upload_save", 42, None)]
+
+    @pytest.mark.asyncio
     async def test_rollback_ignores_confirm_download_failure(self, tmp_path):
         """confirm_download failure is non-fatal — rollback still reports ok and updates state.
 
@@ -987,7 +1037,7 @@ class TestRollbackToVersion:
     async def test_preflight_state_persisted_when_switch_raises(self, tmp_path):
         """#1012: a raising switch still persists the pre-flight's state mutations.
 
-        The pre-flight ``do_sync_rom_saves`` performs REAL uploads/downloads
+        The pre-flight ``MatrixExecutor.sync_rom_saves`` performs REAL uploads/downloads
         whose baselines/tracked-ids live only in the in-memory aggregate. If the
         destructive switch (``_rollback_to_version_io``) raises, the exception
         must propagate AND the persist must still run — otherwise the next sync

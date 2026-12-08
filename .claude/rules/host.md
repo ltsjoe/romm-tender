@@ -7,10 +7,8 @@ paths:
 
 `backend/host/` is the process, not a layer of the application: the port, the protocol, the single-instance lock, the
 lifetime, and loading the panel into Steam. Standard library only. Two `.importlinter` contracts hold it apart from the
-code it hosts — it imports nothing from `services`, `adapters`, `bootstrap` or `domain`, and **nothing but `main.py`
-imports it**. The second half is the one that rots without a check: the first service that wants to send an event
-reaches in here for the sink, and from then on the composition root is no longer the only place that knows a transport
-exists.
+code it hosts, one in each direction:
+[backend-architecture.md, "The host"](../../docs/architecture/backend-architecture.md#the-host-backendhost).
 
 None of the seven below has a mechanical check. Each of them fails green.
 
@@ -63,12 +61,11 @@ policy built from the wish refuses every request there is.
 ## 4. An event carrying a claim is awaited, never scheduled
 
 `EventSink.emit` answers whether anybody heard. Every service is handed that `emit` itself (`main.py` passes it to
-`build_application`), so the answer reaches the service that emitted, and four act on it for a prune claim on an event
+`build_application`), so the answer reaches the service that emitted, and two act on it for a prune claim on an event
 whose Steam-side work outlives the backend's: the library service for the ones it attaches to `sync_complete` and
-`sync_stale`, the download service for the one it attaches to `download_complete`, the migration service for the one on
-`migration_relaunch_options`, and the shortcut artwork service for the one on each `shortcut_artwork` batch. Each can
-only act on it if the emit was **awaited**. Scheduled as a task, the answer arrives after the claim has already been
-handed out, and a claim nobody can discharge holds off every removed-game cleanup until it expires.
+`sync_stale`, and the shortcut artwork service for the one on each `shortcut_artwork` batch. Each can only act on it if
+the emit was **awaited**. Scheduled as a task, the answer arrives after the claim has already been handed out, and a
+claim nobody can discharge holds off every removed-game cleanup until it expires.
 
 ## 5. The size cap is judged before the payload is buffered
 
@@ -120,7 +117,7 @@ that failed, never on the path where the panel came up. A refused binding is car
 button that cannot report a press is worse on that card than none.
 
 Which bundles are loaded, and the record that stops the injection when it takes the interface down, are in the invariant
-register — they span more than this package.
+register's `docs/architecture/invariants/host.md` — they span more than this package.
 
 ## And one that is not about silence at all
 

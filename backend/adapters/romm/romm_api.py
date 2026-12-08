@@ -10,6 +10,9 @@ import logging
 import urllib.parse
 from typing import TYPE_CHECKING, Any
 
+from domain.game_files import file_ids_query
+from domain.hidden_roms import hidden_rom_ids
+from domain.platform_listing import folder_without_an_id
 from lib.errors import (
     PairingCodeInvalidError,
     PairingCodeOwnerDisabledError,
@@ -18,6 +21,7 @@ from lib.errors import (
     RommApiError,
     RommForbiddenError,
     RommNotFoundError,
+    RommPlatformListingUnreadable,
     RommServerError,
     RommSyncDisabledError,
 )
@@ -31,7 +35,7 @@ from lib.romm_paging import LIST_PAGE_SIZE
 _SYNC_DISABLED_DETAIL = "Sync is disabled for this device"
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
     from adapters.romm.http import RommHttpAdapter
     from models.cover import CoverRevalidation
@@ -43,6 +47,51 @@ if TYPE_CHECKING:
     )
 
 _logger = logging.getLogger(__name__)
+
+_PLATFORMS_PATH = "/api/platforms"
+
+
+def platform_listing_of(answer: object) -> list[dict[str, Any]]:
+    """RomM's platform listing in *answer*, its answer to ``/api/platforms``.
+
+    Raises :class:`RommPlatformListingUnreadable` where Tender cannot read it
+    (#2761 D4, D8): an answer that is no list, an item that is no object, or an
+    entry with a folder (``fs_slug``) but no usable ``id``
+    (:func:`~domain.platform_listing.folder_without_an_id`) — never an empty
+    list, and never only that entry left out. Shared by
+    :meth:`RommApiAdapter.list_platforms` and the fake RomM, so both read an
+    answer alike.
+    """
+    if not isinstance(answer, list):
+        raise RommPlatformListingUnreadable(f"RomM answered with a {type(answer).__name__}, not a list")
+    listing: list[Any] = answer
+    no_objects = [item for item in listing if not isinstance(item, dict)]
+    if no_objects:
+        raise RommPlatformListingUnreadable(f"an item is a {type(no_objects[0]).__name__}, not an object")
+    folder = folder_without_an_id(listing)
+    if folder is not None:
+        raise RommPlatformListingUnreadable(f"platform {folder} has no usable id")
+    return listing
+
+
+def hidden_rom_ids_answered_by(list_hidden_roms: Callable[[], object]) -> frozenset[int] | None:
+    """Every ROM *list_hidden_roms* names as hidden by the user; ``None``, logged, where it raises or cannot be read.
+
+    ``None`` takes nothing for hidden, so a failed request never removes a
+    shortcut or offers a game as gone (#2502 D2, D5). Shared by
+    :meth:`RommApiAdapter.read_hidden_rom_ids` and the fake RomM, so both read
+    an answer alike.
+    """
+    try:
+        answer = list_hidden_roms()
+    except Exception as e:  # any failure establishes nothing
+        _logger.warning(f"The list of ROMs hidden in RomM could not be read; nothing is taken for hidden: {e}")
+        return None
+    hidden = hidden_rom_ids(answer)
+    if hidden is None:
+        _logger.warning("The list of ROMs hidden in RomM was not readable; nothing is taken for hidden")
+    return hidden
+
 
 # ``/api/play-sessions`` pagination guard: stop after this many pages so a server
 # that never returns a short page (e.g. ignores ``offset``) can't loop forever.
@@ -107,6 +156,12 @@ _TOKEN_SCOPES = [
 ]
 
 
+def _rom_content_path(rom_id: int, filename: str, file_ids: tuple[int, ...] | None) -> str:
+    """The content endpoint's path for *filename*, asking for exactly *file_ids* where given."""
+    query = file_ids_query(file_ids) if file_ids is not None else ""
+    return f"/api/roms/{rom_id}/content/{urllib.parse.quote(filename, safe='')}{query}"
+
+
 def _platform_filter(platform_ids: Sequence[int] | None) -> str:
     """The ``platform_ids`` query fragment, one repetition per id; empty for ``None`` or no ids.
 
@@ -155,7 +210,8 @@ class RommApiAdapter:
         return self._client.request_once("/api/heartbeat", timeout=self._PROBE_TIMEOUT_SECONDS)
 
     def list_platforms(self) -> list[dict[str, Any]]:
-        return self._request_listing("/api/platforms")
+        """RomM's platform listing, read by :func:`platform_listing_of`."""
+        return platform_listing_of(self._client.request(_PLATFORMS_PATH))
 
     def get_current_user(self) -> dict[str, Any]:
         return self._client.request("/api/users/me")
@@ -184,6 +240,14 @@ class RommApiAdapter:
             f"/api/roms?platform_ids={platform_id}&limit=1{_NEWEST_FIRST}{_LIST_AGGREGATIONS_DISABLED}"
         )
 
+    def list_hidden_roms(self) -> dict[str, Any]:
+        """RomM's list of the ROMs this user hid, one item at most; its ``rom_id_index`` names every one."""
+        return self._client.request(f"/api/roms?statuses=hidden&limit=1{_LIST_AGGREGATIONS_DISABLED}")
+
+    def read_hidden_rom_ids(self) -> frozenset[int] | None:
+        """Every ROM the user hid in RomM, by :func:`hidden_rom_ids_answered_by` over :meth:`list_hidden_roms`."""
+        return hidden_rom_ids_answered_by(self.list_hidden_roms)
+
     def download_rom_content(
         self,
         rom_id: int,
@@ -193,15 +257,18 @@ class RommApiAdapter:
         *,
         resume: bool = False,
         on_meta: Any = None,
+        file_ids: tuple[int, ...] | None = None,
     ) -> None:
-        quoted_filename = urllib.parse.quote(filename, safe="")
         self._client.download(
-            f"/api/roms/{rom_id}/content/{quoted_filename}",
+            _rom_content_path(rom_id, filename, file_ids),
             dest,
             progress_callback,
             resume=resume,
             on_meta=on_meta,
         )
+
+    def rom_content_url(self, rom_id: int, filename: str, file_ids: tuple[int, ...] | None = None) -> str:
+        return self._client.url_for(_rom_content_path(rom_id, filename, file_ids))
 
     def download_cover(
         self, cover_url: str, dest: str, *, etag: str | None = None, last_modified: str | None = None
@@ -330,6 +397,7 @@ class RommApiAdapter:
         slot: str | None = None,
         overwrite: bool = False,
         autocleanup_limit: int | None = None,
+        content_hash: str | None = None,
     ) -> dict[str, Any]:
         params = f"rom_id={rom_id}&emulator={urllib.parse.quote(emulator, safe='')}"
         if device_id is not None:
@@ -338,6 +406,8 @@ class RommApiAdapter:
             params += f"&slot={urllib.parse.quote(slot, safe='')}"
         if overwrite:
             params += "&overwrite=true"
+        if content_hash is not None:
+            params += f"&content_hash={urllib.parse.quote(content_hash, safe='')}"
         if save_id is not None:
             return self._client.upload_multipart(f"/api/saves/{save_id}?{params}", file_path, method="PUT")
         # POST creates the save entry and is the only path that stacks versions —
@@ -347,9 +417,6 @@ class RommApiAdapter:
         if autocleanup_limit is not None:
             params += f"&autocleanup=true&autocleanup_limit={autocleanup_limit}"
         return self._client.upload_multipart(f"/api/saves?{params}", file_path, method="POST")
-
-    def download_save(self, save_id: int, dest_path: str) -> None:
-        self._client.download(f"/api/saves/{save_id}/content", dest_path)
 
     def download_save_content(
         self,
@@ -365,11 +432,11 @@ class RommApiAdapter:
             path += f"?device_id={urllib.parse.quote(device_id, safe='')}&optimistic={opt}"
         self._client.download(path, dest_path)
 
-    def confirm_download(self, save_id: int, device_id: str) -> dict[str, Any]:
-        return self._client.post_json(
-            f"/api/saves/{save_id}/downloaded",
-            {"device_id": device_id},
-        )
+    def confirm_download(self, save_id: int, device_id: str, *, content_hash: str | None = None) -> dict[str, Any]:
+        body = {"device_id": device_id}
+        if content_hash is not None:
+            body["content_hash"] = content_hash
+        return self._client.post_json(f"/api/saves/{save_id}/downloaded", body)
 
     def get_save_summary(self, rom_id: int) -> dict[str, Any]:
         return self._client.request(f"/api/saves/summary?rom_id={rom_id}")

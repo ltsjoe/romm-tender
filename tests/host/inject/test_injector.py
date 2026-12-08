@@ -22,7 +22,7 @@ from host.inject.recovery import RUNNING_APPS_EXPRESSION, ListedApp
 from host.inject.reload_limit import RELOAD_LIMIT_FILENAME, RELOAD_WINDOW_SECONDS
 from host.inject.watchdog import INJECT_FORCE, INJECT_OFF, WATCHDOG_FILENAME, CrashWatchdog, Fingerprint
 from host.protocol import ReloadOutlook
-from tests.host.conftest import close_at_once, close_listener, free_port
+from tests.host.conftest import close_at_once, close_listener, free_port, wait_until
 from tests.host.inject.fake_debugger import FakeDebugger, FakePage, FakeTarget, refuse
 
 LOGGER = logging.getLogger("test_injector")
@@ -49,13 +49,6 @@ def a_page(*, decky_is_serving: bool = False) -> FakePage:
         marker_expression=marker_present_expression(MARKER),
         ready_expression=choose_bundles(decky_is_serving=decky_is_serving).ready_when,
     )
-
-
-async def wait_until(predicate, *, timeout: float = 5.0) -> None:
-    """Wait for *predicate*, or fail the test saying it never came true."""
-    async with asyncio.timeout(timeout):
-        while not predicate():
-            await asyncio.sleep(0.01)
 
 
 class FakePanel:
@@ -190,6 +183,44 @@ async def injecting(tmp_path):
             await running.debugger.stop()
 
 
+class TestWhatItSendsForTheApplication:
+    """The one thing the host does in Steam for the application: execute a ``steam://`` URL."""
+
+    async def test_a_url_is_executed_in_the_attached_renderer(self, injecting):
+        running = await injecting()
+        await wait_until(lambda: running.page.marker)
+
+        sent = await running.injector.execute_steam_url("steam://forceinputappid/769")
+
+        assert sent is True
+        assert running.page.evaluated[-1] == 'SteamClient.URL.ExecuteSteamURL("steam://forceinputappid/769")'
+
+    async def test_the_url_reaches_the_expression_only_as_a_json_string(self, injecting):
+        running = await injecting()
+        await wait_until(lambda: running.page.marker)
+        url = 'steam://x/"); window.evil("'
+
+        await running.injector.execute_steam_url(url)
+
+        assert running.page.evaluated[-1] == f"SteamClient.URL.ExecuteSteamURL({json.dumps(url)})"
+        assert running.page.evaluated[-1] == 'SteamClient.URL.ExecuteSteamURL("steam://x/\\"); window.evil(\\"")'
+
+    async def test_a_page_that_throws_is_a_url_that_did_not_go_out(self, injecting):
+        running = await injecting()
+        await wait_until(lambda: running.page.marker)
+        # The fake page throws for every expression it does not recognise once this is set.
+        running.page.bootstrap_raises = True
+
+        assert await running.injector.execute_steam_url("steam://forceinputappid/769") is False
+
+    async def test_with_the_panel_not_loaded_at_all_nothing_goes_out(self, injecting):
+        running = await injecting(override=INJECT_OFF)
+        await running.task
+
+        assert await running.injector.execute_steam_url("steam://forceinputappid/769") is False
+        assert running.page.evaluated == []
+
+
 class TestWhatItReadsForTheApplication:
     """The two readings the host hands on: Steam's running apps, and when the reload limit frees up."""
 
@@ -222,12 +253,17 @@ class TestWhatItReadsForTheApplication:
 
         assert await running.injector.running_apps() == ()
 
-    async def test_a_list_steam_would_not_give_is_no_reading(self, injecting):
+    async def test_a_list_steam_would_not_give_is_no_reading_and_its_reason_is_logged(self, injecting, caplog):
         running = await injecting()
         await wait_until(lambda: running.page.marker)
         running.page.running_apps = None
 
-        assert await running.injector.running_apps() is None
+        with caplog.at_level(logging.DEBUG, logger="test_injector"):
+            assert await running.injector.running_apps() is None
+        assert any(
+            "Steam's running apps could not be read: Steam's list of running apps could not be read" in r.message
+            for r in caplog.records
+        )
 
     async def test_with_the_panel_not_loaded_at_all_no_reading_can_be_taken(self, injecting):
         running = await injecting(override=INJECT_OFF)

@@ -42,13 +42,6 @@ _SYNC_COLUMNS = (
     "revision",
     "tags",
     "is_main_sibling",
-    # The server-reported ROM size in bytes (#1395). Like the version dimensions
-    # above (and unlike the user pins), it is a server-derived fact that rides
-    # the UPSERT and refreshes every sync — set directly from the fetched dict,
-    # no confirmed-else-preserved merge. NULL = unknown.
-    "fs_size_bytes",
-    # Whether RomM holds a file for the ROM: server-derived like the size, set
-    # directly from the fetched dict. A STRICT 0/1 INTEGER.
     "has_file_on_disk",
     # The fetch generation that last saw this row (#1504). Server-independent
     # like the pins, but it rides the UPSERT: the reporter merges it
@@ -62,10 +55,14 @@ _SYNC_COLUMNS = (
     # The gone-from-RomM mark. Unlike the route it is NOT merged, so a
     # commit's fresh Rom writes NULL; why is docs/architecture/database-design.md.
     "gone_from_romm",
+    # The folder RomM keeps the platform in, from the ROM's payload. Merged
+    # like the fetch generation: a commit whose dict carries none keeps the
+    # existing value.
+    "platform_fs_slug",
 )
 
 # Read set: the synced columns plus the pin-only emulator_override, selected_disc,
-# applied_launch_options (the recorded applied launch command, #1383),
+# shortcut_applied (whether the sync applied the shortcut, #2221 D17),
 # chosen_sgdb_id (the SteamGridDB game the user chose) and artwork_checked_at
 # (when its automatic artwork was last checked against SteamGridDB). Like the
 # two pins, the last three are read here but written only by their own set_*()
@@ -74,8 +71,9 @@ _SELECT_COLUMNS = ", ".join(
     (
         *_SYNC_COLUMNS,
         "emulator_override",
+        "emulator_override_source",
         "selected_disc",
-        "applied_launch_options",
+        "shortcut_applied",
         "chosen_sgdb_id",
         "artwork_checked_at",
     )
@@ -90,34 +88,36 @@ def _row_to_rom(row: sqlite3.Row) -> Rom:
     # The JSON-array columns are NOT NULL DEFAULT '[]', so json.loads is always
     # safe; is_main_sibling and has_file_on_disk are STRICT 0/1 INTEGERs mapped
     # back to bool.
+    values = dict(zip(row.keys(), row, strict=True))
     return Rom(
-        rom_id=row["rom_id"],
-        platform_slug=row["platform_slug"],
-        name=row["name"],
-        fs_name=row["fs_name"],
-        shortcut_app_id=row["shortcut_app_id"],
-        last_synced_at=row["last_synced_at"],
-        cover_path=row["cover_path"],
-        cover_source=row["cover_source"],
-        igdb_id=row["igdb_id"],
-        sgdb_id=row["sgdb_id"],
-        chosen_sgdb_id=row["chosen_sgdb_id"],
-        artwork_checked_at=row["artwork_checked_at"],
-        ra_id=row["ra_id"],
-        emulator_override=row["emulator_override"],
-        selected_disc=row["selected_disc"],
-        applied_launch_options=row["applied_launch_options"],
-        sibling_group_key=row["sibling_group_key"],
-        regions=tuple(json.loads(row["regions"])),
-        languages=tuple(json.loads(row["languages"])),
-        revision=row["revision"],
-        tags=tuple(json.loads(row["tags"])),
-        is_main_sibling=bool(row["is_main_sibling"]),
-        fs_size_bytes=row["fs_size_bytes"],
-        has_file_on_disk=bool(row["has_file_on_disk"]),
-        last_fetch_id=row["last_fetch_id"],
-        delivered_through=row["delivered_through"],
-        gone_from_romm=row["gone_from_romm"],
+        rom_id=values["rom_id"],
+        platform_slug=values["platform_slug"],
+        name=values["name"],
+        fs_name=values["fs_name"],
+        shortcut_app_id=values["shortcut_app_id"],
+        last_synced_at=values["last_synced_at"],
+        cover_path=values["cover_path"],
+        cover_source=values["cover_source"],
+        igdb_id=values["igdb_id"],
+        sgdb_id=values["sgdb_id"],
+        chosen_sgdb_id=values["chosen_sgdb_id"],
+        artwork_checked_at=values["artwork_checked_at"],
+        ra_id=values["ra_id"],
+        emulator_override=values["emulator_override"],
+        emulator_override_source=values["emulator_override_source"],
+        selected_disc=values["selected_disc"],
+        shortcut_applied=bool(values["shortcut_applied"]),
+        sibling_group_key=values["sibling_group_key"],
+        regions=tuple(json.loads(values["regions"])),
+        languages=tuple(json.loads(values["languages"])),
+        revision=values["revision"],
+        tags=tuple(json.loads(values["tags"])),
+        is_main_sibling=bool(values["is_main_sibling"]),
+        has_file_on_disk=bool(values["has_file_on_disk"]),
+        last_fetch_id=values["last_fetch_id"],
+        delivered_through=values["delivered_through"],
+        gone_from_romm=values["gone_from_romm"],
+        platform_fs_slug=values["platform_fs_slug"],
     )
 
 
@@ -188,34 +188,26 @@ class SqliteRomRepository(BaseRepository):
                 rom.revision,
                 json.dumps(list(rom.tags)),
                 int(rom.is_main_sibling),
-                rom.fs_size_bytes,
                 int(rom.has_file_on_disk),
                 rom.last_fetch_id,
                 rom.delivered_through,
                 rom.gone_from_romm,
+                rom.platform_fs_slug,
             ),
         )
 
-    def set_emulator_override(self, rom_id: int, label: str | None) -> None:
-        """Write (or clear) the per-game emulator override for ``rom_id``.
+    def set_emulator_override(self, rom_id: int, label: str | None, source: str | None) -> None:
+        """Write (or clear) the per-game emulator override for ``rom_id``, with its emulator source.
 
         ``label`` is the core label to pin, or ``None`` to store SQL NULL
-        (follow the system default). This is the only write path for the column
-        — the sync UPSERT in :meth:`save` never touches it.
+        (follow the system default); ``source`` the kind of the emulator source
+        it was chosen from, ``None`` with no pick. This is the only write path
+        for the two columns — the sync UPSERT in :meth:`save` never touches them.
         """
         self._conn.execute(
-            "UPDATE roms SET emulator_override = ? WHERE rom_id = ?",
-            (label, rom_id),
+            "UPDATE roms SET emulator_override = ?, emulator_override_source = ? WHERE rom_id = ?",
+            (label, source, rom_id),
         )
-
-    def get_all_emulator_overrides(self) -> dict[int, str]:
-        """Return ``rom_id`` -> pinned core label for every ROM with an override.
-
-        Rows whose ``emulator_override`` is NULL (no override) are omitted, so
-        the map holds only the ROMs that deviate from the system default.
-        """
-        cursor = self._conn.execute("SELECT rom_id, emulator_override FROM roms WHERE emulator_override IS NOT NULL")
-        return {row["rom_id"]: row["emulator_override"] for row in cursor}
 
     def set_selected_disc(self, rom_id: int, filename: str | None) -> None:
         """Write (or clear) the per-game disc selection for ``rom_id``.
@@ -230,19 +222,17 @@ class SqliteRomRepository(BaseRepository):
             (filename, rom_id),
         )
 
-    def set_applied_launch_options(self, rom_id: int, launch_options: str | None) -> None:
-        """Record the ``launch_options`` last written to ``rom_id``'s shortcut (#1383).
+    def set_shortcut_applied(self, rom_id: int, applied: bool) -> None:
+        """Write whether the sync applied ``rom_id``'s shortcut, as ``Rom.record_shortcut_applied`` has just set it.
 
-        ``launch_options`` is the full launch command that was applied (``""`` for
-        an uninstalled ROM), or ``None`` to leave it "unknown". The delta apply
-        reads this back to skip already-correct shortcuts. This is the only write
-        path for the column — the sync UPSERT in :meth:`save` never touches it, so
-        a re-sync of an unchanged row (which never re-acks it) preserves the
-        recorded value.
+        The delta apply reads this back to skip already-correct shortcuts. This
+        is the only write path for the column but Force Full Sync's clear — the
+        sync UPSERT in :meth:`save` never touches it, so a re-sync of an
+        unchanged row (which never re-acks it) keeps it.
         """
         self._conn.execute(
-            "UPDATE roms SET applied_launch_options = ? WHERE rom_id = ?",
-            (launch_options, rom_id),
+            "UPDATE roms SET shortcut_applied = ? WHERE rom_id = ?",
+            (int(applied), rom_id),
         )
 
     def set_chosen_sgdb_id(self, rom_id: int, sgdb_id: int | None) -> None:
@@ -269,31 +259,14 @@ class SqliteRomRepository(BaseRepository):
             (checked_at, rom_id),
         )
 
-    def clear_all_applied_launch_options(self) -> None:
-        """Reset every ROM's recorded launch command to "unknown" (NULL).
+    def clear_all_shortcut_applied(self) -> None:
+        """Mark every ROM's shortcut as not applied.
 
-        The Force Full Sync escape hatch: NULL never matches a target, so the
-        next apply re-touches every shortcut instead of delta-skipping it —
-        the repair path for Steam-side drift the recorded value cannot see
-        (e.g. a manually edited shortcut).
+        The Force Full Sync escape hatch: the next apply re-touches every
+        shortcut instead of delta-skipping it — the repair path for Steam-side
+        drift the record cannot see (e.g. a manually edited shortcut).
         """
-        self._conn.execute("UPDATE roms SET applied_launch_options = NULL")
-
-    def set_fs_size_bytes(self, rom_id: int, size: int | None) -> None:
-        """Write the server-reported ROM size for ``rom_id`` — the download write-back (#1395).
-
-        A between-syncs freshness top-up: a completed download stamps the size
-        from the ROM detail it already fetched, so the game-detail UI shows the
-        downloaded ROM's size without waiting for the next sync. Unlike the pin
-        columns (``emulator_override`` / ``selected_disc`` / ``applied_launch_options``),
-        ``fs_size_bytes`` ALSO rides the sync UPSERT in :meth:`save`, so a later
-        re-sync re-writes the same authoritative server value — the two write
-        paths never conflict. ``size`` is the byte count, or ``None`` for SQL NULL.
-        """
-        self._conn.execute(
-            "UPDATE roms SET fs_size_bytes = ? WHERE rom_id = ?",
-            (size, rom_id),
-        )
+        self._conn.execute("UPDATE roms SET shortcut_applied = 0")
 
     def delete(self, rom_id: int) -> None:
         self._conn.execute("DELETE FROM roms WHERE rom_id = ?", (rom_id,))
@@ -302,10 +275,10 @@ class SqliteRomRepository(BaseRepository):
         for row in self._conn.execute(f"SELECT {_SELECT_COLUMNS} FROM roms"):
             yield _row_to_rom(row)
 
-    def iter_by_platform(self, platform_slug: str) -> Iterator[Rom]:
+    def iter_by_platform_folder(self, platform_folder: str) -> Iterator[Rom]:
         cursor = self._conn.execute(
-            f"SELECT {_SELECT_COLUMNS} FROM roms WHERE platform_slug = ?",
-            (platform_slug,),
+            f"SELECT {_SELECT_COLUMNS} FROM roms WHERE platform_fs_slug = ?",
+            (platform_folder,),
         )
         for row in cursor:
             yield _row_to_rom(row)
@@ -327,8 +300,8 @@ class SqliteRomRepository(BaseRepository):
     def count_bound(self) -> int:
         return int(self._conn.execute("SELECT COUNT(*) FROM roms WHERE shortcut_app_id IS NOT NULL").fetchone()[0])
 
-    def get_bound_platform_slugs(self) -> set[str]:
+    def get_bound_platform_folders(self) -> set[str]:
         cursor = self._conn.execute(
-            "SELECT DISTINCT platform_slug FROM roms WHERE shortcut_app_id IS NOT NULL AND platform_slug != ''"
+            "SELECT DISTINCT platform_fs_slug FROM roms WHERE shortcut_app_id IS NOT NULL AND platform_fs_slug != ''"
         )
-        return {row["platform_slug"] for row in cursor}
+        return {row["platform_fs_slug"] for row in cursor}

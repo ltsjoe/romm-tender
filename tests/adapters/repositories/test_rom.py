@@ -8,7 +8,7 @@ import pytest
 
 from domain.playtime import Playtime
 from domain.rom import Rom
-from domain.rom_install import RomInstall
+from domain.rom_install import InstallOrigin, RomInstall
 from domain.rom_metadata import RomMetadata
 from domain.rom_save_sync_state import RomSaveSyncState
 
@@ -16,10 +16,11 @@ if TYPE_CHECKING:
     from adapters.repositories.unit_of_work import SqliteUnitOfWork
 
 
-def _rom(rom_id: int, *, platform: str = "snes", app_id: int = 1000) -> Rom:
+def _rom(rom_id: int, *, platform: str = "snes", app_id: int = 1000, folder: str | None = None) -> Rom:
     return Rom(
         rom_id=rom_id,
         platform_slug=platform,
+        platform_fs_slug=folder,
         name=f"Game {rom_id}",
         fs_name=f"game_{rom_id}.sfc",
         shortcut_app_id=app_id,
@@ -71,6 +72,32 @@ class TestDeliveredThrough:
         loaded = uow.roms.get(1)
         assert loaded is not None
         assert loaded.delivered_through == route
+
+
+class TestPlatformFolder:
+    def test_the_folder_romm_keeps_the_platform_in_round_trips(self, uow: SqliteUnitOfWork):
+        uow.roms.save(Rom.synced(**_SYNCED, platform_fs_slug="gc"))
+
+        loaded = uow.roms.get(42)
+        assert loaded is not None
+        assert loaded.platform_fs_slug == "gc"
+
+    def test_a_row_the_sync_has_not_written_one_for_holds_none(self, uow: SqliteUnitOfWork):
+        uow.roms.save(Rom.synced(**_SYNCED, platform_fs_slug=""))
+
+        loaded = uow.roms.get(42)
+        assert loaded is not None
+        assert loaded.platform_fs_slug is None
+
+
+_SYNCED = {
+    "rom_id": 42,
+    "platform_slug": "ngc",
+    "name": "Game",
+    "fs_name": "game.iso",
+    "shortcut_app_id": 1000,
+    "synced_at": "2026-01-01T00:00:00Z",
+}
 
 
 class TestGoneFromRomm:
@@ -265,14 +292,6 @@ class TestIteration:
         ids = {rom.rom_id for rom in uow.roms.iter_all()}
         assert ids == {1, 2, 3}
 
-    def test_iter_by_platform_returns_subset(self, uow: SqliteUnitOfWork):
-        uow.roms.save(_rom(1, platform="snes"))
-        uow.roms.save(_rom(2, platform="gba"))
-        uow.roms.save(_rom(3, platform="snes"))
-
-        snes_ids = {rom.rom_id for rom in uow.roms.iter_by_platform("snes")}
-        assert snes_ids == {1, 3}
-
     def test_count_reflects_row_count(self, uow: SqliteUnitOfWork):
         assert uow.roms.count() == 0
         uow.roms.save(_rom(1))
@@ -293,38 +312,39 @@ class TestIteration:
         assert uow.roms.count() == 3
 
 
-class TestBoundPlatformSlugs:
-    """``get_bound_platform_slugs`` — the platforms the firmware overview calls synced.
+class TestBoundPlatformFolders:
+    """``get_bound_platform_folders`` — the platforms, by their ``fs_slug``, the firmware page calls synced.
 
-    ``platform_slug`` is ``TEXT NOT NULL`` (``001_initial.sql``), so a NULL slug
-    cannot be stored; the empty slug can, and is left out.
+    A row no sync recorded a folder for (``NULL``) belongs to no platform (#2452 D17).
     """
 
     @staticmethod
     def _seed_mixed(uow: SqliteUnitOfWork) -> None:
-        unbound = _rom(4, platform="psx", app_id=6004)
+        unbound = _rom(4, platform="psx", app_id=6004, folder="psx")
         unbound.unbind_shortcut()
-        uow.roms.save(_rom(1, platform="snes", app_id=5001))
-        uow.roms.save(_rom(2, platform="snes", app_id=5002))
-        uow.roms.save(_rom(3, platform="gba", app_id=5003))
+        uow.roms.save(_rom(1, platform="snes", app_id=5001, folder="snes"))
+        uow.roms.save(_rom(2, platform="snes", app_id=5002, folder="snes-hacks"))
+        uow.roms.save(_rom(3, platform="gba", app_id=5003, folder="gba"))
         uow.roms.save(unbound)
-        uow.roms.save(_rom(5, platform="", app_id=5005))
+        uow.roms.save(_rom(5, platform="snes", app_id=5005, folder=None))
 
     def test_it_names_each_platform_with_a_bound_rom_once(self, uow: SqliteUnitOfWork):
         self._seed_mixed(uow)
 
-        assert uow.roms.get_bound_platform_slugs() == {"snes", "gba"}
+        assert uow.roms.get_bound_platform_folders() == {"snes", "snes-hacks", "gba"}
 
     def test_it_is_empty_on_an_empty_registry(self, uow: SqliteUnitOfWork):
-        assert uow.roms.get_bound_platform_slugs() == set()
+        assert uow.roms.get_bound_platform_folders() == set()
 
     def test_it_answers_what_a_scan_over_every_row_answers(self, uow: SqliteUnitOfWork):
         self._seed_mixed(uow)
 
         scanned = {
-            rom.platform_slug for rom in uow.roms.iter_all() if rom.platform_slug and rom.shortcut_app_id is not None
+            rom.platform_fs_slug
+            for rom in uow.roms.iter_all()
+            if rom.platform_fs_slug and rom.shortcut_app_id is not None
         }
-        assert uow.roms.get_bound_platform_slugs() == scanned
+        assert uow.roms.get_bound_platform_folders() == scanned
 
 
 class TestIterByGroupKey:
@@ -517,70 +537,10 @@ class TestVersionMetadata:
         assert after.sibling_group_key == "igdb:99:5"
 
 
-class TestFsSizeBytes:
-    """``fs_size_bytes`` is a sync column (#1395): the server-reported ROM size
-    rides the UPSERT and refreshes on every sync (like the version dimensions),
-    and ``set_fs_size_bytes`` is the between-syncs download write-back."""
-
-    def test_round_trips_via_get(self, uow: SqliteUnitOfWork):
-        rom = _rom(1)
-        rom.fs_size_bytes = 3_145_728
-        uow.roms.save(rom)
-
-        loaded = uow.roms.get(1)
-        assert loaded is not None
-        assert loaded.fs_size_bytes == 3_145_728
-
-    def test_none_round_trips_as_null(self, uow: SqliteUnitOfWork):
-        # A fresh Rom (no size) reads back NULL — the "unknown" state the frontend
-        # hides on.
-        uow.roms.save(_rom(1))
-        loaded = uow.roms.get(1)
-        assert loaded is not None
-        assert loaded.fs_size_bytes is None
-        assert uow._conn is not None
-        stored = uow._conn.execute("SELECT fs_size_bytes FROM roms WHERE rom_id = 1").fetchone()[0]
-        assert stored is None
-
-    def test_set_fs_size_bytes_updates_persisted_row(self, uow: SqliteUnitOfWork):
-        # The download write-back: a persisted row's size is topped up in place.
-        uow.roms.save(_rom(1))
-        uow.roms.set_fs_size_bytes(1, 8_388_608)
-
-        loaded = uow.roms.get(1)
-        assert loaded is not None
-        assert loaded.fs_size_bytes == 8_388_608
-
-    def test_set_fs_size_bytes_none_writes_sql_null(self, uow: SqliteUnitOfWork):
-        rom = _rom(1)
-        rom.fs_size_bytes = 1234
-        uow.roms.save(rom)
-        uow.roms.set_fs_size_bytes(1, None)
-
-        loaded = uow.roms.get(1)
-        assert loaded is not None
-        assert loaded.fs_size_bytes is None
-
-    def test_rides_the_upsert_and_refreshes_on_resync(self, uow: SqliteUnitOfWork):
-        # Unlike the pin columns, fs_size_bytes rides the sync UPSERT: a re-sync
-        # with a new server size OVERWRITES the prior value.
-        first = _rom(1)
-        first.fs_size_bytes = 1_000_000
-        uow.roms.save(first)
-
-        resaved = _rom(1)
-        resaved.fs_size_bytes = 2_000_000
-        uow.roms.save(resaved)
-
-        loaded = uow.roms.get(1)
-        assert loaded is not None
-        assert loaded.fs_size_bytes == 2_000_000
-
-
 class TestEmulatorOverride:
     def test_round_trips_via_get(self, uow: SqliteUnitOfWork):
         uow.roms.save(_rom(1))
-        uow.roms.set_emulator_override(1, "PCSX ReARMed")
+        uow.roms.set_emulator_override(1, "PCSX ReARMed", "retrodeck")
 
         loaded = uow.roms.get(1)
         assert loaded is not None
@@ -594,8 +554,8 @@ class TestEmulatorOverride:
 
     def test_setting_none_writes_sql_null(self, uow: SqliteUnitOfWork):
         uow.roms.save(_rom(1))
-        uow.roms.set_emulator_override(1, "PCSX ReARMed")
-        uow.roms.set_emulator_override(1, None)
+        uow.roms.set_emulator_override(1, "PCSX ReARMed", "retrodeck")
+        uow.roms.set_emulator_override(1, None, None)
 
         loaded = uow.roms.get(1)
         assert loaded is not None
@@ -605,20 +565,13 @@ class TestEmulatorOverride:
         stored = uow._conn.execute("SELECT emulator_override FROM roms WHERE rom_id = 1").fetchone()[0]
         assert stored is None
 
-    def test_get_all_overrides_omits_null_rows(self, uow: SqliteUnitOfWork):
+    def test_the_source_round_trips_beside_the_label(self, uow: SqliteUnitOfWork):
         uow.roms.save(_rom(1))
-        uow.roms.save(_rom(2))
-        uow.roms.save(_rom(3))
-        uow.roms.set_emulator_override(1, "PCSX ReARMed")
-        uow.roms.set_emulator_override(3, "Beetle PSX HW")
+        uow.roms.set_emulator_override(1, "PCSX ReARMed", "emudeck")
 
-        overrides = uow.roms.get_all_emulator_overrides()
-        assert overrides == {1: "PCSX ReARMed", 3: "Beetle PSX HW"}
-
-    def test_get_all_overrides_empty_when_none_pinned(self, uow: SqliteUnitOfWork):
-        uow.roms.save(_rom(1))
-        uow.roms.save(_rom(2))
-        assert uow.roms.get_all_emulator_overrides() == {}
+        loaded = uow.roms.get(1)
+        assert loaded is not None
+        assert (loaded.emulator_override, loaded.emulator_override_source) == ("PCSX ReARMed", "emudeck")
 
 
 class TestResyncPreservesOverride:
@@ -628,7 +581,7 @@ class TestResyncPreservesOverride:
     def test_pin_survives_resync_and_identity_still_updates(self, uow: SqliteUnitOfWork):
         rom_id = 1
         uow.roms.save(_rom(rom_id, app_id=100))
-        uow.roms.set_emulator_override(rom_id, "PCSX ReARMed")
+        uow.roms.set_emulator_override(rom_id, "PCSX ReARMed", "retrodeck")
 
         # A normal library re-sync: fresh Rom, no override, changed identity.
         resynced = _rom(rom_id, app_id=200)
@@ -701,7 +654,7 @@ class TestResyncPreservesSelectedDisc:
         """Both per-game deviations survive a re-sync independently."""
         rom_id = 1
         uow.roms.save(_rom(rom_id, app_id=100))
-        uow.roms.set_emulator_override(rom_id, "Beetle PSX HW")
+        uow.roms.set_emulator_override(rom_id, "Beetle PSX HW", "retrodeck")
         uow.roms.set_selected_disc(rom_id, "FF7 (Disc 3).cue")
 
         uow.roms.save(_rom(rom_id, app_id=200))
@@ -712,53 +665,53 @@ class TestResyncPreservesSelectedDisc:
         assert loaded.selected_disc == "FF7 (Disc 3).cue"
 
 
-class TestAppliedLaunchOptions:
-    """The recorded applied launch command (#1383) — read-back, SQL-NULL, and the
-    sync-UPSERT-preserves contract, mirroring the two pin columns above."""
+class TestShortcutApplied:
+    """Whether the sync applied the row's shortcut (#2221 D17) — read-back, the
+    default, Force Full Sync's clear, and the sync-UPSERT-preserves contract,
+    mirroring the two pin columns above."""
 
     def test_round_trips_via_get(self, uow: SqliteUnitOfWork):
         uow.roms.save(_rom(1))
-        uow.roms.set_applied_launch_options(1, "flatpak run net.retrodeck.retrodeck /game.z64")
+        uow.roms.set_shortcut_applied(1, True)
 
         loaded = uow.roms.get(1)
         assert loaded is not None
-        assert loaded.applied_launch_options == "flatpak run net.retrodeck.retrodeck /game.z64"
+        assert loaded.shortcut_applied is True
 
-    def test_defaults_to_none_when_never_recorded(self, uow: SqliteUnitOfWork):
-        # A fresh row reads NULL (unknown) — the "never skip on unknown state" contract.
+    def test_a_fresh_row_is_not_applied(self, uow: SqliteUnitOfWork):
+        # The "never skip on unknown state" contract: a new row is re-applied.
         uow.roms.save(_rom(1))
         loaded = uow.roms.get(1)
         assert loaded is not None
-        assert loaded.applied_launch_options is None
+        assert loaded.shortcut_applied is False
 
-    def test_empty_string_is_distinct_from_null(self, uow: SqliteUnitOfWork):
-        # "" (recorded uninstalled placeholder) is a real value, not NULL.
+    def test_clear_all_marks_every_row_not_applied(self, uow: SqliteUnitOfWork):
         uow.roms.save(_rom(1))
-        uow.roms.set_applied_launch_options(1, "")
+        uow.roms.save(_rom(2, app_id=200))
+        uow.roms.set_shortcut_applied(1, True)
+        uow.roms.set_shortcut_applied(2, True)
 
-        loaded = uow.roms.get(1)
-        assert loaded is not None
-        assert loaded.applied_launch_options == ""
-        assert uow._conn is not None
-        stored = uow._conn.execute("SELECT applied_launch_options FROM roms WHERE rom_id = 1").fetchone()[0]
-        assert stored == ""
+        uow.roms.clear_all_shortcut_applied()
+
+        rows = [uow.roms.get(rom_id) for rom_id in (1, 2)]
+        assert [row.shortcut_applied if row is not None else None for row in rows] == [False, False]
 
     def test_survives_resync_and_identity_still_updates(self, uow: SqliteUnitOfWork):
-        # The sync UPSERT builds a fresh Rom with applied_launch_options=None; save()
-        # must NOT wipe the recorded value, or the delta apply would re-touch a
-        # correct shortcut every sync.
+        # The sync UPSERT builds a fresh Rom with shortcut_applied=False; save()
+        # must NOT wipe the record, or the delta apply would re-touch a correct
+        # shortcut every sync.
         rom_id = 1
         uow.roms.save(_rom(rom_id, app_id=100))
-        uow.roms.set_applied_launch_options(rom_id, "flatpak run … /game.z64")
+        uow.roms.set_shortcut_applied(rom_id, True)
 
         resynced = _rom(rom_id, app_id=200)
         resynced.name = "Renamed Game"
-        assert resynced.applied_launch_options is None
+        assert resynced.shortcut_applied is False
         uow.roms.save(resynced)
 
         loaded = uow.roms.get(rom_id)
         assert loaded is not None
-        assert loaded.applied_launch_options == "flatpak run … /game.z64"
+        assert loaded.shortcut_applied is True
         assert loaded.shortcut_app_id == 200
         assert loaded.name == "Renamed Game"
 
@@ -824,6 +777,7 @@ def _seed_children(uow: SqliteUnitOfWork, rom_id: int) -> None:
             platform_slug="snes",
             system="snes",
             installed_at="2026-01-01T00:00:00Z",
+            origin=InstallOrigin.DOWNLOADED,
         )
     )
     uow.rom_metadata.save(
@@ -920,7 +874,7 @@ class TestReSaveDoesNotCascade:
 
 
 class TestHasFileOnDisk:
-    """``has_file_on_disk`` rides the sync UPSERT like ``fs_size_bytes`` (#2196)."""
+    """``has_file_on_disk`` rides the sync UPSERT (#2196)."""
 
     def test_a_rom_without_a_file_round_trips(self, uow: SqliteUnitOfWork):
         rom = _rom(1)

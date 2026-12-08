@@ -21,7 +21,7 @@ import pytest
 from _vendor.atlas.installations import RetroDeck
 
 from domain.bios_file import BiosFile
-from domain.rom_install import RomInstall
+from domain.rom_install import InstallOrigin, RomInstall
 
 from ._seed import _retrodeck_marker_path, seed_es_systems, seed_install, seed_retrodeck_not_set_up, seed_rom
 
@@ -91,7 +91,7 @@ def _seed_what_a_press_would_touch(harness) -> list[str]:
     with harness.uow_factory() as uow:
         uow.bios_files.save(
             BiosFile.mark_downloaded(
-                platform_slug="dc",
+                platform_folder="dc",
                 file_name="dc_boot.bin",
                 file_path=bios,
                 downloaded_at="2026-01-01T00:00:00",
@@ -117,12 +117,12 @@ _PRESSES: dict[str, Callable[[Any], Awaitable[dict[str, Any]]]] = {
     "start_download": lambda harness: harness.endpoints.start_download(8),
     "adopt_existing_rom": lambda harness: harness.endpoints.adopt_existing_rom(8, None, None),
     "download_platform_firmware_file": lambda harness: harness.endpoints.download_platform_firmware_file(
-        "dc", "dc_boot.bin"
+        "dc", "dc", "dc_boot.bin"
     ),
-    "download_all_firmware": lambda harness: harness.endpoints.download_all_firmware("dc", None),
+    "download_all_firmware": lambda harness: harness.endpoints.download_all_firmware("dc", "dc", None),
     "remove_rom": lambda harness: harness.endpoints.remove_rom(_ROM_ID),
     "uninstall_all_roms": lambda harness: harness.endpoints.uninstall_all_roms(),
-    "delete_platform_bios": lambda harness: harness.endpoints.delete_platform_bios("dc"),
+    "delete_platform_bios": lambda harness: harness.endpoints.delete_platform_bios("dc", "dc"),
     "start_prune": lambda harness: harness.endpoints.start_prune({"confirmed": True}),
 }
 
@@ -286,11 +286,13 @@ _TWO_SYSTEMS_XML = """\
   <system>
     <name>gba</name>
     <path>%ROMPATH%/gba</path>
+    <extension>.gba .GBA .7z .7Z .zip .ZIP</extension>
     <command label="mGBA">%EMULATOR_RETROARCH% -L %CORE_RETROARCH%/mgba_libretro.so %ROM%</command>
   </system>
   <system>
     <name>snes</name>
     <path>%ROMPATH%/snes</path>
+    <extension>.sfc .SFC .smc .SMC .7z .7Z .zip .ZIP</extension>
     <command label="Snes9x">%EMULATOR_RETROARCH% -L %CORE_RETROARCH%/snes9x_libretro.so %ROM%</command>
   </system>
 </systemList>
@@ -353,6 +355,7 @@ async def test_an_uninstall_of_a_path_outside_that_rom_folder_is_refused(harness
                 platform_slug="gba",
                 system="gba",
                 installed_at="2026-01-01T00:00:00",
+                origin=InstallOrigin.DOWNLOADED,
             )
         )
 
@@ -435,6 +438,7 @@ async def test_after_retrodeck_s_home_moves_the_move_code_keeps_its_records_righ
                 platform_slug="gba",
                 system="gba",
                 installed_at="2026-01-01T00:00:00",
+                origin=InstallOrigin.DOWNLOADED,
             )
         )
     migration = harness.app.services.migration_service
@@ -507,6 +511,7 @@ def _seed_pending_move(harness) -> tuple[str, list[str]]:
                 platform_slug="gba",
                 system="gba",
                 installed_at="2026-01-01T00:00:00",
+                origin=InstallOrigin.DOWNLOADED,
             )
         )
         uow.kv_config.set("retrodeck_home_path", harness.retrodeck_home)
@@ -607,7 +612,7 @@ async def test_under_a_marker_finding_a_game_is_still_removed_from_es_de_s_rom_f
     make(harness)
 
     removed = await harness.endpoints.remove_rom(_ROM_ID)
-    deleted = await harness.endpoints.delete_platform_bios("dc")
+    deleted = await harness.endpoints.delete_platform_bios("dc", "dc")
     harness.app.services.leftover_tmp_cleanup_service.cleanup_leftover_tmp_files()
 
     assert removed["success"] is True

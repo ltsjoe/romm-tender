@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import os
 import secrets
 from dataclasses import dataclass
@@ -111,6 +112,8 @@ ALIVE_AFTER_SECONDS = 10.0
 
 _EVALUATE = "Runtime.evaluate"
 
+_EXECUTE_STEAM_URL = "SteamClient.URL.ExecuteSteamURL({})"
+
 # The two subscriptions one attachment watches, named so a waiter can say which
 # of them answered.
 _REBUILT = "rebuilt"
@@ -160,6 +163,11 @@ class InjectionSetup:
     override: str = ""
     debugger_port: int = DEBUGGER_PORT
     decky_port: int = DECKY_LOADER_PORT
+
+    @property
+    def loads_the_panel(self) -> bool:
+        """Whether the switch leaves loading the panel into Steam on."""
+        return self.override != INJECT_OFF
 
     @classmethod
     def from_environment(
@@ -229,8 +237,24 @@ class PanelInjector:
         return self._instance
 
     async def running_apps(self) -> tuple[ListedApp, ...] | None:
-        """Steam's running apps, one reading; ``None`` where it could not be taken."""
-        return (await read_running_apps(self._evaluate_attached)).apps
+        """Steam's running apps, one reading; ``None`` where it could not be taken, logged with why."""
+        reading = await read_running_apps(self._evaluate_attached)
+        if reading.apps is None:
+            self._logger.debug(f"inject: Steam's running apps could not be read: {reading.why}")
+        return reading.apps
+
+    async def execute_steam_url(self, url: str) -> bool:
+        """Have Steam execute *url* in the context attached right now; answer whether it went out.
+
+        ``False`` where nothing is attached, the connection was lost, or the
+        page threw — the caller decides whether to try again. *url* reaches
+        the expression only as a JSON string literal.
+        """
+        try:
+            await self._evaluate_attached(_EXECUTE_STEAM_URL.format(json.dumps(url)))
+        except (CdpConnectionLost, CdpUnavailableError, TimeoutError):
+            return False
+        return True
 
     async def reload_frees_at(self) -> float | None:
         """When Steam's interface may be taken down once more; ``None`` while it may be now.

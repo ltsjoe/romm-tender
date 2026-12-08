@@ -1,7 +1,7 @@
 """Pending sync-preview snapshot held between ``sync_preview`` and ``sync_apply_delta``.
 
-Owns the typed shape of the data ``LibraryService`` stashes after a preview
-run so the subsequent apply call can act on the exact snapshot the user saw,
+Owns the typed shape of the data ``SyncPreview`` stages on the
+``LibrarySyncStateBox`` after a preview run so the subsequent apply call can act on the exact snapshot the user saw,
 and so a panel that lost its card can ask for it back. Pure data —
 construction, attribute reads, the TTL predicate; no I/O, no clock.
 """
@@ -34,11 +34,15 @@ class PreviewDelta:
     a panel that was navigated away from and remounted can be handed back what
     the user was shown rather than a second assembly of it that can drift from
     the first.
+
+    ``preferred_region`` is the region the preview ranked every sibling group
+    by.
     """
 
     preview_id: str
     created_at: float
     answer: Mapping[str, Any]
+    preferred_region: str
 
     def is_expired(self, now: float, max_age_seconds: float) -> bool:
         """Whether the snapshot is past its TTL at wall-clock *now*.

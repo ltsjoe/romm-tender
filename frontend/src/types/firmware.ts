@@ -3,7 +3,7 @@
  * file status, and the available-cores selection presented in the UI.
  */
 
-import type { AnsweringSource, EmulatorDataReason, PlatformSystemAnswer } from "./emulatorSources";
+import type { AnsweringSource, EmulatorDataReason, PlatformSystemAnswer, UnlistedSystem } from "./emulatorSources";
 
 /**
  * What the machine answers about one firmware file, in the four values the
@@ -30,9 +30,10 @@ export type FirmwareDeclaredKind = "file" | "directory";
  * `"read"` is a libretro core's own `.info`, read off the machine beside it, and
  * its description is the packager's LABEL for the file — `"(PS1 JP BIOS)"` on a
  * row named `scph5500.bin`, which is a region the name does not state.
- * `"packaged"` is the card atlas keeps for an emulator
- * shipping no declaration of its own, and its description is atlas explaining
- * the REQUIREMENT in whole sentences — "a PlayStation BIOS image — the console
+ * `"packaged"` is the declaration atlas packages in place of one the machine
+ * lacks — a standalone emulator's card, or a libretro core's declaration where
+ * its `.info` is missing — and its description is atlas explaining the
+ * REQUIREMENT in whole sentences — "a PlayStation BIOS image — the console
  * runs it before any disc, and DuckStation starts nothing without one". The two
  * are the same field and are not the same kind of prose, which is the whole
  * reason this value travels.
@@ -147,6 +148,17 @@ export interface MissingConfiguredImage {
 }
 
 /**
+ * A core option of the emulator names a file inside its folder declaration
+ * that the core does not offer — so the core starts with a BIOS from the
+ * folder's own listing. Not a verdict: the row's own verdict stands as it is.
+ * Either half is `null` where the resolver did not state it.
+ */
+export interface ConfiguredImageNotOffered {
+  emulator_label: string | null;
+  file_name: string | null;
+}
+
+/**
  * The reading's answer about one row, carried on both row shapes.
  *
  * `satisfied` is the verdict and the axis the REQUIRED counts key off: the
@@ -188,6 +200,8 @@ interface FirmwareVerdict {
   fetch_for_required?: boolean;
   /** See {@link MissingConfiguredImage}. Absent or `null` claims nothing. */
   missing_configured_image?: MissingConfiguredImage | null;
+  /** See {@link ConfiguredImageNotOffered}. Absent or `null` claims nothing. */
+  configured_image_not_offered?: ConfiguredImageNotOffered | null;
   /** The identity of the emulator whose requirement this row is, `null` for a
    *  library file no emulator claims. A row is shown with its own emulator
    *  ({@link EmulatorTab}), and an unclaimed one in the library's own section. */
@@ -201,10 +215,10 @@ interface FirmwareVerdict {
   /** What lies at the row's place — see {@link PlaceLink}. `null` for a library
    *  row, which has no place. */
   link?: PlaceLink | null;
-  /** The platform whose store copy a link of Tender's at the place points at,
-   *  where that is another platform's (`link: "linked_elsewhere"`). */
+  /** The folder in RomM of the platform whose store copy a link of Tender's at
+   *  the place points at, where that is another platform's (`link: "linked_elsewhere"`). */
   linked_for?: string | null;
-  /** The name the platform `linked_for` slugs is shown under, as the library sync last recorded it. */
+  /** The name the platform `linked_for` names is shown under, as the library sync last recorded it. */
   linked_for_name?: string | null;
   /** Why no link may go to the row's place, `null` where one may — see
    *  {@link PlaceRefusal}. */
@@ -224,12 +238,12 @@ interface FirmwareVerdict {
 
 /**
  * The RomM library file that fills a row, and how. `matched` is `content` for a
- * file whose MD5 is the one the resolver pins for the requirement, wherever RomM
- * files it; `archive_name` for an archive matched by its declared name, whose
- * contents cannot be compared; `no_checksum_name` for a requirement the resolver
- * knows no checksum for (Cemu's `keys.txt`); `null` on a library row, which
- * fills nothing. `no_checksum` is true where RomM states no checksum for the
- * file, so a download of it could not be checked and none is offered.
+ * file whose MD5 is the one the resolver pins for the requirement;
+ * `archive_name` for an archive matched by its declared name, whose contents
+ * cannot be compared; `no_checksum_name` for a requirement the resolver knows
+ * no checksum for (Cemu's `keys.txt`); `null` on a library row, which fills
+ * nothing. `no_checksum` is true where RomM states no checksum for the file,
+ * so a download of it could not be checked and none is offered.
  */
 export interface LibraryMatch {
   firmware_id: number | null;
@@ -268,10 +282,12 @@ export interface PlaceRefusal {
 
 /**
  * Why a download on this page lands in Tender's firmware store and is linked
- * nowhere: the launching emulator is one the resolver does not cover, or no
- * emulator source answers for the platform. `null` where links follow.
+ * nowhere: the launching emulator is one the resolver does not cover, no
+ * emulator source answers for the platform, why the one that would answer was
+ * not asked, or — where the source that answered has no one system for it —
+ * its {@link PlatformSystemReason}. `null` where links follow.
  */
-export type StoreOnly = "unsupported" | "no_source";
+export type StoreOnly = "unsupported" | "no_source" | EmulatorDataReason;
 
 /** What a Delete left in place: a link of Tender's into the store under a
  *  root that could not be read, or a file an older version downloaded that
@@ -367,49 +383,272 @@ interface FirmwareFile extends FirmwareVerdict {
 }
 
 /**
- * One ES-DE `<command>` classified for launch-bakeability (#1210), the shape the
- * backend `get_emulator_options` / picker payloads carry. `kind` is `"libretro"`
- * (`core_so` set to the bare core name) or `"standalone"` (`core_so` null).
- * `bakeable` is false for the `needs_setup` (`reason: "inject"`) and un-bakeable
- * forms; `reason` names why the frontend can't offer it as a clickable pick.
+ * One ES-DE `<command>` of a system (#1210), the shape the backend
+ * `get_emulator_options` / picker payloads carry. `kind` is Tender's word
+ * for what the resolver states the entry launches: `"core"` (a RetroArch core of
+ * this machine, `core_so` set to its bare name), `"program"` (an emulator program
+ * of its own) or `"foreign_core"` (a RetroArch launch naming a core this machine
+ * cannot load); `core_so` is null on the last two.
+ * `reason` is the entry's not-established note where the resolver could not
+ * establish whether its emulator is installed (worded by
+ * `utils/emulatorInstallation.ts`), `"not_installed"` where it states it is not
+ * — the one reason an entry is not offered as a pick (`isChoosable`) — and
+ * `null` otherwise. Whether Tender can start a game with an entry is the
+ * resolver's launch command, asked for one game (`GameLaunch.start_verdict`).
  *
  * `emulator` is the resolver's identity for the emulator behind the row and the
- * only field that names one for BOTH kinds — `dolphin_libretro.so` for a
- * libretro entry, `DUCKSTATION` for a standalone one. It is what a BIOS answer's
+ * only field that names one for every kind — `dolphin_libretro.so` for a core
+ * entry, `DUCKSTATION` for a program. It is what a BIOS answer's
  * entries and rows (`EmulatorTab.emulator`, `declared_by`) are keyed on, so it is the
  * join between a picker row and a BIOS answer; `core_so` carries no extension
- * and is null for every standalone emulator, and `label` identifies an entry
+ * and is null for every program, and `label` identifies an entry
  * rather than an emulator — RetroDECK lists RPCS3 as one entry by game serial
  * and another from a folder or an ISO. `null` is an emulator the resolver could
  * not identify, which nothing may be keyed on.
  *
- * One entry stands for every label that runs the same launch command —
- * RetroDECK's `LRPS2` and `PCSX2` are one entry — while one emulator launched
- * different ways is one entry per way. `labels` are the entry's labels in
- * RetroDECK's order and `name` is them joined " / ", which is what a launch
- * place prints — the BIOS part names the emulator instead
- * (docs/architecture/core-emulator-selection.md, "The BIOS part names the
- * emulator; the launch places name the entry"); `label` is the first of them,
- * the one a pick stores. An override
- * stored under any of `labels` reads as this entry (`utils/emulatorEntries.ts`).
+ * Every entry is a row of its own, in the order the resolver lists them, two
+ * labels that run one command included: ES-DE stores a choice by its label.
+ * `label` is what a pick stores and what a launch place prints. With
+ * `emulator`, `declared_index` — the entry's place in the order its source
+ * ships — is the row's join key. `is_default` marks the entry the source ships
+ * first, unless its installation could not be established; `chosen_in_frontend`
+ * the one the user chose inside ES-DE, where that is another entry.
  */
 export interface EmulatorOption {
   label: string;
-  labels: string[];
-  name: string;
-  kind: "libretro" | "standalone";
+  kind: "core" | "program" | "foreign_core";
   core_so: string | null;
   emulator: string | null;
+  declared_index: number | null;
   is_default: boolean;
-  bakeable: boolean;
+  chosen_in_frontend: boolean;
+  reason: string | null;
+}
+
+/**
+ * Why the resolver gives no complete command for a game with an entry, in Tender's words (#2221 D2,
+ * `backend/domain/start_command.py`), worded by `utils/emulatorStart.ts`.
+ */
+export type StartCommandReason =
+  | "command_unread"
+  | "desktop_file"
+  | "injected_file_unread"
+  | "no_program"
+  | "rom_root_unknown"
+  | "command_too_long"
+  | "frontend_build_unread"
+  | "environment_unread"
+  | "environment_unknown"
+  | "folder_unplaced"
+  | "entry_unknown"
+  | "systems_several"
+  | "system_unknown";
+
+/**
+ * Why the entry's installation could not be established, where the resolver gives no command for that reason —
+ * the same words an entry's `reason` carries (`utils/emulatorInstallation.ts`), worded as those are.
+ */
+export type StartInstallationReason =
+  "not_established" | "no_find_rule" | "find_rules_unread" | "lookup_unsupported" | "path_unseen";
+
+/**
+ * Why a start is refused: the answering source is one Tender starts no game through yet (#2221 D21); `source` on
+ * the start or the verdict names its kind.
+ */
+export type StartSourceReason = "source_starts_no_games";
+
+/** What is said beside a start that goes ahead: a placeholder ES-DE leaves in the command as written. */
+export interface StartRemark {
+  reason: "placeholder_unfilled";
+  placeholder: string | null;
+}
+
+/**
+ * What starting with the entry a game or a platform resolves to comes to.
+ * `starts` — nothing stands in its way, `remarks` saying what is said beside it;
+ * `cannot_start` — `reason` says why: `not_installed`, or, for a game, why the
+ * resolver gives no complete command for it (`StartCommandReason`); `choose` —
+ * there is no default, because the shipped entry's installation could not be
+ * established (`reason` is its note); `no_entry` — nothing to start with.
+ * `entry` is the label of the entry it is about — for `choose`, the shipped one.
+ */
+export interface EmulatorStart {
+  state: "starts" | "cannot_start" | "choose" | "no_entry";
+  reason: string | null;
+  entry: string | null;
+  remarks?: StartRemark[];
+  /** The kind of the answering source, with `source_starts_no_games` only. */
+  source?: string;
+}
+
+/**
+ * Whether the resolver gives a complete command for one game with one entry (#2221 D2): `reason` says why not
+ * where `starts` is false, `remarks` what is said beside a start that goes ahead.
+ */
+export interface StartCommandVerdict {
+  starts: boolean;
+  reason: StartCommandReason | StartInstallationReason | StartSourceReason | "not_installed" | null;
+  remarks: StartRemark[];
+  /** The kind of the answering source, with `source_starts_no_games` only. */
+  source?: string;
+}
+
+/** Why a launch verdict could not be established, in Tender's words. */
+export type LaunchNotEstablishedReason =
+  "system_unknown" | "systems_several" | "entry_unknown" | "catalogue_unread" | "no_source";
+
+/**
+ * Why the entry does not start the file, where the resolver states a reason of its own, in Tender's words —
+ * among them, where it read the files a disc file opens, the failure it states as the stop (#2698 D5).
+ */
+export type LaunchRefusalReason =
+  | "takes_no_folder"
+  | "nothing_to_start"
+  | "not_a_game_file"
+  | "disc_not_found"
+  | "disc_key_missing"
+  | "opened_file_missing"
+  | "track_refused"
+  | "sheet_refused"
+  | "format_refused"
+  | "path_too_long"
+  | "playlist_refused";
+
+/** A file the emulator opens and goes on without, where the file starts (#2698 D7). */
+export type LaunchGoesOnReason =
+  | "goes_on_file_missing"
+  | "goes_on_track_refused"
+  | "goes_on_sheet_refused"
+  | "goes_on_format_refused"
+  | "goes_on_path_too_long";
+
+/** What else the emulator is established to do short of the whole start: not read every disc a playlist lists (#2698 D7). */
+export type LaunchNoteReason = "playlist_discs_past_limit";
+
+/** One statement said beside a verdict (#2698 D8): its word, and the name of the file it is about, or `null`. */
+export interface LaunchStatement {
+  reason:
+    | LaunchStoppedShortReason
+    | LaunchGoesOnReason
+    | LaunchNoteReason
+    | "format_unestablished"
+    | "contents_unread"
+    | "frontend_would_not_list"
+    | "folder_holds_games"
+    | "format_unclaimed"
+    | "sandbox_path_unestablished";
+  file: string | null;
+}
+
+/** What could not be established about a file the entry starts, in Tender's words. */
+export type LaunchStoppedShortReason =
+  | "content_missing"
+  | "content_unreadable"
+  | "game_list_unread"
+  | "game_kind_unfollowed"
+  | "inside_emulator_drive"
+  | "emulator_drive_unknown"
+  | "savestate_unread"
+  | "image_layout_unread"
+  | "encryption_unread"
+  | "key_untested"
+  | "key_folder_unknown"
+  | "disc_folder_set"
+  | "disc_folder_unknown"
+  | "content_unchecked"
+  | "version_dependent"
+  | "opened_format_unread"
+  | "opened_content_unread"
+  | "opened_file_unread"
+  | "patch_setting_unread"
+  | "opens_past_bound"
+  | "path_too_long_unchecked"
+  | "folder_route_unread";
+
+/**
+ * Whether one installed game's file starts with one emulator entry, as the
+ * resolver answers it (#2195 D2); which states refuse a start is
+ * `utils/gameLaunch.ts`'s. `entry` is the label it was asked with, `system` the key of the system it was
+ * asked as (`null` where it was asked by several pairs), `platform_name` the name the game page shows the
+ * game's platform under, which the sentences name (D36), and `file` the file's name;
+ * `starts_from` is the system's extension list, the names the frontend lists (for `frontend_would_not_list`),
+ * `other_entries` the entries established to start the file (for
+ * `not_this_emulator`), and `install_in` the system's entries that install
+ * it — for `needs_installing` alone, empty where the system has an entry for
+ * none of the emulators known to, `null` otherwise.
+ * `reason` is the resolver's reason in Tender's words, `null` where it named
+ * none Tender words: why no verdict could be given (`not_established`), why the entry does not
+ * start the file on `not_this_emulator`, and what could not be established
+ * about a file that `starts` (#2195 D40), what its start goes on without, or that the emulator does not read
+ * every disc a playlist lists (#2698 D7); on a start, the first such statement, the format and archive notes left
+ * out — what a start says is `statements`.
+ * `reason_file` is the name of the file that reason is about, where the resolver names one; absent or `null`
+ * otherwise. `statements` is everything said beside the verdict, in the resolver's order (#2698 D8): each
+ * statement beside a start, and beside a refused start or a verdict not established each file it would go on
+ * without, what else it is established to do, and each thing the resolver could not establish; an answer without it
+ * is read from `reason` and the two notes below.
+ * `contents_unread` says the file is an archive whose
+ * contents were not read; `format_unestablished` that whether the entry reads
+ * this format was not established.
+ */
+export interface GameLaunch {
+  state: "starts" | "needs_installing" | "not_this_emulator" | "not_established";
+  entry: string;
+  system: string | null;
+  platform_name: string;
+  file: string;
+  extension: string;
+  starts_from: string[];
+  other_entries: string[];
+  install_in: string[] | null;
+  reason:
+    | LaunchNotEstablishedReason
+    | LaunchRefusalReason
+    | LaunchStoppedShortReason
+    | LaunchGoesOnReason
+    | LaunchNoteReason
+    | null;
+  reason_file?: string | null;
+  statements?: LaunchStatement[];
+  contents_unread: boolean;
+  format_unestablished: boolean;
+  /** The emulator menu's answers only: whether the resolver gives a complete command for the game with this entry. */
+  start_verdict?: StartCommandVerdict | null;
+}
+
+/**
+ * A stored pick whose label no longer exists in its source: `label`, the kind
+ * of that `source`, the `layer` it was stored on, and the entry `used`
+ * instead, `null` where there is none.
+ */
+export interface VanishedPick {
+  label: string;
+  source: string | null;
+  layer: "game" | "platform";
+  used: string | null;
+  used_layer: "platform" | "default" | null;
+}
+
+/**
+ * One enabled emulator source's own default for a platform: the entry it ships
+ * first (`default`, `null` where there is none), the one the user chose in it
+ * inside ES-DE where that differs, and why there is no default where there is
+ * none — a refusal of its list, `no_entry`, or the shipped entry's
+ * not-established note.
+ */
+export interface SourceDefault {
+  kind: string;
+  default: string | null;
+  chosen_in_frontend: string | null;
   reason: string | null;
 }
 
 /**
  * Response shape of the `get_platform_core_info` endpoint — the dedicated
  * single-platform emulator-info path, decoupled from the per-game BIOS payload
- * (#923). The per-game detail page (`RomMPlaySection` / `RomMGameInfoPanel`)
- * reads emulator data from here; the platform-keyed twin for a caller with no
+ * (#923). Per-game callers (`gameDetailStore`, `RomMPlaySection`,
+ * `RomMGameInfoPanel`, and the desktop game page) read emulator data from here;
+ * the platform-keyed twin for a caller with no
  * ROM to layer is {@link SystemCoreInfo}. `emulator_data_available` is false
  * where the answering emulator source gives no emulator list, and
  * `emulator_data_reason` says why, so the picker can say so instead of showing
@@ -420,6 +659,8 @@ export interface CoreInfo {
   emulator_data_available: boolean;
   /** Why `emulators` could not be given; `null` while it is available. */
   emulator_data_reason: EmulatorDataReason | null;
+  /** The system a `system_unknown` reason is about, which its sentence names; `null` for any other. */
+  emulator_data_system: UnlistedSystem | null;
   /** The source the answer came from; `null` where no source answers. */
   emulator_source: AnsweringSource | null;
   /** The system the emulator list is about — an installed game's own, otherwise
@@ -434,6 +675,11 @@ export interface CoreInfo {
   active_core_label: string | null;
   platform_core_label: string | null;
   has_game_override: boolean;
+  start: EmulatorStart;
+  /** Whether the installed game's file starts with the entry it starts with; `null` for a game not installed,
+   *  with no system to ask, or with no entry chosen, where nothing was asked. */
+  launch: GameLaunch | null;
+  vanished_pick: VanishedPick | null;
 }
 
 /**
@@ -443,13 +689,15 @@ export interface CoreInfo {
  * per-game layer (there is no ROM), and no BIOS data (the detail's table reads
  * that off `get_firmware_status`).
  *
- * `active_core_label` is the platform-layer resolution — the per-platform
- * override when it still resolves to a bakeable emulator, else the es_systems
- * default — so in both ordinary cases it IS the emulator's name. `null` means
- * no option is BAKEABLE, which is not the same as there being none: a menu of
- * uninstalled standalone emulators answers `null` with `emulators.length >= 1`.
- * RetroDECK then resolves the emulator itself at launch, and the Library page
- * says that rather than printing a name or claiming a failure.
+ * `active_core_label` is the per-platform pick while its label names an entry,
+ * else Tender's default (`tender_default`), whatever state that entry is in;
+ * `null` where nothing is picked and Tender's default names no entry — no
+ * source offers one, or the one it offers could not be established installed. `start` and
+ * `vanished_pick` are as on {@link CoreInfo}, for the platform's own choice.
+ * `source_defaults` is every enabled source in the user's order with its own
+ * default; `tender_default` the source and entry Tender's default is;
+ * `default_elsewhere` whether, with nothing picked, that default comes from a
+ * source games do not start through (#2195 D24) — the one home of that verdict.
  *
  * There is no `success`, for the reason its sibling has none: the endpoint has
  * no in-band failure to report. What can go wrong — no emulator list from the
@@ -462,10 +710,16 @@ export interface SystemCoreInfo {
   emulator_data_available: boolean;
   /** As on {@link CoreInfo}. */
   emulator_data_reason: EmulatorDataReason | null;
+  emulator_data_system: UnlistedSystem | null;
   emulator_source: AnsweringSource | null;
   /** The platform's system in the answering source, which the page names. */
   platform_system: PlatformSystemAnswer | null;
   active_core_label: string | null;
+  start: EmulatorStart;
+  vanished_pick: VanishedPick | null;
+  source_defaults: SourceDefault[];
+  tender_default: { kind: string; label: string | null } | null;
+  default_elsewhere: boolean;
 }
 
 /**
@@ -495,6 +749,7 @@ export interface FirmwarePlatformExt extends EmulatorAnswer {
   emulators?: EmulatorOption[];
   emulator_data_available?: boolean;
   emulator_data_reason: EmulatorDataReason | null;
+  emulator_data_system: UnlistedSystem | null;
   emulator_source: AnsweringSource | null;
   platform_system: PlatformSystemAnswer | null;
   // The backend's level — the resolver's verdict for the launching emulator
@@ -750,6 +1005,9 @@ export interface BiosStatus extends EmulatorAnswer {
   bios_status_unknown?: boolean;
   /** See {@link StoreOnly}. */
   store_only?: StoreOnly | null;
+  /** What the store-only line is worded from: the platform's system and the source that answered. */
+  platform_system: PlatformSystemAnswer | null;
+  emulator_source: AnsweringSource | null;
   /** As on {@link FirmwarePlatformExt}. */
   backup_root?: string;
   /** As on {@link FirmwarePlatformExt}. */

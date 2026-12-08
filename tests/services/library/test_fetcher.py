@@ -8,30 +8,26 @@ per-method ``*_side_effect`` attributes (persistent) — no
 ``run_in_executor`` patching, no ``MagicMock(romm_api)``.
 """
 
+import asyncio
 import base64
 import json
 import logging
+import threading
 from dataclasses import replace
+from typing import Any, ClassVar
 from unittest.mock import MagicMock
 
 import pytest
+from _romm_platforms import LISTED_GAMECUBE
+from fakes.fake_settings_persister import FakeSettingsPersister
 
-from domain.platform_system import PLATFORM_IDS_KEY, PlatformIds, decode_platform_ids
+from domain.platform_system import PLATFORM_IDS_KEY, KeptPlatform, decode_platform_ids
+from domain.sync_diff import ExactAnswers
 from domain.sync_state import SyncCancelled, SyncState
 from domain.work_unit import WorkUnit
-from lib.errors import Refused, RommApiError, RommNotFoundError, classify_error
+from lib.errors import Refused, RommApiError, RommNotFoundError, RommPlatformListingUnreadable, classify_error
 from lib.romm_paging import LIST_PAGE_SIZE
 from tests.services.library._helpers import _fetching_frames, _seed_collection_stamp, _seed_persisted_rom
-
-
-def _wire_fake(library, fake_romm_api):
-    """Point the fetcher at the shared ``FakeRommApi``.
-
-    The ``library`` fixture wires the LibraryService with a bare
-    ``MagicMock`` romm_api; tests that drive end-to-end need to swap
-    that for the seeded fake on the fetcher's captured ref.
-    """
-    library.sync._fetcher._romm_api = fake_romm_api
 
 
 class TestCheckCancelling:
@@ -57,14 +53,14 @@ class TestFetchEnabledPlatforms:
     """Tests for _fetch_enabled_platforms() — list_platforms + enabled-filter."""
 
     @pytest.mark.asyncio
-    async def test_filters_by_enabled(self, library, fake_romm_api):
-        _wire_fake(library, fake_romm_api)
+    async def test_filters_by_enabled(self, make_library, fake_romm_api):
+        library = make_library(romm_api=fake_romm_api)
         fake_romm_api.platforms = [
             {"id": 1, "name": "N64", "slug": "n64"},
             {"id": 2, "name": "SNES", "slug": "snes"},
             {"id": 3, "name": "GBA", "slug": "gba"},
         ]
-        library.settings["enabled_platforms"] = {"1": True, "2": False, "3": True}
+        library.settings["enabled_platforms"] = {"n64": True, "snes": False, "gba": True}
 
         result, _unwalked = await library.sync._fetcher._fetch_enabled_platforms()
         assert len(result) == 2
@@ -74,138 +70,355 @@ class TestFetchEnabledPlatforms:
         assert "SNES" not in names
 
     @pytest.mark.asyncio
-    async def test_all_enabled_when_no_prefs(self, library, fake_romm_api):
-        _wire_fake(library, fake_romm_api)
-        fake_romm_api.platforms = [
-            {"id": 1, "name": "N64", "slug": "n64"},
-            {"id": 2, "name": "SNES", "slug": "snes"},
-        ]
-        library.settings["enabled_platforms"] = {}
-
-        result, _unwalked = await library.sync._fetcher._fetch_enabled_platforms()
-        assert len(result) == 2
-
-    @pytest.mark.asyncio
-    async def test_a_listing_that_is_not_a_list_raises(self, library):
+    async def test_a_listing_that_is_not_a_list_raises(self, make_library):
         """A non-list answer raises instead of reading as no platforms, and never as a 404 verdict."""
         from adapters.romm.romm_api import RommApiAdapter
 
         client = MagicMock()
         client.request.return_value = {"error": "bad response"}
-        library.sync._fetcher._romm_api = RommApiAdapter(client)
+        library = make_library(romm_api=RommApiAdapter(client))
 
-        with pytest.raises(RommApiError, match=r"^Unexpected response from /api/platforms: dict$") as exc_info:
+        with pytest.raises(RommPlatformListingUnreadable, match=r"RomM answered with a dict, not a list$") as exc_info:
             await library.sync._fetcher._fetch_enabled_platforms()
         assert not isinstance(exc_info.value, RommNotFoundError)
 
 
-class TestGetPlatformsMaterialization:
-    """Tests for get_platforms() — the #1007 empty-map → full-map self-heal."""
+class TestTheTogglesAreKeptByFolder:
+    """Each listed platform is synced and shown by its own toggle, kept by its fs_slug (#2452 D8, D24, D26)."""
+
+    _SHARING_A_SLUG: ClassVar[list[dict[str, Any]]] = [
+        {"id": 1, "name": "Super Nintendo", "slug": "snes", "fs_slug": "snes", "rom_count": 2},
+        {"id": 2, "name": "Super Nintendo", "slug": "snes", "fs_slug": "snes-hacks", "rom_count": 1},
+    ]
 
     @pytest.mark.asyncio
-    async def test_materializes_full_all_true_map_when_empty(self, library, fake_romm_api):
-        """Empty map + shown platforms → persisted full all-True map (one save)."""
-        _wire_fake(library, fake_romm_api)
+    async def test_the_sync_reads_only_the_platforms_whose_own_toggle_is_on(self, make_library, fake_romm_api):
+        library = make_library(romm_api=fake_romm_api)
+        fake_romm_api.platforms = list(self._SHARING_A_SLUG)
+        library.settings["enabled_platforms"] = {"snes": False, "snes-hacks": True}
+
+        result, unwalked = await library.sync._fetcher._fetch_enabled_platforms()
+
+        assert [p["id"] for p in result] == [2]
+        assert unwalked == (1,)
+
+    @pytest.mark.asyncio
+    async def test_a_fresh_setup_syncs_no_platform(self, make_library, fake_romm_api):
+        library = make_library(romm_api=fake_romm_api)
+        fake_romm_api.platforms = list(self._SHARING_A_SLUG)
+        library.settings["enabled_platforms"] = {}
+
+        result, unwalked = await library.sync._fetcher._fetch_enabled_platforms()
+
+        assert result == []
+        assert unwalked == (1, 2)
+
+    @pytest.mark.asyncio
+    async def test_a_platform_without_an_fs_slug_is_never_synced(self, make_library, fake_romm_api):
+        library = make_library(romm_api=fake_romm_api)
         fake_romm_api.platforms = [
-            {"id": 1, "name": "N64", "slug": "n64", "rom_count": 3},
-            {"id": 2, "name": "SNES", "slug": "snes", "rom_count": 5},
+            {"id": 1, "name": "GBA", "slug": "gba", "fs_slug": "gba"},
+            {"id": 2, "name": "Arcade", "slug": "arcade", "fs_slug": "  "},
         ]
+        library.settings["enabled_platforms"] = {"gba": True, "  ": True, "arcade": True}
+
+        result, unwalked = await library.sync._fetcher._fetch_enabled_platforms()
+
+        assert [p["id"] for p in result] == [1]
+        assert unwalked == (2,)
+
+    @pytest.mark.asyncio
+    async def test_the_tab_shows_each_platform_by_its_own_toggle(self, make_library, fake_romm_api):
+        library = make_library(romm_api=fake_romm_api)
+        fake_romm_api.platforms = list(self._SHARING_A_SLUG)
+        library.settings["enabled_platforms"] = {"snes-hacks": True}
+
+        result = await library.sync._fetcher.get_platforms()
+
+        assert [(p["fs_slug"], p["sync_enabled"]) for p in result["platforms"]] == [
+            ("snes", False),
+            ("snes-hacks", True),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_fresh_setup_shows_every_platform_off_and_writes_nothing(self, make_library, fake_romm_api):
+        """#2452 D24: nothing is switched on when the Platforms tab first opens."""
+        library = make_library(romm_api=fake_romm_api)
+        fake_romm_api.platforms = list(self._SHARING_A_SLUG)
         library.settings["enabled_platforms"] = {}
 
         result = await library.sync._fetcher.get_platforms()
 
-        assert result["success"] is True
-        assert library.settings["enabled_platforms"] == {"1": True, "2": True}
-        assert library.settings_persister.save_count == 1
-        assert all(p["sync_enabled"] is True for p in result["platforms"])
-
-    @pytest.mark.asyncio
-    async def test_excludes_zero_rom_platforms_from_materialized_map(self, library, fake_romm_api):
-        """A rom_count==0 platform is neither shown nor materialized."""
-        _wire_fake(library, fake_romm_api)
-        fake_romm_api.platforms = [
-            {"id": 1, "name": "N64", "slug": "n64", "rom_count": 3},
-            {"id": 2, "name": "Empty", "slug": "empty", "rom_count": 0},
-        ]
-        library.settings["enabled_platforms"] = {}
-
-        result = await library.sync._fetcher.get_platforms()
-
-        assert library.settings["enabled_platforms"] == {"1": True}
-        assert [p["slug"] for p in result["platforms"]] == ["n64"]
-
-    @pytest.mark.asyncio
-    async def test_does_not_re_materialize_when_map_non_empty(self, library, fake_romm_api):
-        """A non-empty stored map is read literally — no re-write, no save."""
-        _wire_fake(library, fake_romm_api)
-        fake_romm_api.platforms = [
-            {"id": 1, "name": "N64", "slug": "n64", "rom_count": 3},
-            {"id": 2, "name": "SNES", "slug": "snes", "rom_count": 5},
-        ]
-        library.settings["enabled_platforms"] = {"1": False}
-
-        result = await library.sync._fetcher.get_platforms()
-
-        assert library.settings["enabled_platforms"] == {"1": False}
-        assert library.settings_persister.save_count == 0
-        by_id = {p["id"]: p["sync_enabled"] for p in result["platforms"]}
-        # Absent id 2 resolves False once any pref exists (the literal-map read).
-        assert by_id == {1: False, 2: False}
-
-    @pytest.mark.asyncio
-    async def test_does_not_persist_when_no_shown_platforms(self, library, fake_romm_api):
-        """Empty map + zero shown platforms → sentinel survives, no save."""
-        _wire_fake(library, fake_romm_api)
-        fake_romm_api.platforms = [
-            {"id": 1, "name": "Empty", "slug": "empty", "rom_count": 0},
-        ]
-        library.settings["enabled_platforms"] = {}
-
-        result = await library.sync._fetcher.get_platforms()
-
-        assert result["success"] is True
-        assert result["platforms"] == []
+        assert [p["sync_enabled"] for p in result["platforms"]] == [False, False]
         assert library.settings["enabled_platforms"] == {}
         assert library.settings_persister.save_count == 0
 
+    @pytest.mark.parametrize(
+        ("by_id", "synced"),
+        [({"1": False, "2": True}, [2]), ({"1": True}, [1]), ({}, [1, 2])],
+        ids=["switched", "one-saved", "never-touched"],
+    )
     @pytest.mark.asyncio
-    async def test_one_off_toggle_after_materialization_keeps_others_enabled(self, library, fake_romm_api):
-        """#1007 regression: get_platforms → save one OFF → other platforms still sync.
+    async def test_toggles_that_have_not_moved_sync_exactly_the_platforms_switched_on_before(
+        self, make_library, fake_romm_api, caplog, by_id, synced
+    ):
+        """#2452 D27: the harness's refiling moves nothing, as a move that failed."""
+        library = make_library(romm_api=fake_romm_api)
+        fake_romm_api.platforms = list(self._SHARING_A_SLUG)
+        library.settings["enabled_platforms"] = {}
+        library.settings["enabled_platform_ids"] = by_id
 
-        Reproduces the data-loss path end-to-end at the fetcher seam: open the
-        Platforms page (materialize), un-toggle exactly ONE platform, then run
-        the sync-time filter and assert every OTHER platform survives.
-        """
-        _wire_fake(library, fake_romm_api)
+        with caplog.at_level(logging.WARNING):
+            result, _unwalked = await library.sync._fetcher._fetch_enabled_platforms()
+        shown = await library.sync._fetcher.get_platforms()
+
+        assert [p["id"] for p in result] == synced
+        assert [p["id"] for p in shown["platforms"] if p["sync_enabled"]] == synced
+        assert "toggles kept by RomM's platform ids have not moved" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_a_platform_switched_while_the_move_is_pending_is_synced_as_switched(
+        self, make_library, fake_romm_api
+    ):
+        """#2452 D27: the user's own toggle wins over the one still kept by RomM id."""
+        library = make_library(romm_api=fake_romm_api)
+        fake_romm_api.platforms = list(self._SHARING_A_SLUG)
+        library.settings["enabled_platforms"] = {}
+        library.settings["enabled_platform_ids"] = {"1": True, "2": True}
+
+        await library.sync._fetcher.save_platform_sync("snes", False)
+        result, _unwalked = await library.sync._fetcher._fetch_enabled_platforms()
+
+        assert [p["id"] for p in result] == [2]
+
+    @staticmethod
+    async def _cancel_the_call_while_it_saves(make_library, caplog, *, fails: bool, ended: str) -> Any:
+        """Cancel ``save_platform_sync("snes", False)`` while its write is saving; then let the save end."""
+        saving = threading.Event()
+        release = threading.Event()
+
+        class _SlowPersister(FakeSettingsPersister):
+            def save_settings(self) -> None:
+                saving.set()
+                release.wait(5)
+                if fails:
+                    raise OSError("disk full")
+
+        library = make_library(settings_persister=_SlowPersister())
+        library.settings["enabled_platforms"] = {"snes": True}
+        call = asyncio.create_task(library.sync._fetcher.save_platform_sync("snes", False))
+        await asyncio.to_thread(saving.wait, 5)
+
+        call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await call
+        with caplog.at_level(logging.INFO):
+            release.set()
+            for _ in range(200):
+                if ended in caplog.text:
+                    break
+                await asyncio.sleep(0.01)
+        return library
+
+    @pytest.mark.asyncio
+    async def test_a_save_whose_call_was_cancelled_still_says_it_failed(self, make_library, caplog):
+        """A panel that disconnects cancels its calls; the write it asked for goes on in its thread."""
+        failed = "Saving the per-platform sync toggles failed after the call that asked for it ended: disk full"
+
+        library = await self._cancel_the_call_while_it_saves(make_library, caplog, fails=True, ended=failed)
+
+        errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+        assert errors == [failed]
+        assert library.settings["enabled_platforms"] == {"snes": True}
+
+    @pytest.mark.asyncio
+    async def test_a_save_whose_call_was_cancelled_and_that_succeeds_keeps_the_toggle_and_says_so(
+        self, make_library, caplog
+    ):
+        saved = "Saved the per-platform sync toggles after the call that asked for it ended"
+
+        library = await self._cancel_the_call_while_it_saves(make_library, caplog, fails=False, ended=saved)
+
+        assert [r for r in caplog.records if r.levelno >= logging.ERROR] == []
+        assert saved in caplog.text
+        assert library.settings["enabled_platforms"] == {"snes": False}
+
+    @pytest.mark.asyncio
+    async def test_toggles_that_have_moved_are_read_without_a_warning(self, make_library, fake_romm_api, caplog):
+        library = make_library(romm_api=fake_romm_api)
+        fake_romm_api.platforms = list(self._SHARING_A_SLUG)
+        library.settings["enabled_platforms"] = {"snes": True}
+        library.settings["enabled_platform_ids"] = None
+
+        with caplog.at_level(logging.WARNING):
+            result, _unwalked = await library.sync._fetcher._fetch_enabled_platforms()
+
+        assert [p["id"] for p in result] == [1]
+        assert "have not moved" not in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_switching_one_off_after_enable_all_keeps_the_others_on(self, make_library, fake_romm_api):
+        """#1007: switching exactly ONE platform off leaves every other platform synced."""
+        library = make_library(romm_api=fake_romm_api)
         fake_romm_api.platforms = [
             {"id": 1, "name": "N64", "slug": "n64", "rom_count": 3},
             {"id": 2, "name": "SNES", "slug": "snes", "rom_count": 5},
             {"id": 3, "name": "GBA", "slug": "gba", "rom_count": 7},
         ]
-        library.settings["enabled_platforms"] = {}
+        await library.sync._fetcher.set_all_platforms_sync(True)
 
-        # 1. Platforms page mount materializes the full all-True map.
-        await library.sync._fetcher.get_platforms()
-        assert library.settings["enabled_platforms"] == {"1": True, "2": True, "3": True}
-
-        # 2. Un-toggle exactly one platform (single-key write).
-        library.sync._fetcher.save_platform_sync(2, False)
-
-        # 3. Sync-time filter: every OTHER platform must survive (pre-fix this
-        #    returned only the never-touched platforms, dropping the rest).
+        await library.sync._fetcher.save_platform_sync("snes", False)
         filtered, _unwalked = await library.sync._fetcher._fetch_enabled_platforms()
-        kept = {p["name"] for p in filtered}
-        assert kept == {"N64", "GBA"}
-        assert "SNES" not in kept
+
+        assert {p["name"] for p in filtered} == {"N64", "GBA"}
+
+
+class TestAPlatformUnitCarriesItsFsSlug:
+    """A platform unit carries the listing's ``fs_slug``, and a platform whose fs_slug is blank builds none
+    (#2452 D1, D26)."""
+
+    @pytest.mark.asyncio
+    async def test_each_unit_carries_its_own_fs_slug_and_a_platform_without_one_builds_no_unit(
+        self, make_library, fake_romm_api
+    ):
+        library = make_library(romm_api=fake_romm_api)
+        fake_romm_api.platforms = [
+            {"id": 1, "name": "SNES", "slug": "snes", "fs_slug": "snes"},
+            {"id": 2, "name": "SNES", "slug": "snes", "fs_slug": "snes-hacks"},
+            {"id": 3, "name": "GBA", "slug": "gba", "fs_slug": "   "},
+        ]
+        library.settings["enabled_platforms"] = {"snes": True, "snes-hacks": True}
+        library.settings["enabled_collections"] = {"standard": {}, "smart": {}, "virtual": {}}
+
+        units = await library.sync._fetcher.build_work_queue()
+
+        assert {u.id: u.platform_folder for u in units} == {1: "snes", 2: "snes-hacks"}
+
+
+class TestAPlatformUnitIsNamedAsTheTabNamesIt:
+    """#2761 D2, D3, D5: a platform unit reads its fields through the one reader of the listing."""
+
+    @staticmethod
+    async def _units(make_library, fake_romm_api, platforms, switched_on):
+        library = make_library(romm_api=fake_romm_api)
+        fake_romm_api.platforms = platforms
+        library.settings["enabled_platforms"] = dict.fromkeys(switched_on, True)
+        library.settings["enabled_collections"] = {"standard": {}, "smart": {}, "virtual": {}}
+        return library, await library.sync._fetcher.build_work_queue()
+
+    @pytest.mark.asyncio
+    async def test_a_platform_sharing_its_name_is_named_with_its_fs_slug(self, make_library, fake_romm_api):
+        _library, units = await self._units(
+            make_library,
+            fake_romm_api,
+            [
+                {"id": 1, "name": "Super Nintendo", "slug": "snes", "fs_slug": "snes", "rom_count": 2},
+                {"id": 2, "name": "Super Nintendo", "slug": "snes", "fs_slug": "snes-hacks", "rom_count": 1},
+            ],
+            ["snes", "snes-hacks"],
+        )
+
+        assert [u.name for u in units] == ["Super Nintendo", "Super Nintendo (snes-hacks)"]
+
+    @pytest.mark.asyncio
+    async def test_a_platform_listed_with_a_display_name_and_no_name_is_named_by_its_fs_slug(
+        self, make_library, fake_romm_api
+    ):
+        unnamed = {k: v for k, v in LISTED_GAMECUBE.items() if k != "name"}
+
+        _library, units = await self._units(make_library, fake_romm_api, [unnamed], ["gc"])
+
+        assert [(u.name, u.platform_folder) for u in units] == [("gc", "gc")]
+
+    @pytest.mark.asyncio
+    async def test_its_roms_carry_its_name(self, make_library, fake_romm_api):
+        library, units = await self._units(
+            make_library,
+            fake_romm_api,
+            [
+                {"id": 1, "name": "Super Nintendo", "slug": "snes", "fs_slug": "snes", "rom_count": 1},
+                {"id": 2, "name": "Super Nintendo", "slug": "snes", "fs_slug": "snes-hacks", "rom_count": 1},
+            ],
+            ["snes-hacks"],
+        )
+        fake_romm_api.roms = {5: {"id": 5, "platform_id": 2, "name": "Hack", "platform_display_name": "SNES"}}
+
+        roms, _skipped = await library.sync._fetcher.fetch_platform_unit(units[0])
+
+        assert [(r["id"], r["platform_name"]) for r in roms] == [(5, "Super Nintendo (snes-hacks)")]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("rom_count", [None, "many"], ids=["null", "text"])
+    async def test_a_rom_count_that_is_not_a_number_counts_as_0_and_the_platform_is_synced(
+        self, make_library, fake_romm_api, rom_count
+    ):
+        _library, units = await self._units(
+            make_library,
+            fake_romm_api,
+            [{"id": 1, "name": "GBA", "slug": "gba", "fs_slug": "gba", "rom_count": rom_count}],
+            ["gba"],
+        )
+
+        assert [(u.id, u.rom_count, u.planned_count(), u.new_shortcut_count) for u in units] == [(1, None, 0, None)]
+
+    @pytest.mark.asyncio
+    async def test_a_platform_with_an_unknown_count_still_fetches_its_games(self, make_library, fake_romm_api):
+        library, units = await self._units(
+            make_library,
+            fake_romm_api,
+            [{"id": 1, "name": "GBA", "slug": "gba", "fs_slug": "gba", "rom_count": "many"}],
+            ["gba"],
+        )
+        fake_romm_api.roms = {5: {"id": 5, "platform_id": 1, "name": "Advance Wars"}}
+
+        roms, skipped = await library.sync._fetcher.fetch_platform_unit(units[0])
+
+        assert ([r["id"] for r in roms], skipped) == ([5], False)
+
+    @pytest.mark.asyncio
+    async def test_a_switched_on_platform_without_an_id_fails_the_listing_rather_than_being_left_out(
+        self, make_library, fake_romm_api, monkeypatch
+    ):
+        """#2761 D4: it fails the listing rather than being left out.
+
+        The adapter refuses such a listing first, so the entry is read without
+        its id here, past that check.
+        """
+        from services.library import fetcher
+
+        library = make_library(romm_api=fake_romm_api)
+        fake_romm_api.platforms = [{"id": 1, "name": "GBA", "slug": "gba", "fs_slug": "gba"}]
+        library.settings["enabled_platforms"] = {"gba": True}
+        read = fetcher.platform_entry_of
+        monkeypatch.setattr(fetcher, "platform_entry_of", lambda platform: replace(read(platform), platform_id=None))
+
+        with pytest.raises(RommPlatformListingUnreadable) as excinfo:
+            await library.sync._fetcher.build_work_queue()
+
+        assert classify_error(excinfo.value)[0] == "platform_listing_unreadable"
+
+    @pytest.mark.asyncio
+    async def test_an_entry_without_a_folder_or_an_id_is_left_out(self, make_library, fake_romm_api):
+        library = make_library(romm_api=fake_romm_api)
+        fake_romm_api.platforms = [
+            {"id": 1, "name": "GBA", "slug": "gba", "fs_slug": "gba"},
+            {"id": 2, "name": "SNES", "slug": "snes", "fs_slug": "snes"},
+            {"name": "Mystery", "slug": "mystery", "fs_slug": None},
+        ]
+        library.settings["enabled_platforms"] = {"gba": True}
+
+        synced, unwalked = await library.sync._fetcher._fetch_enabled_platforms()
+
+        assert ([p["id"] for p in synced], unwalked) == ([1], (2,))
 
 
 class TestBuildWorkQueueErrorPaths:
     """Tests for build_work_queue() collection-list failure / filter branches."""
 
     @pytest.mark.asyncio
-    async def test_standard_collection_list_failure_fails_the_build(self, library, fake_romm_api):
+    async def test_standard_collection_list_failure_fails_the_build(self, make_library, fake_romm_api):
         """A failed standard listing raises instead of reading as no collections."""
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
         library.settings["enabled_platforms"] = {}
         library.settings["enabled_collections"] = {
             "standard": {"1": True},
@@ -224,9 +437,9 @@ class TestBuildWorkQueueErrorPaths:
             await library.sync._fetcher.build_work_queue()
 
     @pytest.mark.asyncio
-    async def test_virtual_collection_list_failure_fails_the_build(self, library, fake_romm_api):
+    async def test_virtual_collection_list_failure_fails_the_build(self, make_library, fake_romm_api):
         """A virtual listing that fails for every type raises instead of reading as no collections."""
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
         library.settings["enabled_platforms"] = {}
         library.settings["enabled_collections"] = {
             "standard": {"7": True},
@@ -241,9 +454,9 @@ class TestBuildWorkQueueErrorPaths:
             await library.sync._fetcher.build_work_queue()
 
     @pytest.mark.asyncio
-    async def test_one_virtual_type_failure_fails_the_build(self, library, fake_romm_api):
+    async def test_one_virtual_type_failure_fails_the_build(self, make_library, fake_romm_api):
         """One failing virtual type fails the build even though the other type answers."""
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
         library.settings["enabled_platforms"] = {}
         library.settings["enabled_collections"] = {
             "standard": {},
@@ -262,9 +475,9 @@ class TestBuildWorkQueueErrorPaths:
             await library.sync._fetcher.build_work_queue()
 
     @pytest.mark.asyncio
-    async def test_virtual_type_threads_onto_work_units(self, library, fake_romm_api):
+    async def test_virtual_type_threads_onto_work_units(self, make_library, fake_romm_api):
         """Each virtual unit carries its query virtual_type; standard units carry None (#1539)."""
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
         library.settings["enabled_platforms"] = {}
         library.settings["enabled_collections"] = {
             "standard": {"7": True},
@@ -286,9 +499,9 @@ class TestBuildWorkQueueErrorPaths:
         assert by_name["Faves"].virtual_type is None
 
     @pytest.mark.asyncio
-    async def test_smart_collection_list_failure_fails_the_build(self, library, fake_romm_api):
+    async def test_smart_collection_list_failure_fails_the_build(self, make_library, fake_romm_api):
         """A failed smart listing raises instead of reading as no collections."""
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
         library.settings["enabled_platforms"] = {}
         library.settings["enabled_collections"] = {
             "standard": {"7": True},
@@ -311,9 +524,9 @@ class TestBuildWorkQueueErrorPaths:
         ],
     )
     @pytest.mark.asyncio
-    async def test_a_kind_with_no_enabled_id_is_never_listed(self, library, fake_romm_api, kind, listing):
+    async def test_a_kind_with_no_enabled_id_is_never_listed(self, make_library, fake_romm_api, kind, listing):
         """A kind the user syncs nothing of is not listed, so its listing failing cannot fail the build."""
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
         library.settings["enabled_platforms"] = {}
         # Every kind has an enabled collection except *kind*, whose only id is off.
         enabled = {"standard": {"7": True}, "smart": {"5": True}, "virtual": {"fr-1": True}}
@@ -335,9 +548,9 @@ class TestBuildWorkQueueErrorPaths:
         assert listing not in {name for name, _args, _kwargs in fake_romm_api.call_log}
 
     @pytest.mark.asyncio
-    async def test_a_virtual_type_with_no_enabled_id_is_never_listed(self, library, fake_romm_api):
+    async def test_a_virtual_type_with_no_enabled_id_is_never_listed(self, make_library, fake_romm_api):
         """Only the virtual types the enabled ids encode are listed, so another type failing cannot fail the build."""
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
         series_id = base64.urlsafe_b64encode(json.dumps({"name": "Halo", "type": "collection"}).encode()).decode()
         library.settings["enabled_platforms"] = {}
         library.settings["enabled_collections"] = {"standard": {}, "smart": {}, "virtual": {series_id: True}}
@@ -364,9 +577,9 @@ class TestBuildWorkQueueErrorPaths:
     )
     @pytest.mark.asyncio
     async def test_the_log_names_the_listing_that_failed(
-        self, library, fake_romm_api, caplog, kind, failing_listing, label
+        self, make_library, fake_romm_api, caplog, kind, failing_listing, label
     ):
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
         library.settings["enabled_platforms"] = {}
         library.settings["enabled_collections"] = {kind: {"7": True}}
         setattr(fake_romm_api, failing_listing, RuntimeError("Connection refused"))
@@ -377,9 +590,9 @@ class TestBuildWorkQueueErrorPaths:
         assert f"Failed to list {label} collections for the work queue: Connection refused" in caplog.text
 
     @pytest.mark.asyncio
-    async def test_skips_disabled_collections_in_all_buckets(self, library, fake_romm_api):
+    async def test_skips_disabled_collections_in_all_buckets(self, make_library, fake_romm_api):
         """Collections returned by the API but not in enabled_ids are filtered out."""
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
         library.settings["enabled_platforms"] = {}
         # Only the "1" user / "5" smart / "100" virtual collections are enabled.
         library.settings["enabled_collections"] = {
@@ -415,10 +628,10 @@ class TestGetCollectionsVirtualFailOpen:
     """get_collections is per-virtual-type fail-open (#1538)."""
 
     @pytest.mark.asyncio
-    async def test_one_virtual_type_failure_still_lists_the_other(self, library, fake_romm_api):
+    async def test_one_virtual_type_failure_still_lists_the_other(self, make_library, fake_romm_api):
         """AC1 fail-open at the use case: one failing virtual type never fails
         get_collections nor drops the healthy type's collection."""
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
         # The franchise type is down; the collection type answers normally.
         fake_romm_api.virtual_collections = {
             "collection": [{"id": "vc-1", "name": "Series One", "slug": "s1", "rom_count": 2}],
@@ -441,13 +654,13 @@ class TestGetCollectionsVirtualFailOpen:
 
 class TestGetCollectionsMalformedListing:
     @pytest.mark.asyncio
-    async def test_a_standard_listing_that_is_not_a_list_fails_the_call(self, library):
+    async def test_a_standard_listing_that_is_not_a_list_fails_the_call(self, make_library):
         """The adapter raises on a non-list answer, and the standard listing's failure fails the whole call."""
         from adapters.romm.romm_api import RommApiAdapter
 
         client = MagicMock()
         client.request.side_effect = lambda path: {"detail": "not a list"} if path == "/api/collections" else []
-        library.sync._fetcher._romm_api = RommApiAdapter(client)
+        library = make_library(romm_api=RommApiAdapter(client))
         call = library.sync._fetcher.get_collections()
 
         with pytest.raises(RommApiError) as excinfo:
@@ -459,38 +672,54 @@ class TestGetCollectionsMalformedListing:
         )
 
 
+_UNREADABLE_LISTINGS = pytest.mark.parametrize(
+    ("answer", "detail"),
+    [
+        ({"detail": "not a list"}, "RomM answered with a dict, not a list"),
+        (["n64"], "an item is a str, not an object"),
+        ([{"slug": "n64", "fs_slug": "n64", "id": None}], "platform n64 has no usable id"),
+    ],
+    ids=["no-list", "item-no-object", "folder-without-id"],
+)
+
+
 class TestPlatformListingThatIsNotAList:
-    """The Library page's two platform reads let the adapter's error on a non-list listing reach the caller."""
+    """The Library page's two platform reads let the adapter's unreadable-listing error reach the caller (#2761 D8)."""
 
     @staticmethod
-    def _wire_malformed_listing(library):
+    def _library_over(make_library, answer):
         from adapters.romm.romm_api import RommApiAdapter
 
         client = MagicMock()
-        client.request.return_value = {"detail": "not a list"}
-        library.sync._fetcher._romm_api = RommApiAdapter(client)
+        client.request.return_value = answer
+        return make_library(romm_api=RommApiAdapter(client))
 
+    @_UNREADABLE_LISTINGS
     @pytest.mark.asyncio
-    async def test_get_platforms_fails(self, library):
-        self._wire_malformed_listing(library)
+    async def test_get_platforms_fails(self, make_library, answer, detail):
+        library = self._library_over(make_library, answer)
         call = library.sync._fetcher.get_platforms()
 
         with pytest.raises(RommApiError) as excinfo:
             await call
 
-        assert classify_error(excinfo.value) == ("server_unreachable", "Unexpected response from /api/platforms: dict")
+        assert classify_error(excinfo.value) == (
+            "platform_listing_unreadable",
+            f"RomM's platform list could not be read (/api/platforms): {detail}",
+        )
 
+    @_UNREADABLE_LISTINGS
     @pytest.mark.asyncio
-    async def test_set_all_platforms_sync_fails_and_writes_nothing(self, library):
-        self._wire_malformed_listing(library)
-        library.settings["enabled_platforms"] = {"1": True}
+    async def test_set_all_platforms_sync_fails_and_writes_nothing(self, make_library, answer, detail):
+        library = self._library_over(make_library, answer)
+        library.settings["enabled_platforms"] = {"n64": True}
         call = library.sync._fetcher.set_all_platforms_sync(False)
 
         with pytest.raises(RommApiError) as excinfo:
             await call
 
-        assert classify_error(excinfo.value) == ("server_unreachable", "Unexpected response from /api/platforms: dict")
-        assert library.settings["enabled_platforms"] == {"1": True}
+        assert classify_error(excinfo.value)[0] == "platform_listing_unreadable"
+        assert library.settings["enabled_platforms"] == {"n64": True}
 
 
 class TestSaveCollectionsSync:
@@ -607,9 +836,9 @@ class TestBuildWorkQueueOwnerScope:
         }
 
     @pytest.mark.asyncio
-    async def test_own_scope_drops_foreign_keeps_own_and_virtual(self, library, fake_romm_api):
+    async def test_own_scope_drops_foreign_keeps_own_and_virtual(self, make_library, fake_romm_api):
         """AC2: a foreign user + foreign smart collection are excluded; own + ALL virtual survive."""
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
         self._enable_all(library)
         self._seed(fake_romm_api)
         library.settings["romm_user_id"] = 7
@@ -620,9 +849,9 @@ class TestBuildWorkQueueOwnerScope:
         assert [u.name for u in units] == ["Mine", "MySmart", "Mario"]
 
     @pytest.mark.asyncio
-    async def test_all_scope_keeps_every_collection(self, library, fake_romm_api):
+    async def test_all_scope_keeps_every_collection(self, make_library, fake_romm_api):
         """AC3: the default "all" scope syncs every collection — today's behaviour, byte-for-byte."""
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
         self._enable_all(library)
         self._seed(fake_romm_api)
         library.settings["romm_user_id"] = 7
@@ -633,9 +862,9 @@ class TestBuildWorkQueueOwnerScope:
         assert [u.name for u in units] == ["Mine", "Theirs", "MySmart", "TheirSmart", "Mario"]
 
     @pytest.mark.asyncio
-    async def test_own_scope_unknown_identity_keeps_every_collection(self, library, fake_romm_api):
+    async def test_own_scope_unknown_identity_keeps_every_collection(self, make_library, fake_romm_api):
         """AC4 (load-bearing): "own" with no known identity must drop nothing."""
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
         self._enable_all(library)
         self._seed(fake_romm_api)
         library.settings.pop("romm_user_id", None)
@@ -646,9 +875,9 @@ class TestBuildWorkQueueOwnerScope:
         assert [u.name for u in units] == ["Mine", "Theirs", "MySmart", "TheirSmart", "Mario"]
 
     @pytest.mark.asyncio
-    async def test_own_scope_is_default_all_when_setting_absent(self, library, fake_romm_api):
+    async def test_own_scope_is_default_all_when_setting_absent(self, make_library, fake_romm_api):
         """No collection_owner_scope setting → treated as "all" (nothing dropped)."""
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
         self._enable_all(library)
         self._seed(fake_romm_api)
         library.settings["romm_user_id"] = 7
@@ -663,13 +892,13 @@ class TestTryUnitIncrementalSkip:
     """Tests for _try_unit_incremental_skip() exception fallback."""
 
     @pytest.mark.asyncio
-    async def test_falls_back_on_delta_api_exception(self, library, fake_romm_api):
+    async def test_falls_back_on_delta_api_exception(self, make_library, fake_romm_api):
         """Lines 447-451: delta-fetch raises => warning logged, returns None to force full fetch."""
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
 
         fake_romm_api.list_roms_newest_first_side_effect = RuntimeError("delta boom")
 
-        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", rom_count=1)
+        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", platform_folder="n64", rom_count=1)
         result = await library.sync._fetcher._try_unit_incremental_skip(unit)
 
         # Falls back to "force full fetch" sentinel.
@@ -691,8 +920,8 @@ class TestIncrementalSkipGroupParity:
     rom_count is compared against ALL persisted rows, not just the bound reps."""
 
     @pytest.mark.asyncio
-    async def test_skips_when_all_persisted_rows_match_server_count(self, library, fake_romm_api):
-        _wire_fake(library, fake_romm_api)
+    async def test_skips_when_all_persisted_rows_match_server_count(self, make_library, fake_romm_api):
+        library = make_library(romm_api=fake_romm_api)
         uow = library.uow
         _seed_platform_stamp(uow, "n64", at="2025-01-01T00:00:00", rom_count=3)
         # A 3-sibling group: one bound representative + two unbound siblings.
@@ -702,7 +931,7 @@ class TestIncrementalSkipGroupParity:
         # No server rows updated after the stamp → delta total 0. RomM's rom_count
         # (all siblings) matches the 3 persisted rows → skip. Under the old
         # bound-only count this platform full-fetched forever.
-        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", rom_count=3)
+        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", platform_folder="n64", rom_count=3)
 
         result = await library.sync._fetcher._try_unit_incremental_skip(unit)
 
@@ -711,13 +940,13 @@ class TestIncrementalSkipGroupParity:
         assert {r["id"] for r in result} == {10}
 
     @pytest.mark.asyncio
-    async def test_a_skip_keeps_what_the_last_sync_stored_of_whether_romm_has_a_file(self, library, fake_romm_api):
-        _wire_fake(library, fake_romm_api)
+    async def test_a_skip_keeps_what_the_last_sync_stored_of_whether_romm_has_a_file(self, make_library, fake_romm_api):
+        library = make_library(romm_api=fake_romm_api)
         uow = library.uow
         _seed_platform_stamp(uow, "n64", at="2025-01-01T00:00:00", rom_count=2)
         _seed_persisted_rom(uow, 10, app_id=1001, group_key="igdb:100:1", has_file_on_disk=False)
         _seed_persisted_rom(uow, 20, app_id=1002, group_key="igdb:200:1")
-        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", rom_count=2)
+        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", platform_folder="n64", rom_count=2)
 
         result = await library.sync._fetcher._try_unit_incremental_skip(unit)
 
@@ -725,28 +954,28 @@ class TestIncrementalSkipGroupParity:
         assert {r["id"]: r["has_file_on_disk"] for r in result} == {10: False, 20: True}
 
     @pytest.mark.asyncio
-    async def test_no_skip_when_server_count_differs_from_persisted(self, library, fake_romm_api):
-        _wire_fake(library, fake_romm_api)
+    async def test_no_skip_when_server_count_differs_from_persisted(self, make_library, fake_romm_api):
+        library = make_library(romm_api=fake_romm_api)
         uow = library.uow
         _seed_completed_run(uow)
         _seed_persisted_rom(uow, 10, app_id=1001, group_key="igdb:100:1")
         _seed_persisted_rom(uow, 11, app_id=None, group_key="igdb:100:1")
         # Server reports 3 ROMs but only 2 are persisted → a new sibling appeared.
-        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", rom_count=3)
+        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", platform_folder="n64", rom_count=3)
 
         result = await library.sync._fetcher._try_unit_incremental_skip(unit)
 
         assert result is None
 
     @pytest.mark.asyncio
-    async def test_null_group_key_forces_full_fetch_backfill(self, library, fake_romm_api):
-        _wire_fake(library, fake_romm_api)
+    async def test_null_group_key_forces_full_fetch_backfill(self, make_library, fake_romm_api):
+        library = make_library(romm_api=fake_romm_api)
         uow = library.uow
         _seed_completed_run(uow)
         # A legacy bound row whose sibling_group_key was never captured — even
         # though the count matches, the backfill forces a full fetch.
         _seed_persisted_rom(uow, 10, app_id=1001, group_key=None)
-        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", rom_count=1)
+        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", platform_folder="n64", rom_count=1)
 
         result = await library.sync._fetcher._try_unit_incremental_skip(unit)
 
@@ -765,8 +994,8 @@ class TestIncrementalSkipZeroBoundRows:
     """
 
     @pytest.mark.asyncio
-    async def test_no_skip_when_zero_bound_rows(self, library, fake_romm_api):
-        _wire_fake(library, fake_romm_api)
+    async def test_no_skip_when_zero_bound_rows(self, make_library, fake_romm_api):
+        library = make_library(romm_api=fake_romm_api)
         uow = library.uow
         _seed_completed_run(uow)
         # Rows persist but every shortcut_app_id was cleared by the mass delete;
@@ -775,16 +1004,16 @@ class TestIncrementalSkipZeroBoundRows:
         _seed_persisted_rom(uow, 10, app_id=None, group_key="igdb:100:1")
         _seed_persisted_rom(uow, 11, app_id=None, group_key="igdb:100:1")
         _seed_persisted_rom(uow, 12, app_id=None, group_key="igdb:100:1")
-        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", rom_count=3)
+        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", platform_folder="n64", rom_count=3)
 
         result = await library.sync._fetcher._try_unit_incremental_skip(unit)
 
         assert result is None
 
     @pytest.mark.asyncio
-    async def test_fetch_platform_unit_full_fetches_when_zero_bound_rows(self, library, fake_romm_api):
+    async def test_fetch_platform_unit_full_fetches_when_zero_bound_rows(self, make_library, fake_romm_api):
         """End-to-end: the mass-deleted platform re-paginates its ROMs (skipped=False)."""
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
         uow = library.uow
         _seed_completed_run(uow)
         _seed_persisted_rom(uow, 10, app_id=None, group_key="igdb:100:1")
@@ -792,7 +1021,7 @@ class TestIncrementalSkipZeroBoundRows:
         _seed_persisted_rom(uow, 12, app_id=None, group_key="igdb:100:1")
         # The full-fetch path paginates the live server list back into the re-add path.
         fake_romm_api.roms = {i: {"id": i, "platform_id": 1, "name": f"G{i}"} for i in range(3)}
-        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", rom_count=3)
+        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", platform_folder="n64", rom_count=3)
 
         unit_roms, skipped = await library.sync._fetcher.fetch_platform_unit(unit)
 
@@ -800,16 +1029,16 @@ class TestIncrementalSkipZeroBoundRows:
         assert len(unit_roms) == 3
 
     @pytest.mark.asyncio
-    async def test_skips_when_a_bound_row_survives(self, library, fake_romm_api):
+    async def test_skips_when_a_bound_row_survives(self, make_library, fake_romm_api):
         """Guard is scoped to zero bindings: one surviving shortcut still skips."""
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
         uow = library.uow
         _seed_platform_stamp(uow, "n64", at="2025-01-01T00:00:00", rom_count=3)
         # One bound representative survives + two unbound siblings → registry_count > 0.
         _seed_persisted_rom(uow, 10, app_id=1001, group_key="igdb:100:1")
         _seed_persisted_rom(uow, 11, app_id=None, group_key="igdb:100:1")
         _seed_persisted_rom(uow, 12, app_id=None, group_key="igdb:100:1")
-        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", rom_count=3)
+        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", platform_folder="n64", rom_count=3)
 
         result = await library.sync._fetcher._try_unit_incremental_skip(unit)
 
@@ -834,7 +1063,7 @@ def _seed_platform_stamp(uow, slug, *, at, rom_count, fetch_id=None, rom_ids=(),
     with uow:
         uow.platform_sync_state.save(
             PlatformSyncState.stamp(
-                platform_slug=slug,
+                platform_folder=slug,
                 at=at,
                 rom_count=rom_count,
                 fetch_id=fetch_id,
@@ -856,7 +1085,7 @@ def _seed_stamp_from_before_031(uow, slug, *, rom_count, fetch_id):
     with uow:
         uow.platform_sync_state.save(
             PlatformSyncState.stamp(
-                platform_slug=slug, at="2025-01-01T00:00:00", rom_count=rom_count, fetch_id=fetch_id
+                platform_folder=slug, at="2025-01-01T00:00:00", rom_count=rom_count, fetch_id=fetch_id
             )
         )
 
@@ -872,9 +1101,9 @@ class TestIncrementalSkipSupersededRows:
     """
 
     @pytest.mark.asyncio
-    async def test_platform_with_superseded_rows_skips_again(self, library, fake_romm_api):
+    async def test_platform_with_superseded_rows_skips_again(self, make_library, fake_romm_api):
         """The headline case: 2 server ROMs, 4 local rows (2 superseded) → skip."""
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
         uow = library.uow
         _seed_platform_stamp(uow, "n64", at="2025-01-01T00:00:00", rom_count=2, fetch_id="run-new")
         # The two rows the last complete fetch returned.
@@ -883,7 +1112,7 @@ class TestIncrementalSkipSupersededRows:
         # Their superseded predecessors: unbound, ids the server has since dropped.
         _seed_persisted_rom(uow, 4375, app_id=None, group_key="igdb:100:1", fetch_id="run-old")
         _seed_persisted_rom(uow, 4376, app_id=None, group_key="igdb:200:1", fetch_id="run-old")
-        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", rom_count=2)
+        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", platform_folder="n64", rom_count=2)
 
         result = await library.sync._fetcher._try_unit_incremental_skip(unit)
 
@@ -891,15 +1120,15 @@ class TestIncrementalSkipSupersededRows:
         assert {r["id"] for r in result} == {25135, 25136}
 
     @pytest.mark.asyncio
-    async def test_superseded_rows_are_not_deleted_by_the_skip(self, library, fake_romm_api):
+    async def test_superseded_rows_are_not_deleted_by_the_skip(self, make_library, fake_romm_api):
         """The skip excludes the superseded rows from the count but leaves them on
         disk — ADR-0007's identity anchors survive (no destructive op here)."""
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
         uow = library.uow
         _seed_platform_stamp(uow, "n64", at="2025-01-01T00:00:00", rom_count=1, fetch_id="run-new")
         _seed_persisted_rom(uow, 25135, app_id=1001, group_key="igdb:100:1", fetch_id="run-new")
         _seed_persisted_rom(uow, 4375, app_id=None, group_key="igdb:100:1", fetch_id="run-old")
-        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", rom_count=1)
+        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", platform_folder="n64", rom_count=1)
 
         assert await library.sync._fetcher._try_unit_incremental_skip(unit) is not None
 
@@ -909,7 +1138,7 @@ class TestIncrementalSkipSupersededRows:
         assert superseded.last_fetch_id == "run-old"
 
     @pytest.mark.asyncio
-    async def test_skip_repeats_because_the_reference_point_never_drifts(self, library, fake_romm_api):
+    async def test_skip_repeats_because_the_reference_point_never_drifts(self, make_library, fake_romm_api):
         """Two consecutive skips, not just the first.
 
         A skipped unit returns before any apply chunk, so neither the stamp's
@@ -917,7 +1146,7 @@ class TestIncrementalSkipSupersededRows:
         compares against the SAME reference point every run — the failure mode
         that would wedge the skip off after exactly one success.
         """
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
         uow = library.uow
         _seed_platform_stamp(uow, "n64", at="2025-01-01T00:00:00", rom_count=2, fetch_id="run-new")
         # A bound representative plus an UNBOUND sibling — both rode the last
@@ -926,7 +1155,7 @@ class TestIncrementalSkipSupersededRows:
         _seed_persisted_rom(uow, 25135, app_id=1001, group_key="igdb:100:1", fetch_id="run-new")
         _seed_persisted_rom(uow, 25136, app_id=None, group_key="igdb:100:1", fetch_id="run-new")
         _seed_persisted_rom(uow, 4375, app_id=None, group_key="igdb:100:1", fetch_id="run-old")
-        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", rom_count=2)
+        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", platform_folder="n64", rom_count=2)
 
         first = await library.sync._fetcher._try_unit_incremental_skip(unit)
         second = await library.sync._fetcher._try_unit_incremental_skip(unit)
@@ -943,10 +1172,10 @@ class TestIncrementalSkipSupersededRows:
         assert sibling.last_fetch_id == "run-new"
 
     @pytest.mark.asyncio
-    async def test_genuine_divergence_still_full_fetches(self, library, fake_romm_api):
+    async def test_genuine_divergence_still_full_fetches(self, make_library, fake_romm_api):
         """A real local/server gap must NOT be masked by the generation filter: RomM
         serves a third ROM the last fetch did not return → full fetch."""
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
         uow = library.uow
         _seed_platform_stamp(
             uow, "n64", at="2025-01-01T00:00:00", rom_count=2, fetch_id="run-new", rom_ids=(25135, 25136)
@@ -958,37 +1187,37 @@ class TestIncrementalSkipSupersededRows:
         fake_romm_api.roms = {
             i: {"id": i, "platform_id": 1, "updated_at": _OLD_UPDATED_AT} for i in (25135, 25136, 25137)
         }
-        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", rom_count=3)
+        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", platform_folder="n64", rom_count=3)
 
         result = await library.sync._fetcher._try_unit_incremental_skip(unit)
 
         assert result is None
 
     @pytest.mark.asyncio
-    async def test_no_row_carries_the_stamps_generation_forces_full_fetch(self, library, fake_romm_api):
+    async def test_no_row_carries_the_stamps_generation_forces_full_fetch(self, make_library, fake_romm_api):
         """Every row predates the stamp's generation → nothing countable → full fetch."""
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
         uow = library.uow
         _seed_platform_stamp(uow, "n64", at="2025-01-01T00:00:00", rom_count=1, fetch_id="run-new")
         _seed_persisted_rom(uow, 4375, app_id=1001, group_key="igdb:100:1", fetch_id="run-old")
-        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", rom_count=1)
+        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", platform_folder="n64", rom_count=1)
 
         result = await library.sync._fetcher._try_unit_incremental_skip(unit)
 
         assert result is None
 
     @pytest.mark.asyncio
-    async def test_dropped_null_key_row_no_longer_forces_a_backfill_fetch(self, library, fake_romm_api):
+    async def test_dropped_null_key_row_no_longer_forces_a_backfill_fetch(self, make_library, fake_romm_api):
         """A dropped row's NULL group key can never be filled in, so it must not
         wedge the platform into a full fetch on every sync forever."""
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
         uow = library.uow
         _seed_platform_stamp(uow, "n64", at="2025-01-01T00:00:00", rom_count=1, fetch_id="run-new")
         _seed_persisted_rom(uow, 25135, app_id=1001, group_key="igdb:100:1", fetch_id="run-new")
         # Superseded by 25135 and dropped by the server before the key was ever
         # captured — no fetch will return it again to backfill it.
         _seed_persisted_rom(uow, 4375, app_id=None, group_key=None, fetch_id="run-old")
-        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", rom_count=1)
+        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", platform_folder="n64", rom_count=1)
 
         result = await library.sync._fetcher._try_unit_incremental_skip(unit)
 
@@ -996,45 +1225,45 @@ class TestIncrementalSkipSupersededRows:
         assert {r["id"] for r in result} == {25135}
 
     @pytest.mark.asyncio
-    async def test_current_generation_null_key_row_still_forces_a_backfill_fetch(self, library, fake_romm_api):
+    async def test_current_generation_null_key_row_still_forces_a_backfill_fetch(self, make_library, fake_romm_api):
         """The gate is narrowed, not disabled: a row the last fetch returned with
         no group key is backfillable and still costs a full fetch."""
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
         uow = library.uow
         _seed_platform_stamp(uow, "n64", at="2025-01-01T00:00:00", rom_count=1, fetch_id="run-new")
         _seed_persisted_rom(uow, 25135, app_id=1001, group_key=None, fetch_id="run-new")
-        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", rom_count=1)
+        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", platform_folder="n64", rom_count=1)
 
         result = await library.sync._fetcher._try_unit_incremental_skip(unit)
 
         assert result is None
 
     @pytest.mark.asyncio
-    async def test_pre_migration_stamp_backfills_on_any_null_key_row(self, library, fake_romm_api):
+    async def test_pre_migration_stamp_backfills_on_any_null_key_row(self, make_library, fake_romm_api):
         """A stamp with no generation cannot say which rows its fetch saw, so it
         keeps the pre-#1504 behaviour and lets any NULL-key row force the fetch."""
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
         uow = library.uow
         _seed_platform_stamp(uow, "n64", at="2025-01-01T00:00:00", rom_count=2, fetch_id=None)
         _seed_persisted_rom(uow, 10, app_id=1001, group_key="igdb:100:1", fetch_id=None)
         _seed_persisted_rom(uow, 11, app_id=None, group_key=None, fetch_id="run-old")
-        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", rom_count=2)
+        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", platform_folder="n64", rom_count=2)
 
         result = await library.sync._fetcher._try_unit_incremental_skip(unit)
 
         assert result is None
 
     @pytest.mark.asyncio
-    async def test_pre_migration_stamp_is_fetched_in_full(self, library, fake_romm_api):
+    async def test_pre_migration_stamp_is_fetched_in_full(self, make_library, fake_romm_api):
         """A stamp written before the generation contract predates migration 031 too,
         so it records no checksum and no fetch start: the platform is fetched in full
         rather than skipping through the upgrade (#743 D2)."""
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
         uow = library.uow
         _seed_stamp_from_before_031(uow, "n64", rom_count=2, fetch_id=None)
         _seed_persisted_rom(uow, 10, app_id=1001, group_key="igdb:100:1", fetch_id=None)
         _seed_persisted_rom(uow, 11, app_id=None, group_key="igdb:100:1", fetch_id=None)
-        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", rom_count=2)
+        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", platform_folder="n64", rom_count=2)
 
         result = await library.sync._fetcher._try_unit_incremental_skip(unit)
 
@@ -1053,8 +1282,8 @@ class TestIncrementalSkipBoundRowNotReturned:
     """
 
     @pytest.mark.asyncio
-    async def test_bound_row_of_an_older_generation_no_longer_holds_the_skip(self, library, fake_romm_api):
-        _wire_fake(library, fake_romm_api)
+    async def test_bound_row_of_an_older_generation_no_longer_holds_the_skip(self, make_library, fake_romm_api):
+        library = make_library(romm_api=fake_romm_api)
         uow = library.uow
         _seed_platform_stamp(uow, "n64", at="2025-01-01T00:00:00", rom_count=2, fetch_id="run-new", rom_ids=(1, 2))
         _seed_persisted_rom(uow, 1, app_id=5001, group_key="igdb:1:1", fetch_id="run-new")
@@ -1062,7 +1291,7 @@ class TestIncrementalSkipBoundRowNotReturned:
         # Deleted on RomM before the stamping fetch, still bound.
         _seed_persisted_rom(uow, 3, app_id=5003, group_key="igdb:3:1", fetch_id="run-old")
         fake_romm_api.roms = {i: {"id": i, "platform_id": 1, "updated_at": _OLD_UPDATED_AT} for i in (1, 2)}
-        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", rom_count=2)
+        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", platform_folder="n64", rom_count=2)
 
         unit_roms, skipped = await library.sync._fetcher.fetch_platform_unit(unit)
 
@@ -1072,15 +1301,15 @@ class TestIncrementalSkipBoundRowNotReturned:
             assert uow.roms.get(3).shortcut_app_id == 5003
 
     @pytest.mark.asyncio
-    async def test_bound_row_with_no_generation_no_longer_holds_the_skip(self, library, fake_romm_api):
-        _wire_fake(library, fake_romm_api)
+    async def test_bound_row_with_no_generation_no_longer_holds_the_skip(self, make_library, fake_romm_api):
+        library = make_library(romm_api=fake_romm_api)
         uow = library.uow
         _seed_platform_stamp(uow, "n64", at="2025-01-01T00:00:00", rom_count=2, fetch_id="run-new", rom_ids=(1, 2))
         _seed_persisted_rom(uow, 1, app_id=5001, group_key="igdb:1:1", fetch_id="run-new")
         _seed_persisted_rom(uow, 2, app_id=5002, group_key="igdb:2:1", fetch_id="run-new")
         _seed_persisted_rom(uow, 3, app_id=5003, group_key="igdb:3:1", fetch_id=None)
         fake_romm_api.roms = {i: {"id": i, "platform_id": 1, "updated_at": _OLD_UPDATED_AT} for i in (1, 2)}
-        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", rom_count=2)
+        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", platform_folder="n64", rom_count=2)
 
         result = await library.sync._fetcher._try_unit_incremental_skip(unit)
 
@@ -1088,16 +1317,16 @@ class TestIncrementalSkipBoundRowNotReturned:
         assert {r["id"] for r in result} == {1, 2, 3}
 
     @pytest.mark.asyncio
-    async def test_a_reissued_id_forces_a_full_fetch(self, library, fake_romm_api):
+    async def test_a_reissued_id_forces_a_full_fetch(self, make_library, fake_romm_api):
         """RomM serving the gone version's dump under a new id changes the id set, so the platform is walked."""
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
         uow = library.uow
         _seed_platform_stamp(uow, "n64", at="2025-01-01T00:00:00", rom_count=2, fetch_id="run-new", rom_ids=(1, 2))
         _seed_persisted_rom(uow, 1, app_id=5001, group_key="igdb:1:1", fetch_id="run-new")
         _seed_persisted_rom(uow, 2, app_id=5002, group_key="igdb:2:1", fetch_id="run-new")
         _seed_persisted_rom(uow, 3, app_id=5003, group_key="igdb:3:1", fetch_id="run-old")
         fake_romm_api.roms = {i: {"id": i, "platform_id": 1, "updated_at": _OLD_UPDATED_AT} for i in (1, 2, 4)}
-        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", rom_count=3)
+        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", platform_folder="n64", rom_count=3)
 
         unit_roms, skipped = await library.sync._fetcher.fetch_platform_unit(unit)
 
@@ -1105,16 +1334,16 @@ class TestIncrementalSkipBoundRowNotReturned:
         assert {r["id"] for r in unit_roms} == {1, 2, 4}
 
     @pytest.mark.asyncio
-    async def test_skips_when_every_bound_row_carries_the_generation(self, library, fake_romm_api):
+    async def test_skips_when_every_bound_row_carries_the_generation(self, make_library, fake_romm_api):
         """The control: every bound row rode the stamp's fetch, and an unbound row of
         an older generation holds nothing off."""
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
         uow = library.uow
         _seed_platform_stamp(uow, "n64", at="2025-01-01T00:00:00", rom_count=2, fetch_id="run-new")
         _seed_persisted_rom(uow, 1, app_id=5001, group_key="igdb:1:1", fetch_id="run-new")
         _seed_persisted_rom(uow, 2, app_id=5002, group_key="igdb:2:1", fetch_id="run-new")
         _seed_persisted_rom(uow, 3, app_id=None, group_key="igdb:3:1", fetch_id="run-old")
-        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", rom_count=2)
+        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", platform_folder="n64", rom_count=2)
 
         result = await library.sync._fetcher._try_unit_incremental_skip(unit)
 
@@ -1123,16 +1352,16 @@ class TestIncrementalSkipBoundRowNotReturned:
 
     @pytest.mark.asyncio
     async def test_pre_migration_stamp_is_fetched_in_full_whatever_generation_a_bound_row_carries(
-        self, library, fake_romm_api
+        self, make_library, fake_romm_api
     ):
         """A stamp with no generation predates migration 031 as well, so it records no
         checksum: full fetch (#743 D2)."""
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
         uow = library.uow
         _seed_stamp_from_before_031(uow, "n64", rom_count=2, fetch_id=None)
         _seed_persisted_rom(uow, 1, app_id=5001, group_key="igdb:1:1", fetch_id="run-old")
         _seed_persisted_rom(uow, 2, app_id=5002, group_key="igdb:2:1", fetch_id=None)
-        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", rom_count=2)
+        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", platform_folder="n64", rom_count=2)
 
         result = await library.sync._fetcher._try_unit_incremental_skip(unit)
 
@@ -1149,16 +1378,16 @@ class TestIncrementalSkipFromPlatformStamp:
     """
 
     @pytest.mark.asyncio
-    async def test_skip_fires_from_stamp_without_completed_run(self, library, fake_romm_api):
+    async def test_skip_fires_from_stamp_without_completed_run(self, make_library, fake_romm_api):
         """The crash-resume scenario: stamp present, NO completed run → still skips."""
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
         uow = library.uow
         # NO completed run is seeded — only the per-platform stamp.
         _seed_platform_stamp(uow, "n64", at="2025-01-01T00:00:00", rom_count=3)
         _seed_persisted_rom(uow, 10, app_id=1001, group_key="igdb:100:1")
         _seed_persisted_rom(uow, 11, app_id=None, group_key="igdb:100:1")
         _seed_persisted_rom(uow, 12, app_id=None, group_key="igdb:100:1")
-        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", rom_count=3)
+        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", platform_folder="n64", rom_count=3)
 
         result = await library.sync._fetcher._try_unit_incremental_skip(unit)
 
@@ -1166,9 +1395,9 @@ class TestIncrementalSkipFromPlatformStamp:
         assert {r["id"] for r in result} == {10}
 
     @pytest.mark.asyncio
-    async def test_a_revoked_stamp_never_skips(self, library, fake_romm_api):
+    async def test_a_revoked_stamp_never_skips(self, make_library, fake_romm_api):
         """The crash-resume scenario above with the stamp's skip revoked: a full fetch, and no probe."""
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
         uow = library.uow
         _seed_platform_stamp(uow, "n64", at="2025-01-01T00:00:00", rom_count=3)
         _seed_persisted_rom(uow, 10, app_id=1001, group_key="igdb:100:1")
@@ -1176,7 +1405,7 @@ class TestIncrementalSkipFromPlatformStamp:
         _seed_persisted_rom(uow, 12, app_id=None, group_key="igdb:100:1")
         with uow:
             uow.platform_sync_state.revoke_skip("n64")
-        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", rom_count=3)
+        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", platform_folder="n64", rom_count=3)
 
         result = await library.sync._fetcher._try_unit_incremental_skip(unit)
 
@@ -1184,14 +1413,14 @@ class TestIncrementalSkipFromPlatformStamp:
         assert not [c for c in fake_romm_api.call_log if c[0] == "list_roms_newest_first"]
 
     @pytest.mark.asyncio
-    async def test_the_reference_is_the_fetch_start_less_the_margin(self, library, fake_romm_api):
+    async def test_the_reference_is_the_fetch_start_less_the_margin(self, make_library, fake_romm_api):
         """The stamp's fetch start less ten minutes, not its ``completed_at``, is the reference (#743 D1).
 
         The fetch started at 23:00 and the run completed an hour later. A ROM last
         updated at 22:50, the reference itself, is not after it: skip. The one
         request asks RomM for the newest ROM and sends no time filter.
         """
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
         uow = library.uow
         _seed_completed_run(uow)
         _seed_platform_stamp(
@@ -1199,7 +1428,7 @@ class TestIncrementalSkipFromPlatformStamp:
         )
         _seed_persisted_rom(uow, 10, app_id=1001, group_key="igdb:100:1")
         fake_romm_api.roms[10] = {"id": 10, "platform_id": 1, "updated_at": "2025-05-31T22:50:00+00:00"}
-        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", rom_count=1)
+        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", platform_folder="n64", rom_count=1)
 
         result = await library.sync._fetcher._try_unit_incremental_skip(unit)
 
@@ -1208,17 +1437,17 @@ class TestIncrementalSkipFromPlatformStamp:
 
     @pytest.mark.asyncio
     async def test_a_rom_edited_after_the_fetch_started_but_before_the_run_completed_is_fetched_in_full(
-        self, library, fake_romm_api
+        self, make_library, fake_romm_api
     ):
         """#743 Done when: an edit between the platform's fetch and the run's completion is seen next sync."""
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
         uow = library.uow
         _seed_platform_stamp(
             uow, "n64", at="2025-06-01T00:00:00", rom_count=1, rom_ids=(10,), fetch_started_at="2025-05-31T23:00:00"
         )
         _seed_persisted_rom(uow, 10, app_id=1001, group_key="igdb:100:1")
         fake_romm_api.roms[10] = {"id": 10, "platform_id": 1, "updated_at": "2025-05-31T23:30:00+00:00"}
-        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", rom_count=1)
+        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", platform_folder="n64", rom_count=1)
 
         result = await library.sync._fetcher._try_unit_incremental_skip(unit)
 
@@ -1226,16 +1455,16 @@ class TestIncrementalSkipFromPlatformStamp:
 
     @pytest.mark.asyncio
     async def test_the_full_fetch_log_says_which_rom_was_newer_than_the_reference(
-        self, library, fake_romm_api, logger, caplog
+        self, make_library, fake_romm_api, logger, caplog
     ):
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
         uow = library.uow
         _seed_platform_stamp(
             uow, "n64", at="2025-06-01T00:00:00", rom_count=1, rom_ids=(10,), fetch_started_at="2025-05-31T23:00:00"
         )
         _seed_persisted_rom(uow, 10, app_id=1001, group_key="igdb:100:1")
         fake_romm_api.roms[10] = {"id": 10, "platform_id": 1, "updated_at": "2025-05-31T23:30:00+00:00"}
-        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", rom_count=1)
+        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", platform_folder="n64", rom_count=1)
 
         with caplog.at_level(logging.INFO, logger=logger.name):
             await library.sync._fetcher._try_unit_incremental_skip(unit)
@@ -1247,14 +1476,14 @@ class TestIncrementalSkipFromPlatformStamp:
 
     @pytest.mark.asyncio
     async def test_the_full_fetch_log_says_when_the_answer_could_not_be_read(
-        self, library, fake_romm_api, logger, caplog
+        self, make_library, fake_romm_api, logger, caplog
     ):
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
         uow = library.uow
         _seed_platform_stamp(uow, "n64", at="2025-01-01T00:00:00", rom_count=1, rom_ids=(10,))
         _seed_persisted_rom(uow, 10, app_id=1001, group_key="igdb:100:1")
         fake_romm_api.roms[10] = {"id": 10, "platform_id": 1}
-        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", rom_count=1)
+        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", platform_folder="n64", rom_count=1)
 
         with caplog.at_level(logging.INFO, logger=logger.name):
             await library.sync._fetcher._try_unit_incremental_skip(unit)
@@ -1262,43 +1491,45 @@ class TestIncrementalSkipFromPlatformStamp:
         assert "Per-unit fetch N64: RomM's answer could not be read (" in caplog.text
 
     @pytest.mark.asyncio
-    async def test_a_rom_with_no_readable_updated_at_is_fetched_in_full(self, library, fake_romm_api):
+    async def test_a_rom_with_no_readable_updated_at_is_fetched_in_full(self, make_library, fake_romm_api):
         """Nothing establishes that such a ROM is unchanged, so it holds the skip off."""
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
         uow = library.uow
         _seed_platform_stamp(uow, "n64", at="2025-01-01T00:00:00", rom_count=1, rom_ids=(10,))
         _seed_persisted_rom(uow, 10, app_id=1001, group_key="igdb:100:1")
         fake_romm_api.roms[10] = {"id": 10, "platform_id": 1}
-        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", rom_count=1)
+        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", platform_folder="n64", rom_count=1)
 
         result = await library.sync._fetcher._try_unit_incremental_skip(unit)
 
         assert result is None
 
     @pytest.mark.asyncio
-    async def test_as_many_roms_added_as_removed_with_nothing_newer_is_fetched_in_full(self, library, fake_romm_api):
+    async def test_as_many_roms_added_as_removed_with_nothing_newer_is_fetched_in_full(
+        self, make_library, fake_romm_api
+    ):
         """#743 Done when: the count and every ``updated_at`` agree, only the id set differs."""
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
         uow = library.uow
         _seed_platform_stamp(uow, "n64", at="2025-01-01T00:00:00", rom_count=2, fetch_id="run-1", rom_ids=(10, 11))
         _seed_persisted_rom(uow, 10, app_id=1001, group_key="igdb:100:1", fetch_id="run-1")
         _seed_persisted_rom(uow, 11, app_id=1002, group_key="igdb:110:1", fetch_id="run-1")
         fake_romm_api.roms = {i: {"id": i, "platform_id": 1, "updated_at": _OLD_UPDATED_AT} for i in (10, 12)}
-        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", rom_count=2)
+        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", platform_folder="n64", rom_count=2)
 
         result = await library.sync._fetcher._try_unit_incremental_skip(unit)
 
         assert result is None
 
     @pytest.mark.asyncio
-    async def test_a_stamp_without_a_checksum_is_fetched_in_full_without_asking_romm(self, library, fake_romm_api):
+    async def test_a_stamp_without_a_checksum_is_fetched_in_full_without_asking_romm(self, make_library, fake_romm_api):
         """#743 Done when: every stamp upgraded by migration 031 records none."""
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
         uow = library.uow
         _seed_stamp_from_before_031(uow, "n64", rom_count=1, fetch_id="run-1")
         _seed_persisted_rom(uow, 10, app_id=1001, group_key="igdb:100:1", fetch_id="run-1")
         fake_romm_api.roms[10] = {"id": 10, "platform_id": 1, "updated_at": _OLD_UPDATED_AT}
-        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", rom_count=1)
+        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", platform_folder="n64", rom_count=1)
 
         result = await library.sync._fetcher._try_unit_incremental_skip(unit)
 
@@ -1306,15 +1537,15 @@ class TestIncrementalSkipFromPlatformStamp:
         assert not [c for c in fake_romm_api.call_log if c[0] == "list_roms_newest_first"]
 
     @pytest.mark.asyncio
-    async def test_the_skip_check_is_one_request(self, library, fake_romm_api):
+    async def test_the_skip_check_is_one_request(self, make_library, fake_romm_api):
         """#743 Done when: a skipped platform costs RomM exactly one request, whatever its size."""
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
         uow = library.uow
         ids = tuple(range(1, 1201))
         _seed_platform_stamp(uow, "n64", at="2025-01-01T00:00:00", rom_count=len(ids), fetch_id="run-1", rom_ids=ids)
         _seed_persisted_rom(uow, 1, app_id=1001, group_key="igdb:1:1", fetch_id="run-1")
         fake_romm_api.roms = {i: {"id": i, "platform_id": 1, "updated_at": _OLD_UPDATED_AT} for i in ids}
-        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", rom_count=len(ids))
+        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", platform_folder="n64", rom_count=len(ids))
 
         _unit_roms, skipped = await library.sync._fetcher.fetch_platform_unit(unit)
 
@@ -1322,48 +1553,48 @@ class TestIncrementalSkipFromPlatformStamp:
         assert [c[:2] for c in fake_romm_api.call_log] == [("list_roms_newest_first", (1,))]
 
     @pytest.mark.asyncio
-    async def test_a_changed_server_rom_count_alone_does_not_hold_the_skip(self, library, fake_romm_api):
+    async def test_a_changed_server_rom_count_alone_does_not_hold_the_skip(self, make_library, fake_romm_api):
         """RomM's platform count includes hidden ROMs, so it no longer decides the skip (#743 D2).
 
         The stamped count (3) differs from the server's (4) — a hidden ROM
         deleted, say — while the visible ids and every ``updated_at`` are as the
         stamp recorded: the platform skips.
         """
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
         uow = library.uow
         _seed_platform_stamp(uow, "n64", at="2025-01-01T00:00:00", rom_count=3)
         _seed_persisted_rom(uow, 10, app_id=1001, group_key="igdb:100:1")
         _seed_persisted_rom(uow, 11, app_id=None, group_key="igdb:100:1")
         _seed_persisted_rom(uow, 12, app_id=None, group_key="igdb:100:1")
         _seed_persisted_rom(uow, 13, app_id=None, group_key="igdb:100:1")
-        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", rom_count=4)
+        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", platform_folder="n64", rom_count=4)
 
         result = await library.sync._fetcher._try_unit_incremental_skip(unit)
 
         assert result is not None
 
     @pytest.mark.asyncio
-    async def test_no_skip_when_stamp_and_zero_bound_rows(self, library, fake_romm_api):
+    async def test_no_skip_when_stamp_and_zero_bound_rows(self, make_library, fake_romm_api):
         """Guard precedence: even with a valid stamp, zero bound rows force a full fetch.
 
         The zero-bound-rows guard (a mass-deleted platform, ADR-0007) is checked
         before the stamp reference is trusted, so a stamp can never resurrect a
         skip that has no shortcuts to reconstruct.
         """
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
         uow = library.uow
         _seed_platform_stamp(uow, "n64", at="2025-01-01T00:00:00", rom_count=3)
         _seed_persisted_rom(uow, 10, app_id=None, group_key="igdb:100:1")
         _seed_persisted_rom(uow, 11, app_id=None, group_key="igdb:100:1")
         _seed_persisted_rom(uow, 12, app_id=None, group_key="igdb:100:1")
-        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", rom_count=3)
+        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", platform_folder="n64", rom_count=3)
 
         result = await library.sync._fetcher._try_unit_incremental_skip(unit)
 
         assert result is None
 
     @pytest.mark.asyncio
-    async def test_no_stamp_never_skips_even_with_completed_run(self, library, fake_romm_api):
+    async def test_no_stamp_never_skips_even_with_completed_run(self, make_library, fake_romm_api):
         """The stamp is the SOLE skip authority: no stamp → full fetch, run history irrelevant.
 
         A completed run alone cannot vouch for a platform's completeness — its
@@ -1371,17 +1602,69 @@ class TestIncrementalSkipFromPlatformStamp:
         since (the #1025 silent-gap scenario). With a completed run seeded but
         no stamp, the skip must NOT fire and no delta probe is sent.
         """
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
         uow = library.uow
         _seed_completed_run(uow)  # finished at 2025-01-01T00:00:00, no stamp
         _seed_persisted_rom(uow, 10, app_id=1001, group_key="igdb:100:1")
-        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", rom_count=1)
+        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", platform_folder="n64", rom_count=1)
 
         result = await library.sync._fetcher._try_unit_incremental_skip(unit)
 
         assert result is None
         delta_calls = [c for c in fake_romm_api.call_log if c[0] == "list_roms_newest_first"]
         assert not delta_calls  # no stamp → no probe; the guard rejects before any server call
+
+
+class TestAGroupWithSeveralShortcutsIsFetchedInFull:
+    """A platform holding a group with more than one bound row is not skipped until it has converged (#2645)."""
+
+    @pytest.mark.asyncio
+    async def test_two_bound_rows_of_one_group_refuse_the_skip_and_ask_romm_nothing(
+        self, make_library, fake_romm_api, caplog
+    ):
+        library = make_library(romm_api=fake_romm_api)
+        uow = library.uow
+        _seed_platform_stamp(uow, "n64", at="2025-01-01T00:00:00", rom_count=2, rom_ids=(10, 11))
+        _seed_persisted_rom(uow, 10, app_id=1001, group_key="igdb:100:1")
+        _seed_persisted_rom(uow, 11, app_id=1002, group_key="igdb:100:1")
+        for rom_id in (10, 11):
+            fake_romm_api.roms[rom_id] = {"id": rom_id, "platform_id": 1, "updated_at": "2024-01-01T00:00:00+00:00"}
+        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", platform_folder="n64", rom_count=2)
+
+        with caplog.at_level(logging.INFO):
+            result = await library.sync._fetcher._try_unit_incremental_skip(unit)
+
+        assert result is None
+        assert not [c for c in fake_romm_api.call_log if c[0] == "list_roms_newest_first"]
+        assert "holds more than one shortcut" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_a_bound_row_an_earlier_fetch_returned_still_refuses_the_skip(self, make_library, fake_romm_api):
+        """A version RomM no longer lists keeps an older generation, and converges as well (D1)."""
+        library = make_library(romm_api=fake_romm_api)
+        uow = library.uow
+        _seed_platform_stamp(uow, "n64", at="2025-01-01T00:00:00", rom_count=1, fetch_id="run-new", rom_ids=(10,))
+        _seed_persisted_rom(uow, 10, app_id=1001, group_key="igdb:100:1", fetch_id="run-new")
+        _seed_persisted_rom(uow, 11, app_id=1002, group_key="igdb:100:1", fetch_id="run-old")
+        # RomM's answer matches the stamp: only the convergence holds the skip off.
+        fake_romm_api.roms[10] = {"id": 10, "platform_id": 1, "updated_at": "2024-01-01T00:00:00+00:00"}
+        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", platform_folder="n64", rom_count=1)
+
+        assert await library.sync._fetcher._try_unit_incremental_skip(unit) is None
+
+    @pytest.mark.asyncio
+    async def test_the_plan_predicts_no_skip_for_it(self, make_library, fake_romm_api):
+        library = make_library(romm_api=fake_romm_api)
+        uow = library.uow
+        fake_romm_api.platforms = [{"id": 1, "name": "N64", "slug": "n64", "rom_count": 2}]
+        library.settings["enabled_platforms"] = {"n64": True}
+        _seed_platform_stamp(uow, "n64", at="2025-01-01T00:00:00", rom_count=2)
+        _seed_persisted_rom(uow, 10, app_id=1001, group_key="igdb:100:1")
+        _seed_persisted_rom(uow, 11, app_id=1002, group_key="igdb:100:1")
+
+        units = await library.sync._fetcher.build_work_queue()
+
+        assert units[0].predicted_skip is False
 
 
 class TestStaleStampPartialGapRegression:
@@ -1395,7 +1678,7 @@ class TestStaleStampPartialGapRegression:
     """
 
     @pytest.mark.asyncio
-    async def test_stale_stamp_skips_partial_platform_but_cleared_stamp_refetches(self, library, fake_romm_api):
+    async def test_stale_stamp_skips_partial_platform_but_cleared_stamp_refetches(self, make_library, fake_romm_api):
         """The interrupted-re-apply aftermath: 5 persisted rows, only 2 rebound before a
         crash, 3 still unbound. The server is unchanged (delta 0) and its rom_count (5)
         still equals the 5 persisted rows — every count the skip matches on lines up,
@@ -1405,7 +1688,7 @@ class TestStaleStampPartialGapRegression:
         never recreated). Once the stamp is cleared — exactly what the apply-start clear
         / local-removal invalidation does — the platform full-fetches and recreates them.
         """
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
         uow = library.uow
         # Two rebound representatives (chunk 0 committed before the crash) ...
         _seed_persisted_rom(uow, 10, app_id=1010, group_key="igdb:10:1")
@@ -1414,7 +1697,7 @@ class TestStaleStampPartialGapRegression:
         _seed_persisted_rom(uow, 12, app_id=None, group_key="igdb:12:1")
         _seed_persisted_rom(uow, 13, app_id=None, group_key="igdb:13:1")
         _seed_persisted_rom(uow, 14, app_id=None, group_key="igdb:14:1")
-        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", rom_count=5)
+        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", platform_folder="n64", rom_count=5)
 
         # A surviving stale stamp (rom_count still matches the server) → wrongful skip.
         _seed_platform_stamp(uow, "n64", at="2025-01-01T00:00:00", rom_count=5)
@@ -1440,24 +1723,24 @@ class TestFetchPlatformUnit:
             await library.sync._fetcher.fetch_platform_unit(unit)
 
     @pytest.mark.asyncio
-    async def test_first_page_exception_propagates(self, library, fake_romm_api):
+    async def test_first_page_exception_propagates(self, make_library, fake_romm_api):
         """A page-fetch failure must raise so the orchestrator aborts before stale-cleanup.
 
         Previous behaviour swallowed the exception and returned ``([], False)``
         — which classified every existing ROM as stale and wiped the Steam
         shortcut library. See #630.
         """
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
         # No prior sync => incremental skip returns None and we fall through to pagination.
 
         fake_romm_api.list_roms_side_effect = RuntimeError("page boom")
 
-        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", rom_count=10)
+        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", platform_folder="n64", rom_count=10)
         with pytest.raises(RuntimeError, match="page boom"):
             await library.sync._fetcher.fetch_platform_unit(unit)
 
     @pytest.mark.asyncio
-    async def test_second_page_exception_propagates(self, library, fake_romm_api):
+    async def test_second_page_exception_propagates(self, make_library, fake_romm_api):
         """Page 1 OK + page 2 raises must propagate so partial accumulation never
         reaches the stale-cleanup pass. See #630.
 
@@ -1465,7 +1748,7 @@ class TestFetchPlatformUnit:
         page 1 — instead we wrap ``list_roms`` to raise on the second call
         after the first page's bytes are already consumed by the caller.
         """
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
 
         # Seed exactly one full page worth of ROMs (500 items at limit=500) so a
         # full page 1 advances the offset and a second request is attempted.
@@ -1482,21 +1765,23 @@ class TestFetchPlatformUnit:
 
         fake_romm_api.list_roms = list_roms_with_second_page_failure  # type: ignore[method-assign]
 
-        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", rom_count=LIST_PAGE_SIZE + 100)
+        unit = WorkUnit(
+            type="platform", id=1, name="N64", slug="n64", platform_folder="n64", rom_count=LIST_PAGE_SIZE + 100
+        )
         with pytest.raises(RuntimeError, match="page 2 boom"):
             await library.sync._fetcher.fetch_platform_unit(unit)
 
     @pytest.mark.asyncio
-    async def test_paginates_across_multiple_pages(self, library, fake_romm_api):
+    async def test_paginates_across_multiple_pages(self, make_library, fake_romm_api):
         """A full first page must trigger offset += limit and a second fetch."""
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
 
         # One full page + a one-ROM tail at the 500-ROM page size => page 1 fills
         # to the limit, page 2 carries the tail (exercises offset += limit).
         rom_count = LIST_PAGE_SIZE + 1
         fake_romm_api.roms = {i: {"id": i, "platform_id": 1, "name": f"G{i}"} for i in range(rom_count)}
 
-        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", rom_count=rom_count)
+        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", platform_folder="n64", rom_count=rom_count)
         unit_roms, skipped = await library.sync._fetcher.fetch_platform_unit(unit)
 
         assert skipped is False
@@ -1506,14 +1791,16 @@ class TestFetchPlatformUnit:
 
 class TestTheWorkQueueNamesThePlatformsLeftOff:
     @pytest.mark.asyncio
-    async def test_fetch_enabled_platforms_answers_every_listed_platform_it_does_not_sync(self, library, fake_romm_api):
-        _wire_fake(library, fake_romm_api)
+    async def test_fetch_enabled_platforms_answers_every_listed_platform_it_does_not_sync(
+        self, make_library, fake_romm_api
+    ):
+        library = make_library(romm_api=fake_romm_api)
         fake_romm_api.platforms = [
             {"id": 1, "name": "N64", "slug": "n64"},
             {"id": 2, "name": "SNES", "slug": "snes"},
             {"id": 3, "name": "GBA", "slug": "gba"},
         ]
-        library.settings["enabled_platforms"] = {"1": True, "2": False, "3": False}
+        library.settings["enabled_platforms"] = {"n64": True, "snes": False, "gba": False}
 
         _enabled, unwalked = await library.sync._fetcher._fetch_enabled_platforms()
 
@@ -1521,16 +1808,16 @@ class TestTheWorkQueueNamesThePlatformsLeftOff:
 
     @pytest.mark.asyncio
     async def test_every_collection_unit_carries_the_platforms_left_off_and_its_listed_members(
-        self, library, fake_romm_api
+        self, make_library, fake_romm_api
     ):
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
         fake_romm_api.platforms = [
             {"id": 1, "name": "N64", "slug": "n64", "rom_count": 1},
             {"id": 2, "name": "GBA", "slug": "gba", "rom_count": 1},
         ]
         fake_romm_api.collections = [{"id": 7, "name": "Faves", "rom_count": 2, "rom_ids": [10, 11]}]
         fake_romm_api.virtual_collections = {"franchise": [{"id": "fr-1", "name": "Mario", "rom_ids": [12]}]}
-        library.settings["enabled_platforms"] = {"1": True, "2": False}
+        library.settings["enabled_platforms"] = {"n64": True, "gba": False}
         library.settings["enabled_collections"] = {"standard": {"7": True}, "smart": {}, "virtual": {"fr-1": True}}
 
         units = await library.sync._fetcher.build_work_queue()
@@ -1555,14 +1842,14 @@ class TestFetchProgressNarration:
     """
 
     @pytest.mark.asyncio
-    async def test_platform_fetch_emits_per_page_fetching_frames(self, library, fake_romm_api, emit):
-        _wire_fake(library, fake_romm_api)
+    async def test_platform_fetch_emits_per_page_fetching_frames(self, make_library, fake_romm_api, emit):
+        library = make_library(romm_api=fake_romm_api)
         # 3084 ROMs at the 500-ROM page size → 7 pages (6 full + an 84-item tail).
         # Every page emits a frame (interval 1).
         rom_count = 3084
         _seed_pages(fake_romm_api, platform_id=1, count=rom_count)
 
-        unit = WorkUnit(type="platform", id=1, name="GBA", slug="gba", rom_count=rom_count)
+        unit = WorkUnit(type="platform", id=1, name="GBA", slug="gba", platform_folder="gba", rom_count=rom_count)
         await library.sync._fetcher.fetch_platform_unit(unit, progress_step=3, progress_total_steps=12)
 
         frames = _fetching_frames(emit)
@@ -1580,11 +1867,11 @@ class TestFetchProgressNarration:
         assert frames[-1]["message"] == "Fetching GBA (page 7/7)"
 
     @pytest.mark.asyncio
-    async def test_single_page_fetch_emits_one_frame(self, library, fake_romm_api, emit):
-        _wire_fake(library, fake_romm_api)
+    async def test_single_page_fetch_emits_one_frame(self, make_library, fake_romm_api, emit):
+        library = make_library(romm_api=fake_romm_api)
         _seed_pages(fake_romm_api, platform_id=1, count=3)
 
-        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", rom_count=3)
+        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", platform_folder="n64", rom_count=3)
         await library.sync._fetcher.fetch_platform_unit(unit, progress_step=1, progress_total_steps=1)
 
         frames = _fetching_frames(emit)
@@ -1592,15 +1879,15 @@ class TestFetchProgressNarration:
         assert frames[0]["message"] == "Fetching N64 (page 1/1)"
 
     @pytest.mark.asyncio
-    async def test_incremental_skip_emits_no_fetching_frame(self, library, fake_romm_api, emit):
+    async def test_incremental_skip_emits_no_fetching_frame(self, make_library, fake_romm_api, emit):
         """A platform that incremental-skips returns before any page → no frames."""
 
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
         uow = library.uow
         _seed_platform_stamp(uow, "n64", at="2025-01-01T00:00:00", rom_count=1)
         _seed_persisted_rom(uow, 10, app_id=1001, group_key="igdb:100:1")
 
-        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", rom_count=1)
+        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", platform_folder="n64", rom_count=1)
         _unit_roms, skipped = await library.sync._fetcher.fetch_platform_unit(
             unit, progress_step=1, progress_total_steps=1
         )
@@ -1609,14 +1896,14 @@ class TestFetchProgressNarration:
         assert _fetching_frames(emit) == []
 
     @pytest.mark.asyncio
-    async def test_no_step_context_leaves_bar_indeterminate(self, library, fake_romm_api, emit):
+    async def test_no_step_context_leaves_bar_indeterminate(self, make_library, fake_romm_api, emit):
         """Callers that pass no coarse position (default 0) still narrate pages,
         but leave step/totalSteps at 0 so the main bar stays indeterminate."""
 
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
         _seed_pages(fake_romm_api, platform_id=1, count=3)
 
-        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", rom_count=3)
+        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", platform_folder="n64", rom_count=3)
         await library.sync._fetcher.fetch_platform_unit(unit)
 
         frames = _fetching_frames(emit)
@@ -1636,11 +1923,11 @@ class TestPlanEstimates:
     """
 
     @pytest.mark.asyncio
-    async def test_predicts_skip_and_collapsed_count_when_local_conditions_hold(self, library, fake_romm_api):
-        _wire_fake(library, fake_romm_api)
+    async def test_predicts_skip_and_collapsed_count_when_local_conditions_hold(self, make_library, fake_romm_api):
+        library = make_library(romm_api=fake_romm_api)
         uow = library.uow
         fake_romm_api.platforms = [{"id": 1, "name": "N64", "slug": "n64", "rom_count": 3}]
-        library.settings["enabled_platforms"] = {"1": True}
+        library.settings["enabled_platforms"] = {"n64": True}
         _seed_platform_stamp(uow, "n64", at="2025-01-01T00:00:00", rom_count=3)
         # A 3-sibling group: one bound representative + two unbound siblings —
         # collapses to ONE shortcut.
@@ -1655,12 +1942,12 @@ class TestPlanEstimates:
         assert units[0].collapsed_count == 1
 
     @pytest.mark.asyncio
-    async def test_a_revoked_stamp_predicts_no_skip_and_no_collapsed_count(self, library, fake_romm_api):
+    async def test_a_revoked_stamp_predicts_no_skip_and_no_collapsed_count(self, make_library, fake_romm_api):
         """The estimate reads the stamp the gate reads, so a revoked one is no stamp here either."""
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
         uow = library.uow
         fake_romm_api.platforms = [{"id": 1, "name": "N64", "slug": "n64", "rom_count": 3}]
-        library.settings["enabled_platforms"] = {"1": True}
+        library.settings["enabled_platforms"] = {"n64": True}
         _seed_platform_stamp(uow, "n64", at="2025-01-01T00:00:00", rom_count=3)
         _seed_persisted_rom(uow, 10, app_id=1001, group_key="igdb:100:1")
         _seed_persisted_rom(uow, 11, app_id=None, group_key="igdb:100:1")
@@ -1674,13 +1961,13 @@ class TestPlanEstimates:
         assert units[0].collapsed_count is None
 
     @pytest.mark.asyncio
-    async def test_bound_row_not_returned_predicts_a_skip(self, library, fake_romm_api):
+    async def test_bound_row_not_returned_predicts_a_skip(self, make_library, fake_romm_api):
         """A bound row the stamp's fetch did not return no longer holds the gate's
         skip (#743 D10), so the estimate prices the platform as one."""
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
         uow = library.uow
         fake_romm_api.platforms = [{"id": 1, "name": "N64", "slug": "n64", "rom_count": 2}]
-        library.settings["enabled_platforms"] = {"1": True}
+        library.settings["enabled_platforms"] = {"n64": True}
         _seed_platform_stamp(uow, "n64", at="2025-01-01T00:00:00", rom_count=2, fetch_id="run-new")
         _seed_persisted_rom(uow, 1, app_id=5001, group_key="igdb:1:1", fetch_id="run-new")
         _seed_persisted_rom(uow, 2, app_id=5002, group_key="igdb:2:1", fetch_id="run-new")
@@ -1691,12 +1978,12 @@ class TestPlanEstimates:
         assert units[0].predicted_skip is True
 
     @pytest.mark.asyncio
-    async def test_every_bound_row_carrying_the_generation_predicts_skip(self, library, fake_romm_api):
+    async def test_every_bound_row_carrying_the_generation_predicts_skip(self, make_library, fake_romm_api):
         """The control for the case above: the stale row unbound, the skip returns."""
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
         uow = library.uow
         fake_romm_api.platforms = [{"id": 1, "name": "N64", "slug": "n64", "rom_count": 2}]
-        library.settings["enabled_platforms"] = {"1": True}
+        library.settings["enabled_platforms"] = {"n64": True}
         _seed_platform_stamp(uow, "n64", at="2025-01-01T00:00:00", rom_count=2, fetch_id="run-new")
         _seed_persisted_rom(uow, 1, app_id=5001, group_key="igdb:1:1", fetch_id="run-new")
         _seed_persisted_rom(uow, 2, app_id=5002, group_key="igdb:2:1", fetch_id="run-new")
@@ -1707,13 +1994,13 @@ class TestPlanEstimates:
         assert units[0].predicted_skip is True
 
     @pytest.mark.asyncio
-    async def test_grandfathered_group_counts_each_bound_sibling(self, library, fake_romm_api):
-        """A pre-ADR-0021 group with two bound duplicates keeps both shortcuts
-        (§5), so the plan estimate prices 2, not one-per-group."""
-        _wire_fake(library, fake_romm_api)
+    async def test_a_group_with_two_bound_duplicates_counts_one_shortcut(self, make_library, fake_romm_api):
+        """A pre-ADR-0021 group with two bound duplicates converges to one
+        shortcut (#2645), so the plan estimate prices one per group."""
+        library = make_library(romm_api=fake_romm_api)
         uow = library.uow
         fake_romm_api.platforms = [{"id": 1, "name": "N64", "slug": "n64", "rom_count": 3}]
-        library.settings["enabled_platforms"] = {"1": True}
+        library.settings["enabled_platforms"] = {"n64": True}
         _seed_platform_stamp(uow, "n64", at="2025-01-01T00:00:00", rom_count=3)
         _seed_persisted_rom(uow, 10, app_id=1001, group_key="igdb:100:1")
         _seed_persisted_rom(uow, 11, app_id=1002, group_key="igdb:100:1")
@@ -1721,13 +2008,13 @@ class TestPlanEstimates:
 
         units = await library.sync._fetcher.build_work_queue()
 
-        assert units[0].collapsed_count == 2
+        assert units[0].collapsed_count == 1
 
     @pytest.mark.asyncio
-    async def test_never_synced_platform_predicts_no_skip_and_no_collapsed_count(self, library, fake_romm_api):
-        _wire_fake(library, fake_romm_api)
+    async def test_never_synced_platform_predicts_no_skip_and_no_collapsed_count(self, make_library, fake_romm_api):
+        library = make_library(romm_api=fake_romm_api)
         fake_romm_api.platforms = [{"id": 1, "name": "N64", "slug": "n64", "rom_count": 3}]
-        library.settings["enabled_platforms"] = {"1": True}
+        library.settings["enabled_platforms"] = {"n64": True}
 
         units = await library.sync._fetcher.build_work_queue()
 
@@ -1735,18 +2022,18 @@ class TestPlanEstimates:
         assert units[0].collapsed_count is None
 
     @pytest.mark.asyncio
-    async def test_partial_rows_without_stamp_predict_no_collapsed_count(self, library, fake_romm_api):
+    async def test_partial_rows_without_stamp_predict_no_collapsed_count(self, make_library, fake_romm_api):
         """#1412: a never-synced but enabled platform carrying only partial
         collection-sibling rows (no completion stamp) must NOT price the ETA at
         the partial local count — the estimate omits collapsed_count so the
         frontend weights the unit at the full server rom_count instead.
         """
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
         uow = library.uow
         # A big platform whose only local rows are a couple of favorited siblings
         # (ADR-0021) — no stamp, because it was never synced as a platform.
         fake_romm_api.platforms = [{"id": 1, "name": "SNES", "slug": "snes", "rom_count": 3344}]
-        library.settings["enabled_platforms"] = {"1": True}
+        library.settings["enabled_platforms"] = {"snes": True}
         _seed_persisted_rom(uow, 10, app_id=1001, group_key="igdb:100:1", platform_slug="snes")
         _seed_persisted_rom(uow, 11, app_id=1002, group_key="igdb:101:1", platform_slug="snes")
 
@@ -1759,13 +2046,13 @@ class TestPlanEstimates:
         assert units[0].bound_count == 2
 
     @pytest.mark.asyncio
-    async def test_bound_count_counts_rows_carrying_a_shortcut(self, library, fake_romm_api):
+    async def test_bound_count_counts_rows_carrying_a_shortcut(self, make_library, fake_romm_api):
         """#1511: the count of rows already bound to a Steam shortcut, which the
         frontend prices at the cheap update rate instead of the create rate."""
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
         uow = library.uow
         fake_romm_api.platforms = [{"id": 1, "name": "N64", "slug": "n64", "rom_count": 3}]
-        library.settings["enabled_platforms"] = {"1": True}
+        library.settings["enabled_platforms"] = {"n64": True}
         _seed_platform_stamp(uow, "n64", at="2025-01-01T00:00:00", rom_count=3)
         _seed_persisted_rom(uow, 10, app_id=1001, group_key="igdb:100:1")
         _seed_persisted_rom(uow, 11, app_id=1002, group_key="igdb:101:1")
@@ -1776,12 +2063,12 @@ class TestPlanEstimates:
         assert units[0].bound_count == 2
 
     @pytest.mark.asyncio
-    async def test_bound_count_is_zero_for_a_platform_with_no_persisted_rows(self, library, fake_romm_api):
+    async def test_bound_count_is_zero_for_a_platform_with_no_persisted_rows(self, make_library, fake_romm_api):
         """Zero is knowledge, not absence: a never-synced platform mirrors
         nothing, so every planned item really is a create."""
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
         fake_romm_api.platforms = [{"id": 1, "name": "N64", "slug": "n64", "rom_count": 3}]
-        library.settings["enabled_platforms"] = {"1": True}
+        library.settings["enabled_platforms"] = {"n64": True}
 
         units = await library.sync._fetcher.build_work_queue()
 
@@ -1789,15 +2076,15 @@ class TestPlanEstimates:
 
     @pytest.mark.asyncio
     async def test_force_full_sync_shape_keeps_bound_count_so_the_re_apply_prices_as_updates(
-        self, library, fake_romm_api
+        self, make_library, fake_romm_api
     ):
         """The #1511 over-read: a Force Full Sync clears every completion stamp
         but unbinds nothing, so the run is all cheap updates. Without
         bound_count the plan prices it as a fresh import (~4x the real cost)."""
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
         uow = library.uow
         fake_romm_api.platforms = [{"id": 1, "name": "N64", "slug": "n64", "rom_count": 2}]
-        library.settings["enabled_platforms"] = {"1": True}
+        library.settings["enabled_platforms"] = {"n64": True}
         # No stamp — exactly what clear_sync_cache leaves behind — but the rows
         # keep their shortcut_app_id.
         _seed_persisted_rom(uow, 10, app_id=1001, group_key="igdb:100:1")
@@ -1810,7 +2097,7 @@ class TestPlanEstimates:
         assert units[0].bound_count == 2
 
     @pytest.mark.asyncio
-    async def test_force_full_sync_of_a_sibling_heavy_platform_mints_nothing(self, library, fake_romm_api):
+    async def test_force_full_sync_of_a_sibling_heavy_platform_mints_nothing(self, make_library, fake_romm_api):
         """The #1517 over-read: a Force Full Sync drops the collapsed count, so
         the unit is weighed at the pre-collapse rom_count — which counts each
         sibling duplicate. Deriving creates by subtracting the bound rows from
@@ -1818,10 +2105,10 @@ class TestPlanEstimates:
         cover download it never performs); new_shortcut_count reports none,
         because the clear takes the stamps and not the bindings.
         """
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
         uow = library.uow
         fake_romm_api.platforms = [{"id": 1, "name": "N64", "slug": "n64", "rom_count": 4}]
-        library.settings["enabled_platforms"] = {"1": True}
+        library.settings["enabled_platforms"] = {"n64": True}
         # No stamp — what clear_sync_cache leaves behind. Two sibling groups
         # (ADR-0021), each a bound representative plus an unbound duplicate.
         _seed_persisted_rom(uow, 10, app_id=1001, group_key="igdb:100:1")
@@ -1836,17 +2123,17 @@ class TestPlanEstimates:
         assert units[0].new_shortcut_count == 0
 
     @pytest.mark.asyncio
-    async def test_never_synced_partial_platform_counts_the_unmirrored_remainder(self, library, fake_romm_api):
+    async def test_never_synced_partial_platform_counts_the_unmirrored_remainder(self, make_library, fake_romm_api):
         """The safety-critical shape (#1412 / #1517): a never-synced platform
         whose only local rows are collection siblings (ADR-0021). Counting
         creates from the known rows alone would price a handful of items for a
         whole platform — a short read. The unmirrored server ROMs count too, so
         creates + bound rows still cover the full rom_count.
         """
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
         uow = library.uow
         fake_romm_api.platforms = [{"id": 1, "name": "SNES", "slug": "snes", "rom_count": 100}]
-        library.settings["enabled_platforms"] = {"1": True}
+        library.settings["enabled_platforms"] = {"snes": True}
         _seed_persisted_rom(uow, 10, app_id=1001, group_key="igdb:100:1", platform_slug="snes")
         _seed_persisted_rom(uow, 11, app_id=1002, group_key="igdb:101:1", platform_slug="snes")
         _seed_persisted_rom(uow, 12, app_id=None, group_key="igdb:102:1", platform_slug="snes")
@@ -1859,11 +2146,11 @@ class TestPlanEstimates:
         assert units[0].new_shortcut_count + units[0].bound_count == units[0].rom_count
 
     @pytest.mark.asyncio
-    async def test_first_ever_sync_counts_every_server_rom_as_a_create(self, library, fake_romm_api):
+    async def test_first_ever_sync_counts_every_server_rom_as_a_create(self, make_library, fake_romm_api):
         """Nothing persisted, nothing bound — the whole platform is new work."""
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
         fake_romm_api.platforms = [{"id": 1, "name": "N64", "slug": "n64", "rom_count": 3}]
-        library.settings["enabled_platforms"] = {"1": True}
+        library.settings["enabled_platforms"] = {"n64": True}
 
         units = await library.sync._fetcher.build_work_queue()
 
@@ -1871,13 +2158,13 @@ class TestPlanEstimates:
         assert units[0].bound_count == 0
 
     @pytest.mark.asyncio
-    async def test_partially_applied_platform_mints_only_its_unbound_groups(self, library, fake_romm_api):
+    async def test_partially_applied_platform_mints_only_its_unbound_groups(self, make_library, fake_romm_api):
         """A fetched-but-not-fully-applied platform: the groups that never got a
         shortcut are the creates, the bound rows the updates."""
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
         uow = library.uow
         fake_romm_api.platforms = [{"id": 1, "name": "N64", "slug": "n64", "rom_count": 4}]
-        library.settings["enabled_platforms"] = {"1": True}
+        library.settings["enabled_platforms"] = {"n64": True}
         _seed_platform_stamp(uow, "n64", at="2025-01-01T00:00:00", rom_count=4)
         _seed_persisted_rom(uow, 10, app_id=1001, group_key="igdb:100:1")
         _seed_persisted_rom(uow, 11, app_id=None, group_key="igdb:100:1")
@@ -1892,14 +2179,16 @@ class TestPlanEstimates:
         assert units[0].new_shortcut_count + units[0].bound_count == units[0].collapsed_count
 
     @pytest.mark.asyncio
-    async def test_a_changed_server_count_still_predicts_a_skip_and_keeps_collapsed_count(self, library, fake_romm_api):
-        _wire_fake(library, fake_romm_api)
+    async def test_a_changed_server_count_still_predicts_a_skip_and_keeps_collapsed_count(
+        self, make_library, fake_romm_api
+    ):
+        library = make_library(romm_api=fake_romm_api)
         uow = library.uow
         # Server reports 4 ROMs since the 3-ROM stamp: the gate no longer reads the
         # count (#743 D2), so neither does the estimate, and the persisted rows
         # still collapse to a displayable count.
         fake_romm_api.platforms = [{"id": 1, "name": "N64", "slug": "n64", "rom_count": 4}]
-        library.settings["enabled_platforms"] = {"1": True}
+        library.settings["enabled_platforms"] = {"n64": True}
         _seed_platform_stamp(uow, "n64", at="2025-01-01T00:00:00", rom_count=3)
         _seed_persisted_rom(uow, 10, app_id=1001, group_key="igdb:100:1")
         _seed_persisted_rom(uow, 11, app_id=None, group_key="igdb:100:1")
@@ -1911,11 +2200,11 @@ class TestPlanEstimates:
         assert units[0].collapsed_count == 2
 
     @pytest.mark.asyncio
-    async def test_backfill_pending_predicts_no_skip(self, library, fake_romm_api):
-        _wire_fake(library, fake_romm_api)
+    async def test_backfill_pending_predicts_no_skip(self, make_library, fake_romm_api):
+        library = make_library(romm_api=fake_romm_api)
         uow = library.uow
         fake_romm_api.platforms = [{"id": 1, "name": "N64", "slug": "n64", "rom_count": 1}]
-        library.settings["enabled_platforms"] = {"1": True}
+        library.settings["enabled_platforms"] = {"n64": True}
         _seed_platform_stamp(uow, "n64", at="2025-01-01T00:00:00", rom_count=1)
         # A legacy row with no group key forces the gate's backfill full fetch;
         # the keyless row is a singleton for the collapsed count.
@@ -1927,13 +2216,13 @@ class TestPlanEstimates:
         assert units[0].collapsed_count == 1
 
     @pytest.mark.asyncio
-    async def test_dropped_null_key_row_predicts_a_skip(self, library, fake_romm_api):
+    async def test_dropped_null_key_row_predicts_a_skip(self, make_library, fake_romm_api):
         """The estimate replays the gate's generation-gated backfill too, so a
         dropped keyless row no longer prices a phantom full fetch every run."""
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
         uow = library.uow
         fake_romm_api.platforms = [{"id": 1, "name": "N64", "slug": "n64", "rom_count": 1}]
-        library.settings["enabled_platforms"] = {"1": True}
+        library.settings["enabled_platforms"] = {"n64": True}
         _seed_platform_stamp(uow, "n64", at="2025-01-01T00:00:00", rom_count=1, fetch_id="run-new")
         _seed_persisted_rom(uow, 25135, app_id=1001, group_key="igdb:100:1", fetch_id="run-new")
         _seed_persisted_rom(uow, 4375, app_id=None, group_key=None, fetch_id="run-old")
@@ -1943,11 +2232,11 @@ class TestPlanEstimates:
         assert units[0].predicted_skip is True
 
     @pytest.mark.asyncio
-    async def test_zero_bound_rows_predicts_no_skip(self, library, fake_romm_api):
-        _wire_fake(library, fake_romm_api)
+    async def test_zero_bound_rows_predicts_no_skip(self, make_library, fake_romm_api):
+        library = make_library(romm_api=fake_romm_api)
         uow = library.uow
         fake_romm_api.platforms = [{"id": 1, "name": "N64", "slug": "n64", "rom_count": 2}]
-        library.settings["enabled_platforms"] = {"1": True}
+        library.settings["enabled_platforms"] = {"n64": True}
         _seed_platform_stamp(uow, "n64", at="2025-01-01T00:00:00", rom_count=2)
         # Mass delete left unbind-only rows (ADR-0007) — the gate re-fetches.
         _seed_persisted_rom(uow, 10, app_id=None, group_key="igdb:100:1")
@@ -1958,10 +2247,11 @@ class TestPlanEstimates:
         assert units[0].predicted_skip is False
 
     @pytest.mark.asyncio
-    async def test_unstamped_collection_carries_no_estimate_fields(self, library, fake_romm_api):
-        """Without a stamp a collection's membership is unknown — every rider
-        stays None, and the seed prices the unit exactly as it did pre-#1511."""
-        _wire_fake(library, fake_romm_api)
+    async def test_unstamped_collection_is_predicted_fetched_and_carries_no_counts(self, make_library, fake_romm_api):
+        """Without a stamp a collection's membership is unknown — it is predicted
+        to be fetched, every count stays None, and the seed prices the unit
+        exactly as it did pre-#1511."""
+        library = make_library(romm_api=fake_romm_api)
         fake_romm_api.platforms = []
         fake_romm_api.collections = [{"id": 7, "name": "Faves", "slug": "faves", "rom_count": 4}]
         library.settings["enabled_platforms"] = {}
@@ -1970,7 +2260,7 @@ class TestPlanEstimates:
         units = await library.sync._fetcher.build_work_queue()
 
         assert [u.type for u in units] == ["collection"]
-        assert units[0].predicted_skip is None
+        assert units[0].predicted_skip is False
         assert units[0].collapsed_count is None
         # None, NOT 0 — the platform side reports 0 for "nothing mirrored", but a
         # collection with no stamp has no member set to count at all (#1511).
@@ -1980,10 +2270,10 @@ class TestPlanEstimates:
         assert units[0].new_shortcut_count is None
 
     @pytest.mark.asyncio
-    async def test_stamped_collection_counts_its_bound_members(self, library, fake_romm_api):
+    async def test_stamped_collection_counts_its_bound_members(self, make_library, fake_romm_api):
         """#1511: a stamped collection's member set comes from the stamp (no ROM
         fetch), so its already-bound members price at the cheap update rate."""
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
         uow = library.uow
         fake_romm_api.platforms = []
         fake_romm_api.collections = [{"id": 7, "name": "Faves", "slug": "faves", "rom_count": 3}]
@@ -2009,10 +2299,10 @@ class TestPlanEstimates:
         assert units[0].new_shortcut_count is None
 
     @pytest.mark.asyncio
-    async def test_stamped_collection_ignores_members_with_no_persisted_row(self, library, fake_romm_api):
+    async def test_stamped_collection_ignores_members_with_no_persisted_row(self, make_library, fake_romm_api):
         """A stale member set can name ROMs no longer persisted locally; those
         are not bound and must not be counted (estimate-only, no freshness probe)."""
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
         uow = library.uow
         fake_romm_api.platforms = []
         fake_romm_api.collections = [{"id": 7, "name": "Faves", "slug": "faves", "rom_count": 2}]
@@ -2034,10 +2324,10 @@ class TestPlanEstimates:
         assert units[0].bound_count == 1
 
     @pytest.mark.asyncio
-    async def test_an_unstamped_virtual_collection_carries_no_bound_count(self, library, fake_romm_api):
+    async def test_an_unstamped_virtual_collection_carries_no_bound_count(self, make_library, fake_romm_api):
         """The count is read from the stamp's stored member set only, so an
         unstamped collection is omitted and priced as all-creates."""
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
         uow = library.uow
         fake_romm_api.platforms = []
         fake_romm_api.virtual_collections = {
@@ -2053,8 +2343,8 @@ class TestPlanEstimates:
         assert units[0].bound_count is None
 
     @pytest.mark.asyncio
-    async def test_a_stamped_virtual_collection_counts_its_bound_members(self, library, fake_romm_api):
-        _wire_fake(library, fake_romm_api)
+    async def test_a_stamped_virtual_collection_counts_its_bound_members(self, make_library, fake_romm_api):
+        library = make_library(romm_api=fake_romm_api)
         uow = library.uow
         fake_romm_api.platforms = []
         fake_romm_api.virtual_collections = {
@@ -2079,10 +2369,10 @@ class TestPlanEstimates:
         assert [(u.collection_kind, u.bound_count) for u in units] == [("virtual", 1)]
 
     @pytest.mark.asyncio
-    async def test_collection_bound_count_read_failure_leaves_the_field_none(self, library, fake_romm_api):
+    async def test_collection_bound_count_read_failure_leaves_the_field_none(self, make_library, fake_romm_api):
         """Fail-open, like the platform sibling: a DB failure degrades the
         estimate to its pre-#1511 reading, never the plan."""
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
         fake_romm_api.platforms = []
         fake_romm_api.collections = [{"id": 7, "name": "Faves", "slug": "faves", "rom_count": 3}]
         library.settings["enabled_platforms"] = {}
@@ -2099,7 +2389,28 @@ class TestPlanEstimates:
         assert units[0].bound_count is None
 
     @pytest.mark.asyncio
-    async def test_force_full_sync_clears_stamps_so_plan_predicts_no_skips(self, library, fake_romm_api):
+    async def test_a_failed_collection_read_leaves_its_prediction_unknown(self, make_library, fake_romm_api):
+        """Fail-open: a DB failure leaves ``predicted_skip`` absent rather than predicting either way (#2623)."""
+        library = make_library(romm_api=fake_romm_api)
+        fake_romm_api.platforms = []
+        fake_romm_api.collections = [
+            {"id": 7, "name": "Faves", "rom_count": 1, "rom_ids": [10], "updated_at": "2026-01-01T00:00:00"}
+        ]
+        library.settings["enabled_platforms"] = {}
+        library.settings["enabled_collections"] = {"standard": {"7": True}, "smart": {}, "virtual": {}}
+
+        def _boom():
+            raise RuntimeError("db down")
+
+        library.sync._fetcher._uow_factory = _boom
+
+        units = await library.sync._fetcher.build_work_queue()
+
+        assert [u.type for u in units] == ["collection"]
+        assert units[0].predicted_skip is None
+
+    @pytest.mark.asyncio
+    async def test_force_full_sync_clears_stamps_so_plan_predicts_no_skips(self, make_library, fake_romm_api):
         """clear_sync_cache runs BEFORE the run, so a forced plan reads no stamps.
 
         Pins the PLATFORM-vs-COLLECTION asymmetry the clear exposes (#1511): a
@@ -2108,10 +2419,10 @@ class TestPlanEstimates:
         only from the stamp the clear just deleted, so its unit reverts to create
         pricing for that run. The estimate reads long, never short.
         """
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
         uow = library.uow
         fake_romm_api.platforms = [{"id": 1, "name": "N64", "slug": "n64", "rom_count": 1}]
-        library.settings["enabled_platforms"] = {"1": True}
+        library.settings["enabled_platforms"] = {"n64": True}
         _seed_platform_stamp(uow, "n64", at="2025-01-01T00:00:00", rom_count=1)
         _seed_persisted_rom(uow, 10, app_id=1001, group_key="igdb:100:1")
         # A stamped collection with one bound member. Its member row sits on
@@ -2157,11 +2468,11 @@ class TestPlanEstimates:
             assert uow.roms.get(20).shortcut_app_id == 2001
 
     @pytest.mark.asyncio
-    async def test_estimate_read_failure_leaves_fields_none_and_plan_intact(self, library, fake_romm_api):
+    async def test_estimate_read_failure_leaves_fields_none_and_plan_intact(self, make_library, fake_romm_api):
         """Fail-open: a DB failure degrades the estimate, never the plan."""
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
         fake_romm_api.platforms = [{"id": 1, "name": "N64", "slug": "n64", "rom_count": 3}]
-        library.settings["enabled_platforms"] = {"1": True}
+        library.settings["enabled_platforms"] = {"n64": True}
 
         def _boom():
             raise RuntimeError("db down")
@@ -2176,37 +2487,196 @@ class TestPlanEstimates:
         assert units[0].bound_count is None
 
 
+_LISTED_AT = "2026-01-01T00:00:00"
+
+
+def _seed_unchanged_collection(library, fake_romm_api, *, kind="standard", listing=None, stamp=True, pre_032=False):
+    """A collection whose listing matches its stamp: members 10 and 11; N64 has a unit, GBA is left off.
+
+    *listing* overrides fields of the listing entry; *stamp* ``False`` leaves it
+    unstamped, *pre_032* stamps it without a fetch start or a checksum.
+    """
+    cid = "fr-1" if kind == "virtual" else 7
+    entry = {"id": cid, "name": "Faves", "rom_count": 2, "rom_ids": [10, 11], "updated_at": _LISTED_AT}
+    entry.update(listing or {})
+    fake_romm_api.platforms = [
+        {"id": 1, "name": "N64", "slug": "n64", "rom_count": 0},
+        {"id": 2, "name": "GBA", "slug": "gba", "rom_count": 0},
+    ]
+    library.settings["enabled_platforms"] = {"n64": True, "gba": False}
+    if kind == "virtual":
+        fake_romm_api.virtual_collections = {"franchise": [entry]}
+    else:
+        fake_romm_api.collections = [entry]
+    library.settings["enabled_collections"] = {
+        "standard": {} if kind == "virtual" else {"7": True},
+        "smart": {},
+        "virtual": {"fr-1": True} if kind == "virtual" else {},
+    }
+    if stamp:
+        _seed_collection_stamp(
+            library.uow,
+            str(cid),
+            kind,
+            updated_at="" if kind == "virtual" else _LISTED_AT,
+            completed_at="2026-06-01T00:30:00+00:00",
+            rom_count=2,
+            member_rom_ids=(10, 11),
+            fetch_started_at=None if pre_032 else "2026-06-01T00:10:00+00:00",
+            listing_rom_ids=None if pre_032 else (10, 11),
+        )
+
+
+def _seed_a_game_with_two_shortcuts(library, *, slug):
+    """Member 10 and a version Faves does not list, both bound under one game's key, on *slug*."""
+    _seed_persisted_rom(library.uow, 10, app_id=1010, group_key="igdb:10:2", platform_slug=slug)
+    _seed_persisted_rom(library.uow, 30, app_id=1030, group_key="igdb:10:2", platform_slug=slug)
+
+
+class TestThePlanPredictsWhatTheCollectionGateDecides:
+    """A collection unit's ``predicted_skip`` is the collection gate's answer when its probe finds nothing (#2623 D1).
+
+    Each case runs the plan, then the gate on the unit the plan built, over the
+    same stored state; the fake's probe answers no member updated, the one
+    condition the prediction does not replay.
+    """
+
+    @pytest.mark.parametrize(
+        ("case", "expected"),
+        [
+            ("unchanged", True),
+            ("listing_without_updated_at", False),
+            ("virtual_without_updated_at", True),
+            ("no_stamp", False),
+            ("updated_at_changed", False),
+            ("listed_ids_changed", False),
+            ("stamp_without_fetch_start_or_checksum", False),
+            ("game_to_converge_on_a_platform_left_off", False),
+            ("game_with_two_shortcuts_on_a_platform_with_a_unit", True),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_the_prediction_agrees_with_the_gate(self, make_library, fake_romm_api, case, expected):
+        library = make_library(romm_api=fake_romm_api)
+        if case == "listing_without_updated_at":
+            _seed_unchanged_collection(library, fake_romm_api, listing={"updated_at": None})
+        elif case == "virtual_without_updated_at":
+            _seed_unchanged_collection(library, fake_romm_api, kind="virtual", listing={"updated_at": None})
+        elif case == "no_stamp":
+            _seed_unchanged_collection(library, fake_romm_api, stamp=False)
+        elif case == "updated_at_changed":
+            _seed_unchanged_collection(library, fake_romm_api, listing={"updated_at": "2026-02-01T00:00:00"})
+        elif case == "listed_ids_changed":
+            _seed_unchanged_collection(library, fake_romm_api, listing={"rom_ids": [10, 11, 12]})
+        elif case == "stamp_without_fetch_start_or_checksum":
+            _seed_unchanged_collection(library, fake_romm_api, pre_032=True)
+        elif case == "game_to_converge_on_a_platform_left_off":
+            _seed_unchanged_collection(library, fake_romm_api)
+            _seed_a_game_with_two_shortcuts(library, slug="gba")
+        elif case == "game_with_two_shortcuts_on_a_platform_with_a_unit":
+            _seed_unchanged_collection(library, fake_romm_api)
+            _seed_a_game_with_two_shortcuts(library, slug="n64")
+        else:
+            _seed_unchanged_collection(library, fake_romm_api)
+
+        units = await library.sync._fetcher.build_work_queue()
+        [unit] = [u for u in units if u.type == "collection"]
+        skip = await library.collection_fetcher._try_collection_incremental_skip(unit)
+
+        assert unit.predicted_skip is expected
+        assert (skip.member_rom_ids is not None) is expected
+
+
 class TestTheSyncKeepsThePlatformsIds:
-    """Every sync keeps each listed platform's ids, which the platform's system is asked with offline."""
+    """Every sync keeps each listed platform's record, whose slug and folder the platform's system is asked with."""
 
     @pytest.mark.asyncio
-    async def test_every_listed_platform_is_kept_switched_off_ones_too(self, library, fake_romm_api):
-        _wire_fake(library, fake_romm_api)
+    async def test_every_listed_platform_is_kept_switched_off_ones_too(self, make_library, fake_romm_api):
+        library = make_library(romm_api=fake_romm_api)
         fake_romm_api.platforms = [
-            {"id": 1, "name": "N64", "slug": "n64", "rom_count": 3, "igdb_id": 4},
-            {"id": 2, "name": "SNES", "slug": "snes", "rom_count": 2, "igdb_id": 19, "tgdb_id": 6},
+            {"id": 1, "name": "N64", "slug": "n64", "fs_slug": "n64", "rom_count": 3, "igdb_id": 4},
+            {"id": 2, "name": "SNES", "slug": "snes", "fs_slug": "sfc", "rom_count": 2, "igdb_id": 19, "tgdb_id": 6},
         ]
-        library.settings["enabled_platforms"] = {"1": True, "2": False}
+        library.settings["enabled_platforms"] = {"n64": True, "sfc": False}
 
         await library.sync._fetcher.build_work_queue()
 
         with library.sync._fetcher._uow_factory() as uow:
             kept = decode_platform_ids(uow.kv_config.get(PLATFORM_IDS_KEY))
         assert kept == {
-            "n64": PlatformIds(igdb_id=4, name="N64"),
-            "snes": PlatformIds(igdb_id=19, tgdb_id=6, name="SNES"),
+            "n64": KeptPlatform(
+                slug="n64", fs_slug="n64", platform_id=1, name="N64", ids={"fs_slug": "n64", "igdb_id": 4}
+            ),
+            "sfc": KeptPlatform(
+                slug="snes",
+                fs_slug="sfc",
+                platform_id=2,
+                name="SNES",
+                ids={"fs_slug": "sfc", "igdb_id": 19, "tgdb_id": 6},
+            ),
         }
 
     @pytest.mark.asyncio
-    async def test_a_write_that_fails_leaves_the_plan_and_says_so(self, library, fake_romm_api, caplog):
-        _wire_fake(library, fake_romm_api)
+    async def test_each_platform_is_kept_by_its_folder_with_every_identifier_rom_m_sent(
+        self, make_library, fake_romm_api
+    ):
+        library = make_library(romm_api=fake_romm_api)
+        fake_romm_api.set_version("5.4.1")
+        fake_romm_api.platforms = [LISTED_GAMECUBE, {**LISTED_GAMECUBE, "id": 13, "fs_slug": "gamecube", "newdb_id": 7}]
+        library.settings["enabled_platforms"] = {"gc": True, "gamecube": True}
+
+        await library.sync._fetcher.build_work_queue()
+
+        with library.sync._fetcher._uow_factory() as uow:
+            raw = json.loads(uow.kv_config.get(PLATFORM_IDS_KEY) or "{}")
+        identifiers = {key: value for key, value in LISTED_GAMECUBE.items() if key.endswith(("_id", "_slug"))}
+        assert raw == {
+            "gc": {
+                "slug": "ngc",
+                "fs_slug": "gc",
+                "id": 12,
+                "name": "Nintendo GameCube",
+                "is_identified": True,
+                "romm_version": "5.4.1",
+                "ids": identifiers,
+            },
+            "gamecube": {
+                "slug": "ngc",
+                "fs_slug": "gamecube",
+                "id": 13,
+                "name": "Nintendo GameCube",
+                "is_identified": True,
+                "romm_version": "5.4.1",
+                "ids": {**identifiers, "fs_slug": "gamecube", "newdb_id": 7},
+            },
+        }
+
+    @pytest.mark.asyncio
+    async def test_a_record_kept_before_the_folder_was_is_filled_by_the_next_sync(self, make_library, fake_romm_api):
+        library = make_library(romm_api=fake_romm_api)
+        fake_romm_api.platforms = [LISTED_GAMECUBE]
+        library.settings["enabled_platforms"] = {"gc": True}
+        with library.sync._fetcher._uow_factory() as uow:
+            uow.kv_config.set(PLATFORM_IDS_KEY, '{"ngc": {"igdb_id": 21, "name": "Nintendo GameCube"}}')
+
+        await library.sync._fetcher.build_work_queue()
+
+        with library.sync._fetcher._uow_factory() as uow:
+            kept = decode_platform_ids(uow.kv_config.get(PLATFORM_IDS_KEY))
+        assert kept is not None
+        assert list(kept) == ["gc"]
+        assert (kept["gc"].slug, kept["gc"].platform_id, kept["gc"].ids["ra_id"]) == ("ngc", 12, 16)
+
+    @pytest.mark.asyncio
+    async def test_a_write_that_fails_leaves_the_plan_and_says_so(self, make_library, fake_romm_api, caplog):
+        library = make_library(romm_api=fake_romm_api)
         fake_romm_api.platforms = [{"id": 1, "name": "N64", "slug": "n64", "rom_count": 3}]
-        library.settings["enabled_platforms"] = {"1": True}
+        library.settings["enabled_platforms"] = {"n64": True}
 
         def _boom():
             raise RuntimeError("db down")
 
-        library.sync._fetcher._uow_factory = _boom
+        library.platform_systems._uow_factory = _boom
 
         units = await library.sync._fetcher.build_work_queue()
 
@@ -2226,8 +2696,8 @@ class TestGetPlatformsCarriesNoDerivedCount:
     """
 
     @pytest.mark.asyncio
-    async def test_a_synced_platform_reports_the_server_count_and_nothing_else(self, library, fake_romm_api):
-        _wire_fake(library, fake_romm_api)
+    async def test_a_synced_platform_reports_the_server_count_and_nothing_else(self, make_library, fake_romm_api):
+        library = make_library(romm_api=fake_romm_api)
         uow = library.uow
         fake_romm_api.platforms = [{"id": 1, "name": "N64", "slug": "n64", "rom_count": 4}]
         # Stamped and persisted — the exact state that used to produce a garnish.
@@ -2242,12 +2712,12 @@ class TestGetPlatformsCarriesNoDerivedCount:
         assert result["success"] is True
         entry = result["platforms"][0]
         assert entry["rom_count"] == 4
-        assert set(entry) == {"id", "name", "slug", "rom_count", "sync_enabled"}
+        assert set(entry) == {"id", "name", "slug", "fs_slug", "rom_count", "sync_enabled"}
 
     @pytest.mark.asyncio
-    async def test_the_platform_list_needs_no_database_at_all(self, library, fake_romm_api):
+    async def test_the_platform_list_needs_no_database_at_all(self, make_library, fake_romm_api):
         """A dead database no longer even reaches the platform list."""
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
         fake_romm_api.platforms = [{"id": 1, "name": "N64", "slug": "n64", "rom_count": 4}]
 
         def _boom():
@@ -2267,12 +2737,12 @@ class TestPredictionNeverFeedsSkipGate:
     fields say."""
 
     @pytest.mark.asyncio
-    async def test_skip_eligible_platform_skips_regardless_of_prediction_fields(self, library, fake_romm_api):
-        _wire_fake(library, fake_romm_api)
+    async def test_skip_eligible_platform_skips_regardless_of_prediction_fields(self, make_library, fake_romm_api):
+        library = make_library(romm_api=fake_romm_api)
         uow = library.uow
         _seed_platform_stamp(uow, "n64", at="2025-01-01T00:00:00", rom_count=1)
         _seed_persisted_rom(uow, 10, app_id=1001, group_key="igdb:100:1")
-        base = WorkUnit(type="platform", id=1, name="N64", slug="n64", rom_count=1)
+        base = WorkUnit(type="platform", id=1, name="N64", slug="n64", platform_folder="n64", rom_count=1)
 
         results = [
             await library.sync._fetcher._try_unit_incremental_skip(unit)
@@ -2287,23 +2757,41 @@ class TestPredictionNeverFeedsSkipGate:
         assert [{rom["id"] for rom in r} for r in results] == [{10}] * 3
 
     @pytest.mark.asyncio
-    async def test_ineligible_platform_full_fetches_even_when_prediction_says_skip(self, library, fake_romm_api):
+    async def test_ineligible_platform_full_fetches_even_when_prediction_says_skip(self, make_library, fake_romm_api):
         """A (wrong) predicted_skip=True can only mis-estimate, never mis-skip."""
-        _wire_fake(library, fake_romm_api)
+        library = make_library(romm_api=fake_romm_api)
         # No stamp, no rows — the gate must full-fetch.
-        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", rom_count=1, predicted_skip=True)
+        unit = WorkUnit(
+            type="platform", id=1, name="N64", slug="n64", platform_folder="n64", rom_count=1, predicted_skip=True
+        )
 
         result = await library.sync._fetcher._try_unit_incremental_skip(unit)
 
         assert result is None
+
+    @pytest.mark.asyncio
+    async def test_the_collection_gate_decides_the_same_whatever_its_prediction(self, make_library, fake_romm_api):
+        library = make_library(romm_api=fake_romm_api)
+        _seed_unchanged_collection(library, fake_romm_api)
+        [skipping] = [u for u in await library.sync._fetcher.build_work_queue() if u.type == "collection"]
+        fetching = replace(skipping, collection_updated_at="2026-02-01T00:00:00")
+
+        gate = library.collection_fetcher._try_collection_incremental_skip
+        answers = [
+            (await gate(replace(unit, predicted_skip=p))).member_rom_ids
+            for unit in (skipping, fetching)
+            for p in (None, False, True)
+        ]
+
+        assert answers == [[10, 11]] * 3 + [None] * 3
 
 
 class TestAskRommForRoms:
     """``ask_romm_for_roms`` — one exact-id question per ROM, read only as far as it proves."""
 
     @pytest.mark.asyncio
-    async def test_each_answer_is_what_its_question_proved(self, library, fake_romm_api):
-        _wire_fake(library, fake_romm_api)
+    async def test_each_answer_is_what_its_question_proved(self, make_library, fake_romm_api):
+        library = make_library(romm_api=fake_romm_api)
         fake_romm_api.roms[1] = {"id": 1, "name": "Still here"}
         fake_romm_api.get_rom_once_side_effect_by_id[2] = RommNotFoundError("Rom with id 2 not found")
         fake_romm_api.get_rom_once_side_effect_by_id[3] = RommApiError("HTTP 404: Not Found")
@@ -2311,7 +2799,7 @@ class TestAskRommForRoms:
 
         answers = await library.sync._fetcher.ask_romm_for_roms([4, 3, 2, 1, 1])
 
-        assert answers == {1: "present", 2: "gone", 3: "unknown", 4: "unknown"}
+        assert answers.answers == {1: "present", 2: "gone", 3: "unknown", 4: "unknown"}
         assert sorted(args for name, args, _kwargs in fake_romm_api.call_log if name == "get_rom_once") == [
             (1,),
             (2,),
@@ -2320,8 +2808,130 @@ class TestAskRommForRoms:
         ]
 
     @pytest.mark.asyncio
-    async def test_asking_about_nothing_sends_nothing(self, library, fake_romm_api):
-        _wire_fake(library, fake_romm_api)
+    async def test_asking_about_nothing_sends_nothing(self, make_library, fake_romm_api):
+        library = make_library(romm_api=fake_romm_api)
 
-        assert await library.sync._fetcher.ask_romm_for_roms([]) == {}
+        assert await library.sync._fetcher.ask_romm_for_roms([]) == ExactAnswers({}, {})
         assert fake_romm_api.call_log == []
+
+
+class TestTheHiddenSet:
+    """Each sync asks RomM once for every ROM the user hid, and the collection units follow it (#2502 D2, D4)."""
+
+    @staticmethod
+    def _seed(library, fake_romm_api):
+        fake_romm_api.platforms = [{"id": 1, "name": "N64", "slug": "n64", "rom_count": 2}]
+        fake_romm_api.roms = {rid: {"id": rid, "platform_id": 1, "collection_ids": [7]} for rid in (10, 11)}
+        fake_romm_api.collections = [{"id": 7, "name": "Faves", "rom_count": 2}]
+        library.settings["enabled_platforms"] = {"n64": False}
+        library.settings["enabled_collections"] = {"standard": {"7": True}, "smart": {}, "virtual": {}}
+
+    @pytest.mark.asyncio
+    async def test_the_work_queue_asks_once_and_the_run_holds_the_answer(self, make_library, fake_romm_api):
+        library = make_library(romm_api=fake_romm_api)
+        self._seed(library, fake_romm_api)
+        fake_romm_api.hidden_rom_ids = {11}
+
+        await library.sync._fetcher.build_work_queue()
+
+        assert [c[0] for c in fake_romm_api.call_log].count("list_hidden_roms") == 1
+        assert library.sync._box.run_hidden_rom_ids == frozenset({11})
+
+    @pytest.mark.asyncio
+    async def test_a_collection_unit_s_members_are_its_listing_less_the_hidden_ones(self, make_library, fake_romm_api):
+        library = make_library(romm_api=fake_romm_api)
+        self._seed(library, fake_romm_api)
+        fake_romm_api.hidden_rom_ids = {11}
+
+        units = await library.sync._fetcher.build_work_queue()
+
+        assert [u.member_rom_ids for u in units if u.type == "collection"] == [(10,)]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("unreadable", ["raises", "no-index"])
+    async def test_an_answer_that_cannot_be_read_establishes_nothing(
+        self, make_library, fake_romm_api, caplog, unreadable
+    ):
+        library = make_library(romm_api=fake_romm_api)
+        self._seed(library, fake_romm_api)
+        fake_romm_api.hidden_rom_ids = {11}
+        if unreadable == "raises":
+            fake_romm_api.list_hidden_roms_side_effect = RommApiError("boom")
+        else:
+            fake_romm_api.list_hidden_roms_answer = {"items": [], "total": 1}
+
+        with caplog.at_level(logging.WARNING):
+            units = await library.sync._fetcher.build_work_queue()
+
+        assert library.sync._box.run_hidden_rom_ids is None
+        assert [u.member_rom_ids for u in units if u.type == "collection"] == [(10, 11)]
+        assert "hidden" in caplog.text
+
+
+class TestAHiddenGameIsLeftOutOfAPlatformSkip:
+    """A skipped platform never rebuilds a version the user hid whose game no version of the last fetch holds (D2)."""
+
+    @staticmethod
+    def _seed(library, fake_romm_api, *, hidden_key, sibling):
+        uow = library.uow
+        _seed_platform_stamp(
+            uow, "n64", at="2025-01-01T00:00:00", rom_count=2, fetch_id="run-new", rom_ids=(10, *sibling)
+        )
+        _seed_persisted_rom(uow, 10, app_id=1010, group_key="igdb:10:1", fetch_id="run-new")
+        _seed_persisted_rom(uow, 11, app_id=1011, group_key=hidden_key, fetch_id="run-old")
+        for rom_id in sibling:
+            _seed_persisted_rom(uow, rom_id, app_id=None, group_key=hidden_key, fetch_id="run-new")
+        for rom_id in (10, 11, *sibling):
+            fake_romm_api.roms[rom_id] = {"id": rom_id, "platform_id": 1, "updated_at": _OLD_UPDATED_AT}
+        fake_romm_api.hidden_rom_ids = {11}
+        library.sync._box.run_hidden_rom_ids = frozenset({11})
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("hidden_key", ["igdb:11:1", None], ids=["its-own-game", "no-group-key"])
+    async def test_a_game_whose_every_version_is_hidden_is_not_rebuilt(self, make_library, fake_romm_api, hidden_key):
+        library = make_library(romm_api=fake_romm_api)
+        self._seed(library, fake_romm_api, hidden_key=hidden_key, sibling=())
+        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", platform_folder="n64", rom_count=1)
+
+        rebuilt = await library.sync._fetcher._try_unit_incremental_skip(unit)
+
+        assert [rom["id"] for rom in rebuilt] == [10]
+
+    @pytest.mark.asyncio
+    async def test_a_hidden_version_whose_game_the_last_fetch_returned_is_rebuilt(self, make_library, fake_romm_api):
+        library = make_library(romm_api=fake_romm_api)
+        self._seed(library, fake_romm_api, hidden_key="igdb:11:1", sibling=(12,))
+        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", platform_folder="n64", rom_count=2)
+
+        rebuilt = await library.sync._fetcher._try_unit_incremental_skip(unit)
+
+        assert sorted(rom["id"] for rom in rebuilt) == [10, 11]
+
+    @pytest.mark.asyncio
+    async def test_a_platform_whose_every_bound_row_is_left_out_still_skips(self, make_library, fake_romm_api):
+        """The bound-row guard counts the rows left out: the platform skips and rebuilds nothing, so 11 goes stale."""
+        library = make_library(romm_api=fake_romm_api)
+        uow = library.uow
+        _seed_platform_stamp(uow, "n64", at="2025-01-01T00:00:00", rom_count=1, fetch_id="run-new", rom_ids=(10,))
+        _seed_persisted_rom(uow, 10, app_id=None, group_key="igdb:10:1", fetch_id="run-new")
+        _seed_persisted_rom(uow, 11, app_id=1011, group_key="igdb:11:1", fetch_id="run-old")
+        for rom_id in (10, 11):
+            fake_romm_api.roms[rom_id] = {"id": rom_id, "platform_id": 1, "updated_at": _OLD_UPDATED_AT}
+        fake_romm_api.hidden_rom_ids = {11}
+        library.sync._box.run_hidden_rom_ids = frozenset({11})
+        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", platform_folder="n64", rom_count=1)
+
+        rebuilt = await library.sync._fetcher._try_unit_incremental_skip(unit)
+
+        assert rebuilt == []
+
+    @pytest.mark.asyncio
+    async def test_without_a_hidden_set_every_bound_row_is_rebuilt(self, make_library, fake_romm_api):
+        library = make_library(romm_api=fake_romm_api)
+        self._seed(library, fake_romm_api, hidden_key="igdb:11:1", sibling=())
+        library.sync._box.run_hidden_rom_ids = None
+        unit = WorkUnit(type="platform", id=1, name="N64", slug="n64", platform_folder="n64", rom_count=1)
+
+        rebuilt = await library.sync._fetcher._try_unit_incremental_skip(unit)
+
+        assert sorted(rom["id"] for rom in rebuilt) == [10, 11]

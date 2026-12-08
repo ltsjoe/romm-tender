@@ -12,8 +12,8 @@
 
 import { FC, useState, type ReactElement } from "react";
 import type { InstalledRom, RomMetadata } from "../types";
-import { coverUrls } from "../utils/artworkThumbs";
-import { artworkThumbToken, heldArtworkSlots, useArtworkSlotsChanges } from "../utils/artworkSlotsStore";
+import { steamsCover } from "../utils/artworkThumbs";
+import { useArtworkSlotsChanges } from "../utils/artworkSlotsStore";
 import { metadataRows, type MetadataRow } from "../utils/metadataRows";
 import { infoRow, section } from "./panelSection";
 
@@ -96,18 +96,7 @@ function gameInfoRows(props: GameInfoTabProps): ReactElement[] {
 /** The ROM File section — present only once the ROM is on disk. */
 function romFileSection(installed: boolean, installedRom: InstalledRom | null): ReactElement | null {
   if (!installed || !installedRom) return null;
-
-  // A downloaded ROM the system cannot launch keeps its files and its row; only
-  // the shortcut's launch command is withheld. This is the one place that says
-  // so — without it the game simply never starts and nothing explains why.
-  const noLaunchTargetNote = installedRom.launchable ? null : (
-    <div key="no-launch-target" className="romm-panel-muted" style={{ marginTop: "4px" }}>
-      {`Downloaded, but nothing here is a format ${installedRom.system} can launch — no launch ` +
-        `command was set. The files are on disk; install them in the emulator to play.`}
-    </div>
-  );
-
-  return section("rom-file", "ROM File", infoRow("filename", "Filename", installedRom.file_name), noLaunchTargetNote);
+  return section("rom-file", "ROM File", infoRow("filename", "Filename", installedRom.file_name));
 }
 
 /** The cover Steam shows — the first of its URLs that loads — else RomM's cover. */
@@ -124,12 +113,6 @@ const Cover: FC<{ sources: string[] }> = ({ sources }) => {
     />
   );
 };
-
-/** The URLs of the cover Steam shows for shortcut *appId*, signed by the cover row of *romId*'s held ARTWORK read. */
-function steamsCover(appId: number, romId: number | null): string[] {
-  const cover = heldArtworkSlots(appId, romId)?.slots?.slots.find((row) => row.slot === "cover");
-  return coverUrls(appId, artworkThumbToken(appId, "cover"), cover?.signature ?? null);
-}
 
 export const GameInfoTab: FC<GameInfoTabProps> = (props) => {
   const rows = gameInfoRows(props);

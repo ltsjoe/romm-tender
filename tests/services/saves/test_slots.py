@@ -1,13 +1,21 @@
-"""Tests for SlotsService — slot management, tracking, and slot lifecycle."""
+"""Tests for the slot sub-modules — slot management, tracking, and slot lifecycle."""
 
 import asyncio
 import hashlib
+import sqlite3
+from dataclasses import replace
 from typing import Any, Literal, cast
 
 import pytest
+from fakes.fake_active_core_resolver import FakeActiveCoreResolver
 from fakes.fake_save_location_reader import FakeSaveLocationReader
 
+from domain.emulator_choice import GAME_PICK, EmulatorChoice, ResolvedEmulator
+from domain.emulator_commands import PROGRAM, EmulatorOption
+from domain.emulator_sources import SourcesReading
 from domain.rom_save_sync_state import FileSyncState, RomSaveSyncState
+from domain.save_answer import SaveAnswer, saves_root_missing_answer
+from domain.save_backup import BACKUP_DIR_NAME, BACKUP_RETENTION
 from lib.errors import (
     NotInstalled,
     Refused,
@@ -19,9 +27,17 @@ from lib.errors import (
     ServerUnreachable,
 )
 from services.saves._refusals import SavefilesInContentDir, SaveShapeUnsupported
-from services.saves.slots.switching import PendingUploads, SlotSwitchIncomplete
+from services.saves.slots.switching import (
+    PendingUploads,
+    SlotSwitchBackupFailed,
+    SlotSwitchBackupFolderUnusable,
+    SlotSwitchIncomplete,
+    SlotSwitchStopped,
+)
 from tests.services.saves._helpers import (
     _create_save,
+    _enable_sync_with_device,
+    _fail_renames_from_call,
     _file_md5,
     _get_save_state,
     _install_rom,
@@ -30,9 +46,11 @@ from tests.services.saves._helpers import (
     _seed_rom,
     _seed_save_state,
     _seed_save_state_dict,
+    _seed_two_synced_saves,
     _server_save,
     _set_device_id,
     _uow,
+    make_parts,
     make_service,
 )
 
@@ -609,6 +627,31 @@ class TestSaveTrackingConfigured:
         # No save state seeded for rom 999 (kv/SQLite empty by default).
         result = svc.is_save_tracking_configured(999)
         assert result["configured"] is False
+
+
+class TestWhetherASetupIsNeeded:
+    """``setup_needed``, which both launch paths act on: a slot is set up before a start only while save sync is on."""
+
+    @pytest.mark.parametrize(
+        ("save_sync_on", "confirmed", "setup_needed"),
+        [
+            pytest.param(True, False, True, id="sync-on-not-set-up"),
+            pytest.param(True, True, False, id="sync-on-set-up"),
+            pytest.param(False, False, False, id="sync-off-not-set-up"),
+            pytest.param(False, True, False, id="sync-off-set-up"),
+        ],
+    )
+    def test_only_a_game_not_set_up_with_save_sync_on_needs_one(self, tmp_path, save_sync_on, confirmed, setup_needed):
+        svc, fake = make_service(tmp_path)
+        svc._config.settings["save_sync_enabled"] = save_sync_on
+        if confirmed:
+            _seed_save_state_dict(svc, 42, {"slot_confirmed": True, "active_slot": "default", "files": {}})
+
+        result = svc.is_save_tracking_configured(42)
+
+        assert result["setup_needed"] is setup_needed
+        assert result["configured"] is confirmed
+        assert fake.call_log == []
 
 
 class TestGetSaveSetupInfo:
@@ -1188,10 +1231,10 @@ class TestConfirmSlotChoice:
         _create_save(tmp_path, content=b"L" * 100)
         fake.saves[1] = _server_save(save_id=1, filename="pokemon [ts].srm", slot=None)
 
-        def failing_download(save_id, dest_path):
+        def failing_download(save_id, dest_path, **_kwargs):
             raise RommConnectionError("offline")
 
-        fake.download_save = failing_download
+        fake.download_save_content = failing_download
         confirming = svc.confirm_slot_choice(42, "default", True, None)
 
         with pytest.raises(RommConnectionError):
@@ -1260,14 +1303,14 @@ class TestConfirmSlotChoice:
         fake.saves[2] = _server_save(save_id=2, filename="b [ts].rtc", slot=None)
         fake.saves[2]["file_extension"] = "rtc"
 
-        orig_download = fake.download_save
+        orig_download = fake.download_save_content
 
-        def selective_download(save_id, dest_path):
+        def selective_download(save_id, dest_path, **kwargs):
             if save_id == 2:
                 raise RommConnectionError("offline")
-            return orig_download(save_id, dest_path)
+            return orig_download(save_id, dest_path, **kwargs)
 
-        fake.download_save = selective_download
+        fake.download_save_content = selective_download
         confirming = svc.confirm_slot_choice(42, "default", True, None)
 
         with pytest.raises(RommConnectionError):
@@ -1418,6 +1461,330 @@ class TestConfirmSlotChoice:
         result = svc.is_save_tracking_configured(42)
         assert result["configured"] is True
         assert result["active_slot"] == "default"
+
+
+_SHARED_CARD = SaveAnswer(
+    state="shared",
+    unestablished=None,
+    emulator="PCSX2 (Standalone)",
+    directory="/saves/ps2/pcsx2/memcards",
+    backing_directory=None,
+    granularity="shared-card",
+    needs=(),
+    components=(),
+    caveats=(),
+    content_installed=True,
+)
+_SHARED_CARD_MESSAGE = (
+    "Save sync is unavailable: this emulator keeps one save card that all games share. (PCSX2 (Standalone))"
+)
+_MISSING_ROOT = "/run/media/deck/sd/retrodeck/saves"
+
+
+def _unsyncable(tmp_path, kind: str):
+    """A wired service whose installed rom 42 answers *kind*, with a local save and a server slot beside it."""
+    beside = kind == "beside_content"
+    svc, fake = make_service(tmp_path, save_locations=FakeSaveLocationReader(beside_content=beside))
+    svc._config.settings["save_sync_enabled"] = True
+    _install_rom(svc, tmp_path)
+    _create_save(tmp_path)
+    fake.saves[1] = _server_save(save_id=1, slot="desktop")
+    reader = cast("FakeSaveLocationReader", svc._rom_info._save_locations)
+    if kind == "shared":
+        reader.answer_with("gba", _SHARED_CARD)
+    elif kind == "saves_root_missing":
+        reader.answer_with(
+            "gba", saves_root_missing_answer(path=_MISSING_ROOT, emulator="mGBA", content_installed=True)
+        )
+    return svc, fake, reader
+
+
+_UNSYNCABLE = [
+    pytest.param("shared", "save_shape_unsupported", _SHARED_CARD_MESSAGE, id="shared-card"),
+    pytest.param(
+        "beside_content",
+        "savefiles_in_content_dir",
+        "Save sync is unavailable: saves are written to the game's content directory.",
+        id="beside-the-game-file",
+    ),
+    pytest.param(
+        "saves_root_missing",
+        "saves_root_missing",
+        f"Save sync is unavailable: the saves folder {_MISSING_ROOT} does not exist.",
+        id="saves-folder-missing",
+    ),
+]
+
+_SHORT_MESSAGE = {
+    "shared": "Shared save",
+    "beside_content": "Saved beside the game",
+    "saves_root_missing": "Saves folder missing",
+}
+
+
+class TestAGameWhoseSavesCannotSync:
+    """#2153: no slot is set up for a game whose saves no sync would carry, from Play or from the wizard."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("kind", "reason", "message"), _UNSYNCABLE)
+    async def test_the_setup_info_answers_that_sync_is_unavailable_with_the_refusal(
+        self, tmp_path, kind, reason, message
+    ):
+        svc, fake, reader = _unsyncable(tmp_path, kind)
+
+        result = await svc.get_save_setup_info(42)
+
+        assert result["recommended_action"] == "sync_unavailable"
+        assert result["reason"] == reason
+        assert result["message"] == message
+        assert result["server_slots"] == []
+        assert result["slot_confirmed"] is False
+        # Asked of nothing but the machine: no registration, no listing, one reading.
+        assert fake.call_log == []
+        assert len(reader.calls) == 1
+
+    @pytest.mark.asyncio
+    async def test_the_setup_info_of_a_game_that_syncs_reads_the_answer_once_and_lists_the_server(self, tmp_path):
+        svc, fake = make_service(tmp_path)
+        svc._config.settings["save_sync_enabled"] = True
+        _set_device_id(svc, "dev-1")
+        _install_rom(svc, tmp_path)
+        _create_save(tmp_path)
+        fake.saves[1] = _server_save(save_id=1, slot="desktop")
+
+        result = await svc.get_save_setup_info(42)
+
+        assert result["recommended_action"] == "show_wizard"
+        assert "reason" not in result
+        assert [entry["filename"] for entry in result["local_files"]] == ["pokemon.srm"]
+        assert len(cast("FakeSaveLocationReader", svc._rom_info._save_locations).calls) == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("migrate", [False, True], ids=["plain", "migration"])
+    @pytest.mark.parametrize(("kind", "reason", "message"), _UNSYNCABLE)
+    async def test_confirming_a_slot_is_refused_and_leaves_it_unconfirmed(
+        self, tmp_path, kind, reason, message, migrate
+    ):
+        svc, fake, _reader = _unsyncable(tmp_path, kind)
+        _set_device_id(svc, "dev-1")
+        confirming = svc.confirm_slot_choice(42, "default", migrate, "desktop" if migrate else None)
+
+        with pytest.raises(Refused) as refused:
+            await confirming
+
+        assert refused.value.reason == reason
+        assert refused.value.message == message
+        assert _get_save_state(svc, 42) is None
+        assert not any(c[0] in ("list_saves", "download_save_content", "upload_save") for c in fake.call_log)
+
+    @pytest.mark.asyncio
+    async def test_the_setup_info_carries_the_finding_the_panel_words_the_refusal_from(self, tmp_path):
+        svc, _fake, reader = _unsyncable(tmp_path, "shared")
+        reader.answer_with(
+            "gba",
+            saves_root_missing_answer(path=_MISSING_ROOT, emulator="mGBA", content_installed=True, source="retrodeck"),
+        )
+
+        result = await svc.get_save_setup_info(42)
+
+        assert result["recommended_action"] == "sync_unavailable"
+        assert result["finding"] == {"code": "saves-root-missing", "data": {"path": _MISSING_ROOT}}
+        assert result["source"] == "retrodeck"
+        assert result["emulator"] == "mGBA"
+        assert "synced" not in result
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("kind", "reason", "message"), _UNSYNCABLE)
+    async def test_the_availability_answers_the_same_refusal_asking_romm_nothing(self, tmp_path, kind, reason, message):
+        svc, fake, reader = _unsyncable(tmp_path, kind)
+
+        result = await svc.get_save_sync_availability(42)
+
+        assert result["available"] is False
+        assert result["reason"] == reason
+        assert result["message"] == message
+        assert result["short_message"] == _SHORT_MESSAGE[kind]
+        assert fake.call_log == []
+        assert len(reader.calls) == 1
+
+    @pytest.mark.asyncio
+    async def test_the_availability_of_a_game_that_syncs_asks_romm_nothing(self, tmp_path):
+        svc, fake = make_service(tmp_path)
+        svc._config.settings["save_sync_enabled"] = True
+        _install_rom(svc, tmp_path)
+
+        result = await svc.get_save_sync_availability(42)
+
+        assert result == {"available": True, "installed": True, "established": True, "emulator_label": None}
+        assert fake.call_log == []
+
+    @pytest.mark.asyncio
+    async def test_a_game_already_set_up_keeps_its_slot(self, tmp_path):
+        svc, _fake, _reader = _unsyncable(tmp_path, "shared")
+        _seed_save_state_dict(svc, 42, {"active_slot": "desktop", "slot_confirmed": True})
+        confirming = svc.confirm_slot_choice(42, "default")
+
+        with pytest.raises(SaveShapeUnsupported):
+            await confirming
+
+        state = _require_save_state(svc, 42)
+        assert state.slot_confirmed is True
+        assert state.active_slot == "desktop"
+
+
+def _started_with(label: str) -> ResolvedEmulator:
+    """A game that starts with the entry *label*, picked for the game itself."""
+    option = EmulatorOption(label=label, kind=PROGRAM, core_so=None, emulator="mgba")
+    return ResolvedEmulator(choice=EmulatorChoice(option=option, layer=GAME_PICK, vanished=None), options=[option])
+
+
+class TestWhetherAGamesSavesSync:
+    """What the SAVES tab is told about a game: whether its saves sync, for an installed game or one not downloaded."""
+
+    @pytest.mark.asyncio
+    async def test_a_game_not_downloaded_is_asked_about_the_path_it_would_be_downloaded_to(self, tmp_path):
+        svc, fake = make_service(tmp_path)
+        _seed_rom(svc, 42, platform_slug="gba", fs_name="pokemon.gba")
+        reader = cast("FakeSaveLocationReader", svc._rom_info._save_locations)
+
+        result = await svc.get_save_sync_availability(42)
+
+        assert result["available"] is True
+        assert result["installed"] is False
+        assert result["established"] is True
+        assert reader.calls == [("gba", str(tmp_path / "retrodeck" / "roms" / "gba" / "pokemon.gba"), None)]
+        assert fake.call_log == []
+
+    @pytest.mark.asyncio
+    async def test_a_game_not_downloaded_whose_saves_would_not_sync_answers_the_refusal(self, tmp_path):
+        svc, fake = make_service(tmp_path)
+        _seed_rom(svc, 42, platform_slug="gba", fs_name="pokemon.gba")
+        reader = cast("FakeSaveLocationReader", svc._rom_info._save_locations)
+        reader.answer_with("gba", _SHARED_CARD)
+
+        result = await svc.get_save_sync_availability(42)
+
+        assert result["available"] is False
+        assert result["installed"] is False
+        assert result["established"] is True
+        assert result["reason"] == "save_shape_unsupported"
+        assert result["message"] == _SHARED_CARD_MESSAGE
+        assert len(reader.calls) == 1
+        assert fake.call_log == []
+
+    @pytest.mark.asyncio
+    async def test_a_game_not_downloaded_with_no_path_to_ask_about_establishes_nothing(self, tmp_path):
+        svc, fake = make_service(tmp_path)
+        _seed_rom(svc, 42, platform_slug="gba", fs_name="")
+        reader = cast("FakeSaveLocationReader", svc._rom_info._save_locations)
+
+        result = await svc.get_save_sync_availability(42)
+
+        assert result["available"] is False
+        assert result["installed"] is False
+        assert result["established"] is False
+        assert reader.calls == []
+        assert fake.call_log == []
+
+    @pytest.mark.asyncio
+    async def test_a_game_not_downloaded_whose_emulator_establishes_nothing_establishes_nothing(self, tmp_path):
+        svc, _fake = make_service(tmp_path)
+        _seed_rom(svc, 42, platform_slug="gba", fs_name="pokemon.gba")
+        reader = cast("FakeSaveLocationReader", svc._rom_info._save_locations)
+        reader.refuse("gba")
+
+        result = await svc.get_save_sync_availability(42)
+
+        assert result["available"] is False
+        assert result["established"] is False
+        assert len(reader.calls) == 1
+
+    @pytest.mark.asyncio
+    async def test_an_installed_game_says_so(self, tmp_path):
+        svc, _fake, _reader = _unsyncable(tmp_path, "shared")
+
+        result = await svc.get_save_sync_availability(42)
+
+        assert result["installed"] is True
+
+    @pytest.mark.asyncio
+    async def test_the_label_is_the_one_of_the_entry_the_game_starts_with(self, tmp_path):
+        svc, _fake = make_service(tmp_path)
+        _install_rom(svc, tmp_path)
+        # The answer's own ``emulator`` is the identity, which is never the name shown.
+        reader = cast("FakeSaveLocationReader", svc._rom_info._save_locations)
+        reader.answer_with("gba", replace(_SHARED_CARD, state="per_game_files", emulator="mgba"))
+        cast("FakeActiveCoreResolver", svc._rom_info._active_core).resolved[42] = _started_with("mGBA (Standalone)")
+
+        result = await svc.get_save_sync_availability(42)
+
+        assert result["emulator_label"] == "mGBA (Standalone)"
+
+    @pytest.mark.asyncio
+    async def test_a_game_with_no_entry_to_start_with_has_no_label(self, tmp_path):
+        svc, _fake, _reader = _unsyncable(tmp_path, "shared")
+        cast("FakeActiveCoreResolver", svc._rom_info._active_core).resolved[42] = None
+
+        result = await svc.get_save_sync_availability(42)
+
+        assert result["emulator_label"] is None
+
+
+class _ResolvesAnewEachTime(FakeActiveCoreResolver):
+    """Answers a new entry on every resolution, so two in one read show as two labels.
+
+    The fake's ``resolve_rom`` answers through ``active_emulator_for_rom``, so
+    ``emulator_calls`` holds one ``rom_id`` per resolution through either.
+    """
+
+    def active_emulator_for_rom(self, rom_id: int, *, reading: SourcesReading | None = None) -> EmulatorOption | None:
+        super().active_emulator_for_rom(rom_id, reading=reading)
+        return EmulatorOption(label=f"Entry {len(self.emulator_calls)}", kind=PROGRAM, core_so=None, emulator="mgba")
+
+
+def _resolving_anew(tmp_path) -> tuple[Any, _ResolvesAnewEachTime, FakeSaveLocationReader]:
+    resolver = _ResolvesAnewEachTime()
+    svc, _fake = make_service(tmp_path, active_core=resolver)
+    return svc, resolver, cast("FakeSaveLocationReader", svc._rom_info._save_locations)
+
+
+class TestOneAvailabilityReadResolvesTheEmulatorOnce:
+    """The save answer and the label of one availability read come from one resolution of the game's emulator."""
+
+    @pytest.mark.asyncio
+    async def test_an_installed_game_is_resolved_once(self, tmp_path):
+        svc, resolver, _reader = _resolving_anew(tmp_path)
+        _install_rom(svc, tmp_path)
+
+        await svc.get_save_sync_availability(42)
+
+        assert resolver.emulator_calls == [42]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("fs_name", ["pokemon.gba", ""], ids=["path-asked", "no-path-to-ask"])
+    async def test_a_game_not_downloaded_is_resolved_once(self, tmp_path, fs_name):
+        svc, resolver, _reader = _resolving_anew(tmp_path)
+        _seed_rom(svc, 42, platform_slug="gba", fs_name=fs_name)
+
+        result = await svc.get_save_sync_availability(42)
+
+        assert resolver.emulator_calls == [42]
+        # Where no path could be formed nothing is asked, and the label still comes from that one resolution.
+        assert result["emulator_label"] == "Entry 1"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("installed", [True, False], ids=["installed", "not-downloaded"])
+    async def test_the_answer_and_the_label_come_from_the_same_resolution(self, tmp_path, installed):
+        svc, _resolver, reader = _resolving_anew(tmp_path)
+        if installed:
+            _install_rom(svc, tmp_path)
+        else:
+            _seed_rom(svc, 42, platform_slug="gba", fs_name="pokemon.gba")
+
+        result = await svc.get_save_sync_availability(42)
+
+        assert [emulator_label for _system, _path, emulator_label in reader.calls] == ["Entry 1"]
+        assert result["emulator_label"] == "Entry 1"
 
 
 class TestGetSlotSaves:
@@ -1986,7 +2353,7 @@ class TestSwitchSlot:
         assert len(list(backup_dir.glob("pokemon_*.rtc"))) == 1
         # Its baseline is dropped from tracking (no residual upload candidate).
         assert "pokemon.rtc" not in state.files
-        # The .srm target was downloaded and is still tracked.
+        # The .srm target was downloaded and is tracked again.
         assert "pokemon.srm" in state.files
         download_calls = [c for c in fake.call_log if c[0] == "download_save_content"]
         assert any(c[1][0] == 500 for c in download_calls)
@@ -2080,13 +2447,12 @@ class TestSwitchSlot:
         """#1058: a failed download on a target the new slot provides leaves a coherent, self-healing state.
 
         The local file's extension IS provided by the new slot, so it is a
-        download target (never the non-target backup path). The download
-        fails — and because the download writes to a temp file and only
-        backs up + moves on success, the original local file is untouched (not
-        backed-up-then-lost) and its prior baseline stays intact, still
-        matching the on-disk bytes. The active slot is flipped + persisted and
-        the answer is a SlotSwitchIncomplete; the next sync re-resolves the target as a
-        Download against the newer server save, so the state self-heals.
+        download target. The switch backs it up into ``.romm-backup`` and drops
+        its baseline before the first download, so when that download fails the
+        file is not in the saves folder and has no baseline. The active slot is
+        flipped + persisted and the answer is a SlotSwitchIncomplete; the next
+        sync finds the file missing and downloads it from the new slot, so the
+        state self-heals.
         """
         svc, fake = make_service(tmp_path)
         svc._config.settings["save_sync_enabled"] = True
@@ -2098,7 +2464,7 @@ class TestSwitchSlot:
 
         # The target slot provides the same canonical pokemon.srm target...
         fake.saves[700] = _server_save(save_id=700, slot="target")
-        fake.set_server_save_content(700, b"server bytes that never land")
+        fake.set_server_save_content(700, b"server bytes that land on the next sync")
         # ...but its download fails.
         fake.fail_download_on(700, RommApiError(500, "download blew up"))
 
@@ -2108,13 +2474,22 @@ class TestSwitchSlot:
 
         state = _require_save_state(svc, 42)
         assert state.active_slot == "target"
-        # The original local file is untouched — not lost, not backed up.
-        assert save_path.read_bytes() == b"original local bytes"
+        # The original local file is not lost: it is in .romm-backup, not in the folder.
+        assert not save_path.exists()
         backup_dir = save_path.parent / ".romm-backup"
-        assert not (backup_dir.exists() and list(backup_dir.glob("pokemon_*.srm")))
-        # The prior baseline is preserved and still matches the on-disk bytes,
-        # so the file is not seen as diverged — it re-resolves as Download next sync.
-        assert state.files["pokemon.srm"].last_sync_hash == local_hash
+        assert [p.read_bytes() for p in backup_dir.glob("pokemon_*.srm")] == [b"original local bytes"]
+        # Its baseline is gone, so nothing holds it as in sync with the new slot.
+        assert "pokemon.srm" not in state.files
+
+        fake._fail_download_on.clear()
+        fake.call_log.clear()
+        synced = await svc.sync_rom_saves(42)
+
+        assert synced["success"] is True
+        assert [c[1][0] for c in fake.call_log if c[0] == "download_save_content"] == [700]
+        assert not any(c[0] == "upload_save" for c in fake.call_log)
+        assert save_path.read_bytes() == b"server bytes that land on the next sync"
+        assert _require_save_state(svc, 42).files["pokemon.srm"].tracked_save_id == 700
 
     @pytest.mark.asyncio
     async def test_empty_slot_backs_up_synced_and_unsynced(self, tmp_path):
@@ -2222,6 +2597,640 @@ class TestSwitchSlot:
         assert 77 not in surfaced_server_ids
 
 
+class TestASwitchMarksThisDeviceOnlyOnceItPlaced:
+    """#2664 D1/D3: a slot switch downloads without RomM's mark and acknowledges only a placed file."""
+
+    _HEAD = b"desktop head from device B"
+
+    def _seed_a_switch(self, svc, fake, tmp_path):
+        _enable_sync_with_device(svc)
+        _install_rom(svc, tmp_path)
+        save_path = _create_save(tmp_path, content=b"default slot save")
+        _seed_save_state(svc, 42, TestSwitchSlot()._synced_state(_file_md5(str(save_path))))
+        fake.seed_foreign_save(42, save_id=200, slot="desktop", updated_at="2026-03-01T00:00:00Z", content=self._HEAD)
+        fake.saves[200]["content_hash"] = hashlib.md5(self._HEAD).hexdigest()
+        return save_path
+
+    @pytest.mark.asyncio
+    async def test_a_download_it_could_not_place_leaves_romm_s_record_and_the_next_sync_downloads_the_head(
+        self, tmp_path, monkeypatch
+    ):
+        svc, fake = make_service(tmp_path)
+        save_path = self._seed_a_switch(svc, fake, tmp_path)
+        record_before = dict(fake._device_sync_ledger)
+        _fail_renames_from_call(svc, monkeypatch, failing_call=2)
+
+        result = await svc.switch_slot(42, "desktop")
+
+        assert isinstance(result, SlotSwitchIncomplete)
+        assert [c[2]["optimistic"] for c in fake.call_log if c[0] == "download_save_content"] == [False]
+        assert not any(c[0] == "confirm_download" for c in fake.call_log)
+        assert fake._device_sync_ledger == record_before
+        assert not save_path.exists()
+
+        monkeypatch.undo()
+        synced = await svc.sync_rom_saves(42)
+
+        assert synced["success"] is True
+        assert save_path.read_bytes() == self._HEAD
+        assert _require_save_state(svc, 42).files["pokemon.srm"].tracked_save_id == 200
+
+    @pytest.mark.asyncio
+    async def test_a_placed_file_whose_acknowledgement_failed_is_reported_and_adopted_by_the_next_sync(
+        self, tmp_path, monkeypatch
+    ):
+        svc, fake = make_service(tmp_path)
+        save_path = self._seed_a_switch(svc, fake, tmp_path)
+
+        def refused_confirm(_save_id: int, _device_id: str, **_kwargs: object) -> dict[str, Any]:
+            raise RommApiError("acknowledgement refused")
+
+        monkeypatch.setattr(fake, "confirm_download", refused_confirm)
+
+        result = await svc.switch_slot(42, "desktop")
+
+        assert isinstance(result, SlotSwitchIncomplete)
+        assert save_path.read_bytes() == self._HEAD
+        assert "pokemon.srm" not in _require_save_state(svc, 42).files
+
+        monkeypatch.undo()
+        fake.call_log.clear()
+        synced = await svc.sync_rom_saves(42)
+
+        assert synced["conflicts"] == []
+        assert not any(c[0] in ("download_save_content", "upload_save") for c in fake.call_log)
+        assert [c[1] for c in fake.call_log if c[0] == "confirm_download"] == [(200, "device-1")]
+        assert _require_save_state(svc, 42).files["pokemon.srm"].tracked_save_id == 200
+
+
+class _TheBackendStopped(BaseException):
+    """The backend going away mid-switch: no ``except Exception`` catches it; nothing after it in the switch runs."""
+
+
+class TestASwitchThatStopsLeavesTheNewSlotRecorded:
+    """A switch sets every local save aside, then writes the state before its first download and after each success.
+
+    A switch that stops once the new slot is written leaves the next sync facing the new slot alone, and that sync
+    uploads nothing into either slot.
+    """
+
+    def _seed_two_slots(self, svc, fake, tmp_path, *, desktop_heads_by: str = "device-B"):
+        """Two saves synced to ``default``, RomM holding both slots' heads: this device is current on ``default``'s.
+
+        *desktop_heads_by* is the device current on ``desktop``'s heads; ``device-1`` is this one, as after an
+        earlier sync of ``desktop`` that RomM's ``desktop`` has not moved past.
+        """
+        _enable_sync_with_device(svc)
+        srm, rtc = _seed_two_synced_saves(svc, tmp_path)
+        heads = (
+            (100, "default", "pokemon.srm", b"srm bytes", "device-1"),
+            (101, "default", "pokemon.rtc", b"rtc bytes", "device-1"),
+            (200, "desktop", "pokemon.srm", b"desktop srm", desktop_heads_by),
+            (201, "desktop", "pokemon.rtc", b"desktop rtc", desktop_heads_by),
+        )
+        for save_id, slot, filename, content, device in heads:
+            fake.seed_foreign_save(
+                42, save_id=save_id, uploaded_by=device, slot=slot, filename=filename, content=content
+            )
+            fake.saves[save_id]["file_extension"] = filename.rsplit(".", 1)[1]
+            fake.saves[save_id]["content_hash"] = hashlib.md5(content).hexdigest()
+        return srm, rtc
+
+    @staticmethod
+    def _fail_the_write_marking_the_evaluation(svc, monkeypatch) -> None:
+        """Make the switch's last state write fail: the one that records the evaluation, which only it carries."""
+        repo = _uow(svc).rom_save_sync_states
+        original = repo.save
+
+        def save(rom_id: int, state: RomSaveSyncState) -> None:
+            if state.last_sync_check_at is not None:
+                raise sqlite3.OperationalError("database is locked")
+            original(rom_id, state)
+
+        monkeypatch.setattr(repo, "save", save)
+
+    @staticmethod
+    def _uploads(fake) -> list[tuple[Any, ...]]:
+        return [c for c in fake.call_log if c[0] == "upload_save"]
+
+    @staticmethod
+    def _downloaded_ids(fake) -> list[int]:
+        return [c[1][0] for c in fake.call_log if c[0] == "download_save_content"]
+
+    @pytest.mark.asyncio
+    async def test_a_switch_whose_last_write_fails_leaves_the_new_slot_active_and_the_next_sync_uploads_nothing(
+        self, tmp_path, monkeypatch
+    ):
+        svc, fake = make_service(tmp_path)
+        srm, rtc = self._seed_two_slots(svc, fake, tmp_path)
+        self._fail_the_write_marking_the_evaluation(svc, monkeypatch)
+
+        with pytest.raises(sqlite3.OperationalError):
+            await svc.switch_slot(42, "desktop")
+
+        state = _require_save_state(svc, 42)
+        assert state.active_slot == "desktop"
+        assert {name: f.tracked_save_id for name, f in state.files.items()} == {"pokemon.srm": 200, "pokemon.rtc": 201}
+
+        monkeypatch.undo()
+        fake.call_log.clear()
+        synced = await svc.sync_rom_saves(42)
+
+        assert synced["success"] is True
+        assert synced["conflicts"] == []
+        assert self._uploads(fake) == []
+        assert self._downloaded_ids(fake) == []
+        assert (srm.read_bytes(), rtc.read_bytes()) == (b"desktop srm", b"desktop rtc")
+
+    @pytest.mark.asyncio
+    async def test_a_switch_stopped_between_two_downloads_leaves_the_placed_file_in_sync_and_the_other_to_download(
+        self, tmp_path, monkeypatch
+    ):
+        svc, fake = make_service(tmp_path)
+        srm, rtc = self._seed_two_slots(svc, fake, tmp_path)
+        original = fake.download_save_content
+
+        def stops_at_the_second_download(save_id: int, dest_path: str, **kwargs: Any) -> None:
+            if len(self._downloaded_ids(fake)) == 1:
+                fake.call_log.append(("download_save_content", (save_id, dest_path), kwargs))
+                raise _TheBackendStopped
+            original(save_id, dest_path, **kwargs)
+
+        monkeypatch.setattr(fake, "download_save_content", stops_at_the_second_download)
+
+        with pytest.raises(_TheBackendStopped):
+            await svc.switch_slot(42, "desktop")
+
+        assert self._downloaded_ids(fake) == [200, 201]
+        state = _require_save_state(svc, 42)
+        assert state.active_slot == "desktop"
+        assert srm.read_bytes() == b"desktop srm"
+        assert state.files["pokemon.srm"].tracked_save_id == 200
+        assert not rtc.exists()
+        assert "pokemon.rtc" not in state.files
+
+        monkeypatch.undo()
+        fake.call_log.clear()
+        synced = await svc.sync_rom_saves(42)
+
+        assert synced["success"] is True
+        assert synced["conflicts"] == []
+        assert self._uploads(fake) == []
+        assert self._downloaded_ids(fake) == [201]
+        assert (srm.read_bytes(), rtc.read_bytes()) == (b"desktop srm", b"desktop rtc")
+        assert {name: f.tracked_save_id for name, f in _require_save_state(svc, 42).files.items()} == {
+            "pokemon.srm": 200,
+            "pokemon.rtc": 201,
+        }
+
+    @pytest.mark.asyncio
+    async def test_a_file_placed_but_not_yet_recorded_when_the_switch_stopped_is_adopted_by_the_next_sync(
+        self, tmp_path, monkeypatch
+    ):
+        svc, fake = make_service(tmp_path)
+        srm, rtc = self._seed_two_slots(svc, fake, tmp_path)
+        repo = _uow(svc).rom_save_sync_states
+        original = repo.save
+
+        def fails_to_record_the_first_placed_file(rom_id: int, state: RomSaveSyncState) -> None:
+            srm_state = state.files.get("pokemon.srm")
+            if srm_state is not None and srm_state.tracked_save_id == 200:
+                raise sqlite3.OperationalError("database is locked")
+            original(rom_id, state)
+
+        monkeypatch.setattr(repo, "save", fails_to_record_the_first_placed_file)
+
+        with pytest.raises(sqlite3.OperationalError):
+            await svc.switch_slot(42, "desktop")
+
+        assert self._downloaded_ids(fake) == [200]
+        assert srm.read_bytes() == b"desktop srm"
+        assert "pokemon.srm" not in _require_save_state(svc, 42).files
+        saves_before = set(fake.saves)
+
+        monkeypatch.undo()
+        fake.call_log.clear()
+        synced = await svc.sync_rom_saves(42)
+
+        assert synced["success"] is True
+        assert synced["conflicts"] == []
+        assert self._uploads(fake) == []
+        assert set(fake.saves) == saves_before
+        assert self._downloaded_ids(fake) == [201]
+        assert _require_save_state(svc, 42).files["pokemon.srm"].tracked_save_id == 200
+        assert (srm.read_bytes(), rtc.read_bytes()) == (b"desktop srm", b"desktop rtc")
+
+    @pytest.mark.asyncio
+    async def test_a_switch_stopped_at_its_first_download_takes_back_nothing_it_set_aside(self, tmp_path, monkeypatch):
+        svc, fake = make_service(tmp_path)
+        srm, rtc = self._seed_two_slots(svc, fake, tmp_path)
+        sav = _create_save(tmp_path, ext=".sav", content=b"sav bytes")
+        seeded = _require_save_state(svc, 42)
+        sav_baseline = FileSyncState(last_sync_hash=_file_md5(str(sav)), tracked_save_id=102)
+        _seed_save_state(svc, 42, replace(seeded, files={**seeded.files, "pokemon.sav": sav_baseline}))
+        fake.seed_foreign_save(
+            42, save_id=102, uploaded_by="device-1", slot="default", filename="pokemon.sav", content=b"sav bytes"
+        )
+        fake.saves[102]["file_extension"] = "sav"
+        fake.saves[102]["content_hash"] = hashlib.md5(b"sav bytes").hexdigest()
+
+        def stops_at_the_first_download(save_id: int, dest_path: str, **kwargs: Any) -> None:
+            fake.call_log.append(("download_save_content", (save_id, dest_path), kwargs))
+            raise _TheBackendStopped
+
+        monkeypatch.setattr(fake, "download_save_content", stops_at_the_first_download)
+
+        with pytest.raises(_TheBackendStopped):
+            await svc.switch_slot(42, "desktop")
+
+        state = _require_save_state(svc, 42)
+        assert state.active_slot == "desktop"
+        assert state.files == {}
+        assert not any(p.exists() for p in (srm, rtc, sav))
+
+        monkeypatch.undo()
+        fake.call_log.clear()
+        synced = await svc.sync_rom_saves(42)
+
+        assert synced["success"] is True
+        assert synced["conflicts"] == []
+        assert self._uploads(fake) == []
+        assert sorted(self._downloaded_ids(fake)) == [200, 201]
+        assert not sav.exists()
+        assert (srm.read_bytes(), rtc.read_bytes()) == (b"desktop srm", b"desktop rtc")
+
+    @pytest.mark.parametrize("how", ["download_fails", "switch_stops"])
+    @pytest.mark.asyncio
+    async def test_back_on_a_slot_this_device_is_current_on_a_file_not_downloaded_is_not_kept_as_the_slots(
+        self, tmp_path, monkeypatch, how
+    ):
+        svc, fake = make_service(tmp_path)
+        srm, rtc = self._seed_two_slots(svc, fake, tmp_path, desktop_heads_by="device-1")
+        if how == "download_fails":
+            fake.fail_download_on(201, RommApiError(500, "download blew up"))
+        else:
+            original = fake.download_save_content
+
+            def stops_at_the_second_download(save_id: int, dest_path: str, **kwargs: Any) -> None:
+                if save_id == 201:
+                    fake.call_log.append(("download_save_content", (save_id, dest_path), kwargs))
+                    raise _TheBackendStopped
+                original(save_id, dest_path, **kwargs)
+
+            monkeypatch.setattr(fake, "download_save_content", stops_at_the_second_download)
+
+        if how == "download_fails":
+            assert isinstance(await svc.switch_slot(42, "desktop"), SlotSwitchIncomplete)
+        else:
+            with pytest.raises(_TheBackendStopped):
+                await svc.switch_slot(42, "desktop")
+
+        monkeypatch.undo()
+        fake._fail_download_on.clear()
+        fake.call_log.clear()
+        synced = await svc.sync_rom_saves(42)
+
+        assert synced["success"] is True
+        assert synced["conflicts"] == []
+        assert self._uploads(fake) == []
+        assert self._downloaded_ids(fake) == [201]
+        assert (srm.read_bytes(), rtc.read_bytes()) == (b"desktop srm", b"desktop rtc")
+        assert _require_save_state(svc, 42).files["pokemon.rtc"].tracked_save_id == 201
+
+
+class TestASwitchWhoseBackupFails:
+    """A slot switch changes the slot only once every local save is backed up."""
+
+    def _later_readings_establish_nothing(self, svc, monkeypatch) -> None:
+        """Every save reading after the first answers that nothing is established, which names no saves folder."""
+        save_locations = svc._rom_info._save_locations
+        assert isinstance(save_locations, FakeSaveLocationReader)
+        original = save_locations.resolve_save_answer
+
+        def resolve_save_answer(**kwargs):
+            answer = original(**kwargs)
+            save_locations.installation = False
+            return answer
+
+        monkeypatch.setattr(save_locations, "resolve_save_answer", resolve_save_answer)
+
+    @pytest.mark.asyncio
+    async def test_a_second_backup_that_fails_keeps_the_previous_slot_and_untracks_only_the_moved_file(
+        self, tmp_path, monkeypatch
+    ):
+        svc, fake = make_service(tmp_path)
+        svc._config.settings["save_sync_enabled"] = True
+        srm, rtc = _seed_two_synced_saves(svc, tmp_path)
+        _fail_renames_from_call(svc, monkeypatch, failing_call=2)
+
+        result = await svc.switch_slot(42, "target")
+
+        assert result == SlotSwitchStopped(
+            reason="switch_stopped",
+            message=(
+                "Could not move pokemon.rtc into .romm-backup (saves folder is read-only), "
+                "so the slot was not switched. "
+                "These were already moved to .romm-backup: pokemon.srm."
+            ),
+            set_aside=["pokemon.srm"],
+        )
+        state = _require_save_state(svc, 42)
+        assert state.active_slot == "default"
+        assert "target" not in state.slots
+        # The persisted state matches the saves folder: the moved file is in the
+        # backup and untracked, the one left in place keeps its baseline.
+        assert not srm.exists()
+        assert [p.read_bytes() for p in (srm.parent / BACKUP_DIR_NAME).glob("pokemon_*.srm")] == [b"srm bytes"]
+        assert "pokemon.srm" not in state.files
+        assert rtc.read_bytes() == b"rtc bytes"
+        assert state.files["pokemon.rtc"].tracked_save_id == 101
+        assert [c for c in fake.call_log if c[0] == "download_save_content"] == []
+
+    @pytest.mark.asyncio
+    async def test_a_file_the_backup_did_not_move_keeps_its_tracking_when_the_switch_stops(self, tmp_path, monkeypatch):
+        parts, _fake = make_parts(tmp_path)
+        svc = parts.service
+        svc._config.settings["save_sync_enabled"] = True
+        srm, rtc = _seed_two_synced_saves(svc, tmp_path)
+        sav = _create_save(tmp_path, ext=".sav", content=b"sav bytes")
+        backup = parts.save_backup
+        original = backup.back_up_save_file
+
+        def back_up(saves_dir: str, filename: str, *, keep: int) -> bool:
+            if filename == "pokemon.rtc":
+                # Gone between the listing and its backup: nothing to move.
+                rtc.unlink()
+            if filename == "pokemon.sav":
+                raise PermissionError("saves folder is read-only")
+            return original(saves_dir, filename, keep=keep)
+
+        monkeypatch.setattr(backup, "back_up_save_file", back_up)
+
+        result = await svc.switch_slot(42, "target")
+
+        assert isinstance(result, SlotSwitchStopped)
+        assert result.set_aside == ["pokemon.srm"]
+        assert result.message.startswith("Could not move pokemon.sav into .romm-backup (saves folder is read-only), ")
+        state = _require_save_state(svc, 42)
+        assert state.active_slot == "default"
+        assert "pokemon.srm" not in state.files
+        assert state.files["pokemon.rtc"].tracked_save_id == 101
+        assert not srm.exists()
+        assert sav.read_bytes() == b"sav bytes"
+
+    @pytest.mark.asyncio
+    async def test_a_first_backup_that_fails_refuses_with_nothing_moved(self, tmp_path, monkeypatch):
+        svc, _fake = make_service(tmp_path)
+        svc._config.settings["save_sync_enabled"] = True
+        srm, rtc = _seed_two_synced_saves(svc, tmp_path)
+        before = _require_save_state(svc, 42)
+        _fail_renames_from_call(svc, monkeypatch, failing_call=1)
+
+        with pytest.raises(SlotSwitchBackupFailed) as caught:
+            await svc.switch_slot(42, "target")
+
+        assert caught.value.reason == "backup_failed"
+        assert caught.value.message == (
+            "Could not move pokemon.srm into .romm-backup (saves folder is read-only). Nothing was moved."
+        )
+        assert srm.read_bytes() == b"srm bytes"
+        assert rtc.read_bytes() == b"rtc bytes"
+        assert _require_save_state(svc, 42) == before
+
+    @pytest.mark.asyncio
+    async def test_a_backup_folder_that_is_a_link_refuses_with_nothing_moved(self, tmp_path):
+        svc, _fake = make_service(tmp_path)
+        svc._config.settings["save_sync_enabled"] = True
+        srm, rtc = _seed_two_synced_saves(svc, tmp_path)
+        before = _require_save_state(svc, 42)
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (srm.parent / BACKUP_DIR_NAME).symlink_to(outside, target_is_directory=True)
+
+        with pytest.raises(SlotSwitchBackupFolderUnusable, match="Nothing was moved"):
+            await svc.switch_slot(42, "target")
+
+        assert srm.read_bytes() == b"srm bytes"
+        assert rtc.read_bytes() == b"rtc bytes"
+        assert list(outside.iterdir()) == []
+        assert _require_save_state(svc, 42) == before
+
+    @pytest.mark.asyncio
+    async def test_a_backup_folder_that_cannot_be_created_refuses_with_nothing_moved(self, tmp_path, monkeypatch):
+        svc, _fake = make_service(tmp_path)
+        svc._config.settings["save_sync_enabled"] = True
+        srm, rtc = _seed_two_synced_saves(svc, tmp_path)
+        before = _require_save_state(svc, 42)
+
+        def make_dirs(_path: str) -> None:
+            raise PermissionError("saves folder is read-only")
+
+        monkeypatch.setattr(svc._save_file_store, "make_dirs", make_dirs)
+
+        with pytest.raises(SlotSwitchBackupFolderUnusable) as caught:
+            await svc.switch_slot(42, "target")
+
+        assert caught.value.reason == "backup_folder_unusable"
+        assert caught.value.message == (
+            "Could not use the .romm-backup folder (saves folder is read-only). Nothing was moved."
+        )
+        assert srm.read_bytes() == b"srm bytes"
+        assert rtc.read_bytes() == b"rtc bytes"
+        assert _require_save_state(svc, 42) == before
+
+    @pytest.mark.asyncio
+    async def test_a_backup_folder_that_cannot_back_up_a_save_the_new_slot_provides_refuses_before_any_download(
+        self, tmp_path
+    ):
+        svc, fake = make_service(tmp_path)
+        svc._config.settings["save_sync_enabled"] = True
+        _install_rom(svc, tmp_path)
+        srm = _create_save(tmp_path, ext=".srm", content=b"srm bytes")
+        _seed_save_state(
+            svc,
+            42,
+            RomSaveSyncState(
+                active_slot="default",
+                slot_confirmed=True,
+                files={"pokemon.srm": FileSyncState(last_sync_hash=_file_md5(str(srm)), tracked_save_id=100)},
+            ),
+        )
+        before = _require_save_state(svc, 42)
+        # The new slot provides pokemon.srm, which the switch sets aside
+        # before its download all the same.
+        fake.saves[700] = _server_save(save_id=700, slot="target")
+        fake.set_server_save_content(700, b"server bytes")
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (srm.parent / BACKUP_DIR_NAME).symlink_to(outside, target_is_directory=True)
+
+        with pytest.raises(SlotSwitchBackupFolderUnusable, match="Nothing was moved"):
+            await svc.switch_slot(42, "target")
+
+        assert [c for c in fake.call_log if c[0] == "download_save_content"] == []
+        assert srm.read_bytes() == b"srm bytes"
+        assert list(outside.iterdir()) == []
+        assert _require_save_state(svc, 42) == before
+
+    @pytest.mark.asyncio
+    async def test_a_switch_that_moves_nothing_creates_no_backup_folder(self, tmp_path):
+        svc, fake = make_service(tmp_path)
+        svc._config.settings["save_sync_enabled"] = True
+        _install_rom(svc, tmp_path)
+        saves_dir = tmp_path / "saves" / "gba"
+        saves_dir.mkdir(parents=True)
+        fake.saves[700] = _server_save(save_id=700, slot="target")
+        fake.set_server_save_content(700, b"server bytes")
+
+        result = await svc.switch_slot(42, "target")
+
+        assert isinstance(result, dict)
+        assert result["success"] is True
+        assert (saves_dir / "pokemon.srm").read_bytes() == b"server bytes"
+        assert not (saves_dir / BACKUP_DIR_NAME).exists()
+
+    @pytest.mark.asyncio
+    async def test_a_backup_whose_retention_removal_fails_is_answered_as_backed_up(self, tmp_path, monkeypatch):
+        svc, _fake = make_service(tmp_path)
+        svc._config.settings["save_sync_enabled"] = True
+        _install_rom(svc, tmp_path)
+        srm = _create_save(tmp_path, ext=".srm", content=b"srm bytes")
+        _seed_save_state(
+            svc,
+            42,
+            RomSaveSyncState(
+                active_slot="default",
+                slot_confirmed=True,
+                files={"pokemon.srm": FileSyncState(last_sync_hash=_file_md5(str(srm)), tracked_save_id=100)},
+            ),
+        )
+        backup_dir = srm.parent / BACKUP_DIR_NAME
+        backup_dir.mkdir()
+        older = [backup_dir / f"pokemon_20250101_00000{i}.srm" for i in range(BACKUP_RETENTION)]
+        for path in older:
+            path.write_bytes(b"older")
+
+        def remove_file(_path: str) -> None:
+            raise PermissionError("backup folder is read-only")
+
+        monkeypatch.setattr(svc._save_file_store, "remove_file", remove_file)
+
+        result = await svc.switch_slot(42, "target")
+
+        assert isinstance(result, dict)
+        assert result["success"] is True
+        state = _require_save_state(svc, 42)
+        assert state.active_slot == "target"
+        assert "pokemon.srm" not in state.files
+        assert not srm.exists()
+        assert b"srm bytes" in {p.read_bytes() for p in backup_dir.iterdir()}
+        assert all(path.exists() for path in older)
+
+    @pytest.mark.asyncio
+    async def test_the_later_steps_read_the_save_answer_the_switch_took_at_its_start(self, tmp_path, monkeypatch):
+        svc, _fake = make_service(tmp_path)
+        svc._config.settings["save_sync_enabled"] = True
+        srm, rtc = _seed_two_synced_saves(svc, tmp_path)
+        self._later_readings_establish_nothing(svc, monkeypatch)
+
+        result = await svc.switch_slot(42, "target")
+
+        assert isinstance(result, dict)
+        assert result["success"] is True
+        assert not srm.exists()
+        assert not rtc.exists()
+        assert len(list((srm.parent / BACKUP_DIR_NAME).iterdir())) == 2
+        assert _require_save_state(svc, 42).files == {}
+
+    @pytest.mark.asyncio
+    async def test_the_pending_check_reads_the_save_answer_the_switch_took_at_its_start(self, tmp_path, monkeypatch):
+        svc, _fake = make_service(tmp_path)
+        svc._config.settings["save_sync_enabled"] = True
+        srm, _rtc = _seed_two_synced_saves(svc, tmp_path)
+        srm.write_bytes(b"played since the last sync")
+        self._later_readings_establish_nothing(svc, monkeypatch)
+
+        with pytest.raises(PendingUploads) as caught:
+            await svc.switch_slot(42, "target")
+
+        assert caught.value.details == {"files": ["pokemon.srm"]}
+        assert srm.read_bytes() == b"played since the last sync"
+
+
+class TestASwitchWhoseBackupFailsIsLoggedAsAWarning:
+    """A refused or stopped backup of a slot switch reaches the warning log, and its answer passes through unchanged."""
+
+    @staticmethod
+    def _warnings(caplog) -> list[str]:
+        return [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+
+    @pytest.mark.asyncio
+    async def test_a_first_move_that_failed_is_logged_with_its_file_and_error(self, tmp_path, monkeypatch, caplog):
+        svc, _fake = make_service(tmp_path)
+        svc._config.settings["save_sync_enabled"] = True
+        _seed_two_synced_saves(svc, tmp_path)
+        _fail_renames_from_call(svc, monkeypatch, failing_call=1)
+
+        with caplog.at_level("WARNING", logger="test"), pytest.raises(SlotSwitchBackupFailed) as caught:
+            await svc.switch_slot(42, "target")
+
+        assert caught.value.message == (
+            "Could not move pokemon.srm into .romm-backup (saves folder is read-only). Nothing was moved."
+        )
+        assert self._warnings(caplog) == [
+            "Slot switch of rom 42 to 'target' refused (backup_failed): "
+            "Could not move pokemon.srm into .romm-backup (saves folder is read-only). Nothing was moved."
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_backup_folder_that_cannot_be_used_is_logged_with_its_error(self, tmp_path, monkeypatch, caplog):
+        svc, _fake = make_service(tmp_path)
+        svc._config.settings["save_sync_enabled"] = True
+        _seed_two_synced_saves(svc, tmp_path)
+
+        def make_dirs(_path: str) -> None:
+            raise PermissionError("saves folder is read-only")
+
+        monkeypatch.setattr(svc._save_file_store, "make_dirs", make_dirs)
+
+        with caplog.at_level("WARNING", logger="test"), pytest.raises(SlotSwitchBackupFolderUnusable) as caught:
+            await svc.switch_slot(42, "target")
+
+        assert caught.value.reason == "backup_folder_unusable"
+        assert self._warnings(caplog) == [
+            "Slot switch of rom 42 to 'target' refused (backup_folder_unusable): "
+            "Could not use the .romm-backup folder (saves folder is read-only). Nothing was moved."
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_switch_that_stopped_is_logged_with_the_failed_file_and_the_files_set_aside(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        svc, _fake = make_service(tmp_path)
+        svc._config.settings["save_sync_enabled"] = True
+        _seed_two_synced_saves(svc, tmp_path)
+        _fail_renames_from_call(svc, monkeypatch, failing_call=2)
+
+        with caplog.at_level("WARNING", logger="test"):
+            result = await svc.switch_slot(42, "target")
+
+        assert result == SlotSwitchStopped(
+            reason="switch_stopped",
+            message=(
+                "Could not move pokemon.rtc into .romm-backup (saves folder is read-only), "
+                "so the slot was not switched. "
+                "These were already moved to .romm-backup: pokemon.srm."
+            ),
+            set_aside=["pokemon.srm"],
+        )
+        assert self._warnings(caplog) == [
+            "Slot switch of rom 42 to 'target' stopped (switch_stopped): "
+            "Could not move pokemon.rtc into .romm-backup (saves folder is read-only), "
+            "so the slot was not switched. "
+            "These were already moved to .romm-backup: pokemon.srm."
+        ]
+
+
 class TestSlotsContentDirGate:
     """#239: slot-switch and slot-choice migration write to ``saves_dir``,
     which RetroArch ignores in content-dir mode — so they are refused before
@@ -2315,7 +3324,7 @@ class TestSlotsContentDirGate:
 
     @pytest.mark.asyncio
     async def test_confirm_slot_choice_migration_refused_on_content_dir(self, tmp_path):
-        """Migration path is refused (no upload/delete) but the slot still confirms."""
+        """Migration path is refused (no upload/delete), and the slot is not confirmed (#2153 D4)."""
         svc, fake = make_service(tmp_path, save_locations=FakeSaveLocationReader(beside_content=True))
         svc._config.settings["save_sync_enabled"] = True
         _set_device_id(svc, "dev-1")
@@ -2333,12 +3342,11 @@ class TestSlotsContentDirGate:
         assert not any(c[0] in ("upload_save", "delete_server_saves", "list_saves") for c in fake.call_log), (
             fake.call_log
         )
-        # The slot confirmation itself (a metadata flip, no file write) still persisted.
-        assert _require_save_state(svc, 42).slot_confirmed is True
+        assert _get_save_state(svc, 42) is None
 
     @pytest.mark.asyncio
     async def test_confirm_slot_choice_migration_refused_with_no_save_directory(self, tmp_path):
-        """The same refusal as the content-directory one: no migration I/O, slot still confirmed."""
+        """The same refusal as the content-directory one: no migration I/O, slot not confirmed."""
         svc, fake = make_service(tmp_path)
         svc._config.settings["save_sync_enabled"] = True
         _set_device_id(svc, "dev-1")
@@ -2351,26 +3359,26 @@ class TestSlotsContentDirGate:
         with pytest.raises(SaveShapeUnsupported) as refused:
             await confirming
 
-        assert refused.value.details == {}
+        assert refused.value.details == {"synced": 0}
         assert not any(c[0] in ("upload_save", "delete_server_saves", "list_saves") for c in fake.call_log), (
             fake.call_log
         )
-        assert _require_save_state(svc, 42).slot_confirmed is True
+        assert _get_save_state(svc, 42) is None
 
     @pytest.mark.asyncio
-    async def test_confirm_slot_choice_no_migration_not_gated_on_content_dir(self, tmp_path):
-        """The non-migration path writes no files, so it is never gated."""
+    async def test_confirm_slot_choice_no_migration_refused_on_content_dir(self, tmp_path):
+        """The non-migration path is refused the same way, though it writes no file (#2153 D4)."""
         svc, _ = make_service(tmp_path, save_locations=FakeSaveLocationReader(beside_content=True))
         svc._config.settings["save_sync_enabled"] = True
         _set_device_id(svc, "dev-1")
         _install_rom(svc, tmp_path)
 
-        result = await svc.confirm_slot_choice(42, "default")
+        confirming = svc.confirm_slot_choice(42, "default")
 
-        # No migration requested → no gate, slot confirmed normally.
-        assert result["success"] is True
-        assert "reason" not in result
-        assert _require_save_state(svc, 42).slot_confirmed is True
+        with pytest.raises(SavefilesInContentDir):
+            await confirming
+
+        assert _get_save_state(svc, 42) is None
 
 
 class TestDeleteSlot:
@@ -2854,7 +3862,7 @@ class TestSlotMutationLocking:
 
         lock = svc._sync_engine.rom_lock(42)
         await lock.acquire()
-        task = asyncio.create_task(svc._slots.switch_slot(42, "desktop"))
+        task = asyncio.create_task(svc._slot_switcher.switch_slot(42, "desktop"))
         await asyncio.sleep(0.05)
         assert not task.done()  # blocked on the held lock
 
@@ -2887,7 +3895,7 @@ class TestSlotMutationLocking:
 
         lock = svc._sync_engine.rom_lock(42)
         await lock.acquire()
-        task = asyncio.create_task(svc._slots.delete_slot(42, "save1"))
+        task = asyncio.create_task(svc._slot_deleter.delete_slot(42, "save1"))
         await asyncio.sleep(0.05)
         assert not task.done()  # blocked on the held lock
 
@@ -2905,7 +3913,7 @@ class TestSlotMutationLocking:
 
         lock = svc._sync_engine.rom_lock(42)
         await lock.acquire()
-        task = asyncio.create_task(svc._slots.confirm_slot_choice(42, "default"))
+        task = asyncio.create_task(svc._setup_wizard.confirm_slot_choice(42, "default"))
         await asyncio.sleep(0.05)
         assert not task.done()  # blocked on the held lock
 
@@ -2952,12 +3960,12 @@ class TestASlotMigrationFetchThatBreaksOff:
         _create_save(tmp_path, content=b"L" * 100)
         fake.saves[1] = _server_save(save_id=1, filename="pokemon [ts].srm", slot=None)
 
-        def half_a_download(save_id, dest_path):
+        def half_a_download(save_id, dest_path, **_kwargs):
             with open(dest_path, "wb") as f:
                 f.write(b"half")
             raise RommConnectionError("offline")
 
-        fake.download_save = half_a_download
+        fake.download_save_content = half_a_download
 
         with pytest.raises(RommConnectionError):
             await svc.confirm_slot_choice(42, "default", True, None)

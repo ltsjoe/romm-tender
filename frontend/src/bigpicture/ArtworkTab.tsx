@@ -43,6 +43,7 @@ import { scrollFocusedToCenter } from "../utils/scrollHelpers";
 import { showToast } from "../utils/toast";
 import { showArtworkPicker, type ArtworkPick } from "./ArtworkPickerModal";
 import { SgdbGamePickerModalContent } from "./SgdbGamePickerModal";
+import { ThrobberLabel } from "../shared/Throbber";
 
 interface ArtworkTabProps {
   appId: number;
@@ -175,7 +176,7 @@ export const ArtworkTab: FC<ArtworkTabProps> = ({ appId, romId, romName }) => {
   if (!slots) {
     return (
       <div className="romm-panel-loading" style={{ padding: "0 0 12px" }}>
-        {held?.failure ?? "Loading artwork…"}
+        <ThrobberLabel busy={!held?.failure}>{held?.failure ?? "Loading artwork…"}</ThrobberLabel>
       </div>
     );
   }
@@ -185,7 +186,7 @@ export const ArtworkTab: FC<ArtworkTabProps> = ({ appId, romId, romName }) => {
   return (
     <Focusable flow-children="column" style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
       <Focusable
-        flow-children="right"
+        flow-children="row"
         className={`romm-artwork-game${line.notice ? " romm-artwork-game-notice" : ""}`}
         style={{ display: "flex", alignItems: "center", gap: "12px" }}
       >

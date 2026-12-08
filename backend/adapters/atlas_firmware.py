@@ -76,9 +76,12 @@ from typing import TYPE_CHECKING, Any
 
 from _vendor.atlas import (
     AVAILABILITY_NOT_INSTALLED,
+    CAVEAT_CORE_INFO_PACKAGED,
     CAVEAT_CORE_MODE_UNESTABLISHED,
     CAVEAT_EMULATOR_CATALOGUE_SEALED,
     CAVEAT_FIRMWARE_CONFIGURED_IMAGE_MISSING,
+    CAVEAT_FIRMWARE_CONFIGURED_IMAGE_NOT_OFFERED,
+    CAVEAT_FIRMWARE_DECLARATION_UNKNOWN,
     CAVEAT_FIRMWARE_DIRECTORY_HOLDS_NO_IMAGE,
     CAVEAT_FIRMWARE_FILE_LINKED_OUTSIDE_ROOT,
     CAVEAT_FIRMWARE_IMAGE_AMBIGUOUS,
@@ -98,6 +101,7 @@ from _vendor.atlas import (
 # start-up.
 from _vendor.atlas.firmware import core_short_name, declared_directory_of, load_hashes
 
+from adapters.atlas_catalogue import answer_holds
 from adapters.atlas_identity import emulator_identity
 from adapters.emulator_sources import source_roots
 from domain.firmware_wants import (
@@ -108,6 +112,7 @@ from domain.firmware_wants import (
     NOTE_BIOS_UNCHOSEN,
     NOTE_IMAGES_TIED,
     NOTE_SEARCH_FOUND_NOTHING,
+    ConfiguredImageNotOffered,
     CoreFirmwareVerdict,
     EmulatorNote,
     FirmwareCatalogue,
@@ -127,17 +132,25 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
     from adapters.emulator_sources import DetectedSourcesReading, EmulatorSourcesAdapter
+    from domain.platform_system import SystemArgument
 
 # The declaration state in which an emulator stated what it wants off its own
 # installation — a libretro ``.info`` read from the machine.
 _DECLARATION_READ = "read"
 
-# The state in which a packaged rule card stands in for an emulator that ships
-# no declaration. It is stated ONLY together with a requirement: a card may
-# identify its image by content, so ``packaged`` with an empty list means the
-# card exists and this query established nothing — the same unasked question a
-# missing ``.info`` leaves, and never "this emulator needs no firmware".
+# The state in which atlas's packaged declaration stands in for one the machine
+# does not carry — a standalone emulator's rule card, or a libretro core
+# installed without its ``.info`` (``core-info-packaged`` beside it). It is
+# stated ONLY together with a requirement: a card may identify its image by
+# content, so ``packaged`` with an empty list means the card exists and this
+# query established nothing — the same unasked question a missing ``.info``
+# leaves, and never "this emulator needs no firmware".
 _DECLARATION_PACKAGED = "packaged"
+
+# Statements an entry carries beside its declaration that change nothing read
+# here (#2644 D3): ``core-info-packaged`` is the provenance of
+# :data:`_DECLARATION_PACKAGED` above.
+_NOTES_THAT_CHANGE_NOTHING = frozenset({CAVEAT_CORE_INFO_PACKAGED})
 
 # The keys a caveat names an emulator under. Three, because the resolver states
 # the owner in whichever vocabulary the finding came from: ``core_so`` the core
@@ -212,7 +225,7 @@ class AtlasPlatformFirmwareAdapter:
         self._log_debug = log_debug
         self._folders = _FolderIdentities()
 
-    def __call__(self, system: str) -> FirmwareCatalogue:
+    def __call__(self, system: SystemArgument) -> FirmwareCatalogue:
         """*system*'s firmware demand in the source that answers for it, or an empty unresolved catalogue."""
         reading = self._sources.read()
         kind = reading.answering_kind
@@ -221,7 +234,7 @@ class AtlasPlatformFirmwareAdapter:
             return _unresolved()
         return self._read(system, kind, installation)
 
-    def every_source(self, system: str) -> SourceCatalogues:
+    def every_source(self, system: SystemArgument) -> SourceCatalogues:
         """*system*'s firmware demand in each enabled source, in the user's order, to place links by.
 
         A source whose reading raised or named no root is named unread. A
@@ -254,7 +267,9 @@ class AtlasPlatformFirmwareAdapter:
             if (installation := reading.installation(source.kind)) is not None
         }
 
-    def _read(self, system: str, kind: str, installation: Any, *, for_links: bool = False) -> FirmwareCatalogue:
+    def _read(
+        self, system: SystemArgument, kind: str, installation: Any, *, for_links: bool = False
+    ) -> FirmwareCatalogue:
         try:
             answer = installation.firmware_for_system(system, verify=True)
             self._log_debug(f"[firmware] {kind} {system}: {_trace(answer)}")
@@ -271,7 +286,7 @@ class AtlasPlatformFirmwareAdapter:
             return _unresolved()
         return catalogue
 
-    def _not_installed(self, system: str, kind: str, installation: Any) -> frozenset[str]:
+    def _not_installed(self, system: SystemArgument, kind: str, installation: Any) -> frozenset[str]:
         """The emulators *installation*'s launch reading states are not installed for *system*.
 
         Empty where that reading could not be asked: an emulator nothing ruled
@@ -377,6 +392,22 @@ def _unresolved() -> FirmwareCatalogue:
     return FirmwareCatalogue(placements=(), unread_emulators=frozenset(), resolved=False)
 
 
+def _established(answer: Any) -> bool:
+    """Whether *answer* states the system's demand at all.
+
+    Not where the answer does not hold for the platform
+    (:func:`~adapters.atlas_catalogue.answer_holds`: the system resolved to
+    none, or to several that answer differently), nor where it lists no
+    emulator beside ``firmware-declaration-unknown`` — the rule is
+    ``docs/architecture/invariants/resolver.md``'s. Beside emulators the same
+    code speaks only of the empty requirement list; each emulator's own
+    verdict stands.
+    """
+    if not answer_holds(answer):
+        return False
+    return bool(answer.cores) or all(caveat.code != CAVEAT_FIRMWARE_DECLARATION_UNKNOWN for caveat in answer.caveats)
+
+
 def _catalogue(
     answer: Any,
     source: str | None,
@@ -397,7 +428,7 @@ def _catalogue(
     taken away.
     """
     sealed = any(caveat.code == CAVEAT_EMULATOR_CATALOGUE_SEALED for caveat in answer.caveats)
-    if answer.root is None or (sealed and not for_links):
+    if answer.root is None or (sealed and not for_links) or not _established(answer):
         return FirmwareCatalogue(
             placements=(),
             unread_emulators=frozenset(),
@@ -439,9 +470,10 @@ def _stated(core: Any) -> bool:
 
     Two states say yes and every other one says the emulator was not asked.
     ``read`` is its own declaration off the machine, and an empty one there is
-    the finished answer that it needs nothing. ``packaged`` is a rule card
-    standing in for an emulator that ships none, and it is an answer only where
-    it named something: a card may identify its image by CONTENT, so a card with
+    the finished answer that it needs nothing. ``packaged`` is atlas's packaged
+    declaration standing in for one the machine lacks
+    (:data:`_DECLARATION_PACKAGED`), and it is an answer only where it named
+    something: a card may identify its image by CONTENT, so a card with
     no requirement in hand has stated nothing about what the emulator wants —
     which is not the same as no verdict: such a card can still be answered not
     met (``docs/architecture/backend-architecture.md``, FirmwareService notes,
@@ -734,7 +766,7 @@ def _declared_location(requirement: Any, place: str, root: str) -> str | None:
 
     A FILE requirement whose ``declared`` is a FOLDER its core declares goes in
     that folder under its own name: LRPS2 declares ``pcsx2/bios`` and, with its
-    ``pcsx2_bios`` option set, the resolver states the requirement as the file
+    ``pcsx2_bios`` option set to a name the core offers, the resolver states the requirement as the file
     that option names while keeping the folder as ``declared``, so the location
     as it stands would place the file where the folder is. Whether ``declared``
     is such a folder is the resolver's own table's answer
@@ -908,6 +940,7 @@ def _placement_for(
         supplied_by=supplied.label if supplied is not None else None,
         checked=requirement.checked,
         missing_configured_image=_missing_configured_image(core, speaking),
+        configured_image_not_offered=_configured_image_not_offered(core, speaking),
         emulator=identity,
         satisfied=requirement.satisfied,
         place=place,
@@ -978,6 +1011,22 @@ def _missing_configured_image(core: Any, speaking: tuple[Any, ...]) -> MissingCo
         if caveat.code == CAVEAT_FIRMWARE_CONFIGURED_IMAGE_MISSING:
             name = caveat.data.get("name")
             return MissingConfiguredImage(
+                emulator_label=core.label, file_name=name if isinstance(name, str) and name else None
+            )
+    return None
+
+
+def _configured_image_not_offered(core: Any, speaking: tuple[Any, ...]) -> ConfiguredImageNotOffered | None:
+    """The core option a row's statements name that the core does not offer, with the label of its emulator.
+
+    Read off the row's own statements as :func:`_missing_configured_image` is:
+    LRPS2's ``pcsx2_bios`` naming a file its listing drops, on its
+    ``pcsx2/bios`` row.
+    """
+    for caveat in speaking:
+        if caveat.code == CAVEAT_FIRMWARE_CONFIGURED_IMAGE_NOT_OFFERED:
+            name = caveat.data.get("name")
+            return ConfiguredImageNotOffered(
                 emulator_label=core.label, file_name=name if isinstance(name, str) and name else None
             )
     return None

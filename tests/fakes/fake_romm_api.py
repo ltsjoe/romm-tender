@@ -33,15 +33,18 @@ import pathlib
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
+from adapters.romm.romm_api import hidden_rom_ids_answered_by, platform_listing_of
 from domain.cover_refresh import _strip_cover_ts
+from domain.game_files import file_ids_query
 from fakes._romm_save_semantics import (
     check_add_save_conflict,
     compute_is_current,
+    confirmed_sync_row,
     device_syncs_answer,
     order_sync_rows,
     tag_filename,
 )
-from lib.errors import RommSyncDisabledError, RommUnprocessableEntityError
+from lib.errors import RommNotFoundError, RommSyncDisabledError, RommUnprocessableEntityError
 from lib.romm_paging import LIST_PAGE_SIZE
 from models.cover import CoverRevalidation
 
@@ -72,10 +75,19 @@ class FakeRommApi:
         # In-memory seeded data — tests mutate these directly.
         self.platforms: list[dict[str, Any]] = []
         self.roms: dict[int, dict[str, Any]] = {}
-        # ROMs hidden from this user, as RomM's per-user ``rom_user.hidden`` or an
-        # admin hide does: left out of the platform list and the skip probe while
-        # ``roms`` keeps them, and none of the hides moves their ``updated_at``.
+        # ROMs the user hid themselves (``rom_user.hidden``): left out of every
+        # walk and the skip probe, still in a standard or virtual collection's
+        # listed ``rom_ids`` and in their siblings' ``sibling_roms``, answered by
+        # exact id with ``rom_user.hidden`` set, and listed by ``list_hidden_roms``.
+        # An own smart collection's listing is not recomputed here: a test clears
+        # the ROM's ``smart_collection_ids`` as RomM would.
         self.hidden_rom_ids: set[int] = set()
+        # ROMs an admin hid from this user (``hidden_entities``): left out of
+        # everything, listings and sibling stubs included, and answered 404 by
+        # exact id, as a deleted ROM is. Neither kind of hide moves ``updated_at``.
+        self.admin_hidden_rom_ids: set[int] = set()
+        # When set, ``list_hidden_roms`` answers this instead of its own answer.
+        self.list_hidden_roms_answer: Any = None
         self.firmware_files: list[dict[str, Any]] = []
         self.collections: list[dict[str, Any]] = []
         self.virtual_collections: dict[str, list[dict[str, Any]]] = {}
@@ -106,6 +118,9 @@ class FakeRommApi:
         self.devices: list[dict[str, Any]] = []
         self.current_user: dict[str, Any] = {"id": 1, "username": "tester"}
         self.heartbeat_response: dict[str, Any] = {"status": "ok"}
+        # The address ``rom_content_url`` builds under; a test lengthens it to
+        # push a content request past the request-line limit.
+        self.romm_url = "https://romm.example"
         self._version: str | None = None
         self._save_content: dict[int, bytes] = {}
         # DeviceSaveSync rows: (device_id, save_id) -> last_synced_at (ISO). The
@@ -113,6 +128,10 @@ class FakeRommApi:
         # each save's ``device_syncs`` (and is_current) from it, and the
         # add_save 409 gate reads it. Seed directly via ``stage_device_sync``.
         self._device_sync_ledger: dict[tuple[str, int], str] = {}
+        # The same rows' hashes: (device_id, save_id) -> (last_sync_hash,
+        # last_sync_server_hash), as RomM 5.4 stores them beside the sync time.
+        # ``confirm_download`` reads them; a row staged without them holds none.
+        self._device_sync_hashes: dict[tuple[str, int], tuple[str | None, str | None]] = {}
         # One-shot: arm the next slot POST to model add_save's content-dedup
         # early-return against this save_id (see ``arm_add_save_dedup``).
         self._dedup_next_upload_save_id: int | None = None
@@ -148,6 +167,7 @@ class FakeRommApi:
         self.get_rom_once_side_effect_by_id: dict[int, Exception] = {}
         self.list_roms_side_effect: Exception | None = None
         self.list_roms_newest_first_side_effect: Exception | None = None
+        self.list_hidden_roms_side_effect: Exception | None = None
         self.list_collections_side_effect: Exception | None = None
         self.list_virtual_collections_side_effect: Exception | None = None
         # Per-type failure injection: raise only for a specific virtual type
@@ -175,7 +195,6 @@ class FakeRommApi:
         self.update_device_side_effect: Exception | None = None
         self.list_saves_side_effect: Exception | None = None
         self.upload_save_side_effect: Exception | None = None
-        self.download_save_side_effect: Exception | None = None
         self.download_save_content_side_effect: Exception | None = None
         self.confirm_download_side_effect: Exception | None = None
         self.get_save_summary_side_effect: Exception | None = None
@@ -276,11 +295,13 @@ class FakeRommApi:
         """Every seeded platform, carrying as ``firmware`` the ``firmware_files`` its ``id`` is the ``platform_id`` of.
 
         RomM's ``/api/platforms`` answers each platform with its firmware
-        inline; a platform no seeded file belongs to is answered as seeded.
+        inline; a platform no seeded file belongs to is answered as seeded. The
+        answer is read by the adapter's :func:`platform_listing_of`, so a seeded
+        listing the adapter refuses is refused here too.
         """
         self._log("list_platforms")
         self._check_fail(self.list_platforms_side_effect)
-        return [self._with_firmware(p) for p in self.platforms]
+        return platform_listing_of([self._with_firmware({"fs_slug": p.get("slug"), **p}) for p in self.platforms])
 
     def _with_firmware(self, platform: dict[str, Any]) -> dict[str, Any]:
         files = [dict(f) for f in self.firmware_files if f.get("platform_id") == platform.get("id")]
@@ -305,22 +326,36 @@ class FakeRommApi:
     # RommRomReader
     # ------------------------------------------------------------------
 
-    def get_rom(self, rom_id: int) -> dict[str, Any]:
-        self._log("get_rom", (rom_id,))
-        self._check_fail(self.get_rom_side_effect)
+    def _answer_rom(self, rom_id: int) -> dict[str, Any]:
+        """One ROM as its exact-id read answers it: a 404 for an admin's hide, ``rom_user.hidden`` for the user's."""
+        if rom_id in self.admin_hidden_rom_ids:
+            raise RommNotFoundError(f"Rom with id {rom_id} not found")
         rom = self.roms.get(rom_id)
         if rom is None:
             return {"id": rom_id}
-        return dict(rom)
+        answer = self._with_folder(rom)
+        if isinstance(answer.get("sibling_roms"), list):
+            answer["sibling_roms"] = [
+                stub for stub in answer["sibling_roms"] if stub.get("id") not in self.admin_hidden_rom_ids
+            ]
+        if rom_id in self.hidden_rom_ids:
+            answer["rom_user"] = {**(answer.get("rom_user") or {}), "hidden": True}
+        return answer
+
+    def _visible(self, rom: dict[str, Any]) -> bool:
+        """Whether a walk lists *rom*: neither kind of hide does."""
+        return rom.get("id") not in self.hidden_rom_ids and rom.get("id") not in self.admin_hidden_rom_ids
+
+    def get_rom(self, rom_id: int) -> dict[str, Any]:
+        self._log("get_rom", (rom_id,))
+        self._check_fail(self.get_rom_side_effect)
+        return self._answer_rom(rom_id)
 
     def get_rom_simple(self, rom_id: int) -> dict[str, Any]:
         """The simple-schema read: the same answer as ``get_rom``, logged under its own name."""
         self._log("get_rom_simple", (rom_id,))
         self._check_fail(self.get_rom_simple_side_effect)
-        rom = self.roms.get(rom_id)
-        if rom is None:
-            return {"id": rom_id}
-        return dict(rom)
+        return self._answer_rom(rom_id)
 
     def get_rom_once(self, rom_id: int) -> dict[str, Any]:
         """Single-attempt exact-ROM fake with per-id failure injection."""
@@ -329,43 +364,54 @@ class FakeRommApi:
         per_id = self.get_rom_once_side_effect_by_id.get(rom_id)
         if per_id is not None:
             raise per_id
-        rom = self.roms.get(rom_id)
-        if rom is None:
-            return {"id": rom_id}
-        return dict(rom)
+        return self._answer_rom(rom_id)
 
     def _paginate(self, items: list[dict[str, Any]], limit: int, offset: int) -> dict[str, Any]:
         sliced = items[offset : offset + limit]
-        return {"items": [dict(r) for r in sliced], "total": len(items)}
+        return {"items": [self._with_folder(r) for r in sliced], "total": len(items)}
+
+    def _with_folder(self, rom: dict[str, Any]) -> dict[str, Any]:
+        platform = next((p for p in self.platforms if p.get("id") == rom.get("platform_id")), None)
+        folder = (platform or {}).get("fs_slug") or (platform or {}).get("slug") or rom.get("platform_slug")
+        return {"platform_fs_slug": folder, **rom} if folder else dict(rom)
 
     def list_roms(self, platform_id: int, limit: int = LIST_PAGE_SIZE, offset: int = 0) -> dict[str, Any]:
         self._log("list_roms", (platform_id,), {"limit": limit, "offset": offset})
         self._check_fail(self.list_roms_side_effect)
-        items = [
-            r
-            for r in self.roms.values()
-            if r.get("platform_id") == platform_id and r.get("id") not in self.hidden_rom_ids
-        ]
+        items = [r for r in self.roms.values() if r.get("platform_id") == platform_id and self._visible(r)]
         return self._paginate(items, limit, offset)
 
     def list_roms_newest_first(self, platform_id: int) -> dict[str, Any]:
         """RomM's skip-probe answer: the newest ``updated_at`` first, ``limit=1``, and every visible id.
 
-        A ROM in ``hidden_rom_ids`` is left out of both, as RomM's visibility
-        filter leaves a hidden ROM out of the list and its id index.
+        A hidden ROM, of either kind, is left out of both, as RomM's visibility
+        filter leaves it out of the list and its id index.
         """
         self._log("list_roms_newest_first", (platform_id,))
         self._check_fail(self.list_roms_newest_first_side_effect)
-        items = [
-            r
-            for r in self.roms.values()
-            if r.get("platform_id") == platform_id and r.get("id") not in self.hidden_rom_ids
-        ]
+        items = [r for r in self.roms.values() if r.get("platform_id") == platform_id and self._visible(r)]
         newest = sorted(items, key=lambda r: r.get("updated_at") or "", reverse=True)
         return {
             "items": [dict(r) for r in newest[:1]],
             "total": len(items),
             "rom_id_index": [r["id"] for r in items],
+        }
+
+    def read_hidden_rom_ids(self) -> frozenset[int] | None:
+        """The adapter's own reading of :meth:`list_hidden_roms`, so the fake reads an answer as the adapter does."""
+        return hidden_rom_ids_answered_by(self.list_hidden_roms)
+
+    def list_hidden_roms(self) -> dict[str, Any]:
+        """RomM's ``statuses=hidden`` answer: the ROMs the user hid, ``limit=1``, and every one's id."""
+        self._log("list_hidden_roms")
+        self._check_fail(self.list_hidden_roms_side_effect)
+        if self.list_hidden_roms_answer is not None:
+            return self.list_hidden_roms_answer
+        hidden = sorted(rid for rid in self.hidden_rom_ids if rid in self.roms and rid not in self.admin_hidden_rom_ids)
+        return {
+            "items": [self._answer_rom(rid) for rid in hidden[:1]],
+            "total": len(hidden),
+            "rom_id_index": hidden,
         }
 
     @staticmethod
@@ -391,7 +437,7 @@ class FakeRommApi:
             {"limit": limit, "offset": offset, "platform_ids": platform_ids},
         )
         self._check_fail(self.list_roms_by_collection_side_effect)
-        items = [r for r in self.roms.values() if collection_id in (r.get("collection_ids") or [])]
+        items = [r for r in self.roms.values() if collection_id in (r.get("collection_ids") or []) and self._visible(r)]
         return self._paginate(self._on_platforms(items, platform_ids), limit, offset)
 
     def list_collection_roms_updated_after(
@@ -416,7 +462,9 @@ class FakeRommApi:
         items = [
             r
             for r in self.roms.values()
-            if collection_id in (r.get(membership_key) or []) and (r.get("updated_at") or "") > updated_after
+            if collection_id in (r.get(membership_key) or [])
+            and (r.get("updated_at") or "") > updated_after
+            and self._visible(r)
         ]
         return self._paginate(items, limit, offset)
 
@@ -433,7 +481,9 @@ class FakeRommApi:
             {"limit": limit, "offset": offset, "platform_ids": platform_ids},
         )
         self._check_fail(self.list_roms_by_virtual_collection_side_effect)
-        items = [r for r in self.roms.values() if virtual_id in (r.get("virtual_collection_ids") or [])]
+        items = [
+            r for r in self.roms.values() if virtual_id in (r.get("virtual_collection_ids") or []) and self._visible(r)
+        ]
         return self._paginate(self._on_platforms(items, platform_ids), limit, offset)
 
     def list_roms_by_smart_collection(
@@ -449,7 +499,9 @@ class FakeRommApi:
             {"limit": limit, "offset": offset, "platform_ids": platform_ids},
         )
         self._check_fail(self.list_roms_by_smart_collection_side_effect)
-        items = [r for r in self.roms.values() if smart_id in (r.get("smart_collection_ids") or [])]
+        items = [
+            r for r in self.roms.values() if smart_id in (r.get("smart_collection_ids") or []) and self._visible(r)
+        ]
         return self._paginate(self._on_platforms(items, platform_ids), limit, offset)
 
     def _listed(self, entries: list[dict[str, Any]], membership_key: str) -> list[dict[str, Any]]:
@@ -457,7 +509,8 @@ class FakeRommApi:
 
         An entry seeded without ``rom_ids`` lists the ROMs that name its id
         under *membership_key*, the set RomM keeps for a collection; a seeded
-        ``rom_ids`` is answered as given.
+        ``rom_ids`` is answered as given. Either way a ROM an admin hid is left
+        out, and one the user hid stays.
         """
         listed = []
         for entry in entries:
@@ -466,6 +519,7 @@ class FakeRommApi:
                 copy["rom_ids"] = [
                     rid for rid, rom in self.roms.items() if copy.get("id") in (rom.get(membership_key) or [])
                 ]
+            copy["rom_ids"] = [rid for rid in copy["rom_ids"] if rid not in self.admin_hidden_rom_ids]
             listed.append(copy)
         return listed
 
@@ -496,21 +550,28 @@ class FakeRommApi:
         *,
         resume: bool = False,
         on_meta: Any = None,
+        file_ids: tuple[int, ...] | None = None,
     ) -> None:
         self._log(
             "download_rom_content",
             (rom_id, filename, dest),
-            {"progress_callback": progress_callback, "resume": resume, "on_meta": on_meta},
+            {"progress_callback": progress_callback, "resume": resume, "on_meta": on_meta, "file_ids": file_ids},
         )
         self._check_fail(self.download_rom_content_side_effect)
         if on_meta is not None:
             on_meta(self.download_range_supported)
-        key = f"rom:{rom_id}:{filename}"
+        # A download that names files is served under its own key, as RomM serves
+        # exactly those files.
+        key = f"rom:{rom_id}:{filename}" + (file_ids_query(file_ids) if file_ids is not None else "")
         payload = self.download_payloads.get(key, b"")
         self._materialize_download(dest, payload)
         if progress_callback is not None:
             total = len(payload)
             progress_callback(total, total)
+
+    def rom_content_url(self, rom_id: int, filename: str, file_ids: tuple[int, ...] | None = None) -> str:
+        query = file_ids_query(file_ids) if file_ids is not None else ""
+        return f"{self.romm_url}/api/roms/{rom_id}/content/{filename}{query}"
 
     def download_cover(
         self, cover_url: str, dest: str, *, etag: str | None = None, last_modified: str | None = None
@@ -686,6 +747,7 @@ class FakeRommApi:
         slot: str | None = None,
         overwrite: bool = False,
         autocleanup_limit: int | None = None,
+        content_hash: str | None = None,
     ) -> dict[str, Any]:
         self._log(
             "upload_save",
@@ -696,6 +758,7 @@ class FakeRommApi:
                 "slot": slot,
                 "overwrite": overwrite,
                 "autocleanup_limit": autocleanup_limit,
+                "content_hash": content_hash,
             },
         )
         self._check_fail(self.upload_save_side_effect)
@@ -712,6 +775,8 @@ class FakeRommApi:
             entry = self.saves[save_id]
             entry["updated_at"] = now
             entry["emulator"] = emulator
+            # ``update_save`` records the device's row with the hash it was sent.
+            self._record_device_sync(save_id, device_id, content_hash)
             return dict(entry)
 
         # On a slot POST the real server first refuses (409) to stack onto a
@@ -768,16 +833,10 @@ class FakeRommApi:
         # (synced_at = updated_at) and serializes device_syncs into the
         # response — is_current=true for us, so the confirm ack is redundant
         # here and the sync engine skips it (#1458).
-        self._record_device_sync(new_save_id, device_id)
+        self._record_device_sync(new_save_id, device_id, content_hash)
         response = dict(entry)
         response["device_syncs"] = self._device_syncs_answer(entry, self._device_syncs_for(entry), device_id)
         return response
-
-    def download_save(self, save_id: int, dest_path: str) -> None:
-        self._log("download_save", (save_id, dest_path))
-        self._check_fail(self.download_save_side_effect)
-        payload = self._save_content.get(save_id) or self.download_payloads.get(f"save:{save_id}", b"")
-        self._materialize_download(dest_path, payload)
 
     def download_save_content(
         self,
@@ -800,11 +859,30 @@ class FakeRommApi:
             # so this device becomes is_current on the save.
             self._record_device_sync(save_id, device_id)
 
-    def confirm_download(self, save_id: int, device_id: str) -> dict[str, Any]:
-        self._log("confirm_download", (save_id, device_id))
+    def confirm_download(self, save_id: int, device_id: str, *, content_hash: str | None = None) -> dict[str, Any]:
+        """Record the acknowledgement by RomM 5.4.1's rule (:func:`confirmed_sync_row`) and answer the save.
+
+        The answer's ``device_syncs`` are read off the ledger, which this call
+        has just written, even for a save seeded with ``device_syncs`` of its own.
+        """
+        self._log("confirm_download", (save_id, device_id), {"content_hash": content_hash})
         self._check_fail(self.confirm_download_side_effect)
-        self._record_device_sync(save_id, device_id)
-        return {"status": "ok"}
+        entry = self.saves.get(save_id) or {"id": save_id, "updated_at": datetime.now(UTC).isoformat()}
+        key = (device_id, save_id)
+        row = None
+        if key in self._device_sync_ledger:
+            row = (self._device_sync_ledger[key], *self._device_sync_hashes.get(key, (None, None)))
+        synced_at, client_hash, server_hash = confirmed_sync_row(
+            row,
+            content_hash=content_hash,
+            save_updated_at=entry.get("updated_at", ""),
+            save_content_hash=entry.get("content_hash"),
+        )
+        self._device_sync_ledger[key] = synced_at
+        self._device_sync_hashes[key] = (client_hash, server_hash)
+        response = dict(entry)
+        response["device_syncs"] = self._device_syncs_answer(entry, self._device_syncs_for(entry), device_id)
+        return response
 
     def get_save_summary(self, rom_id: int) -> dict[str, Any]:
         self._log("get_save_summary", (rom_id,))
@@ -904,10 +982,18 @@ class FakeRommApi:
     # ------------------------------------------------------------------
 
     def set_server_save_content(self, save_id: int, content: bytes) -> None:
-        """Stage server-side bytes returned by the next ``download_save*`` call."""
+        """Stage server-side bytes returned by the next ``download_save_content`` call."""
         self._save_content[save_id] = content
 
-    def stage_device_sync(self, save_id: int, device_id: str, last_synced_at: str) -> None:
+    def stage_device_sync(
+        self,
+        save_id: int,
+        device_id: str,
+        last_synced_at: str,
+        *,
+        last_sync_hash: str | None = None,
+        last_sync_server_hash: str | None = None,
+    ) -> None:
         """Record that *device_id* last synced *save_id* at *last_synced_at*.
 
         Drives ``list_saves``' per-device ``device_syncs`` / ``is_current`` and
@@ -915,8 +1001,12 @@ class FakeRommApi:
         Model a *stale* device with a ``last_synced_at`` older than the save's
         ``updated_at``. Omitting the call leaves the device without a row, which
         ``list_saves`` answers with RomM's placeholder when that device asks.
+        The two hashes are the row's own; a row an upload or an optimistic
+        download recorded without the device's hash holds only
+        *last_sync_server_hash*.
         """
         self._device_sync_ledger[(device_id, save_id)] = last_synced_at
+        self._device_sync_hashes[(device_id, save_id)] = (last_sync_hash, last_sync_server_hash)
 
     def arm_add_save_dedup(self, save_id: int) -> None:
         """One-shot: model add_save's content-dedup early-return on the next slot POST.
@@ -980,18 +1070,29 @@ class FakeRommApi:
         self.stage_device_sync(save_id, uploaded_by, last_synced_at or updated_at)
         return dict(entry)
 
-    def _record_device_sync(self, save_id: int, device_id: str | None) -> None:
+    def _record_device_sync(
+        self,
+        save_id: int,
+        device_id: str | None,
+        client_hash: str | None = None,
+        server_hash: str | None = None,
+    ) -> None:
         """Record *device_id* as having synced *save_id* at the save's updated_at.
 
-        Mirrors the server writing a DeviceSaveSync row on confirm / optimistic
-        download so a later ``list_saves`` reports ``is_current`` for this
-        device. Falls back to the current time when the save is not tracked.
+        Mirrors the server writing a DeviceSaveSync row on an upload or an
+        optimistic download so a later ``list_saves`` reports ``is_current`` for
+        this device. Falls back to the current time when the save is not
+        tracked. The row holds *client_hash*, the hash the request named, and
+        *server_hash*, the save's own (its stored ``content_hash`` when not given).
         """
         if not device_id:
             return
         entry = self.saves.get(save_id)
         updated_at = entry.get("updated_at") if entry else None
         self._device_sync_ledger[(device_id, save_id)] = updated_at or datetime.now(UTC).isoformat()
+        if server_hash is None and entry is not None:
+            server_hash = entry.get("content_hash")
+        self._device_sync_hashes[(device_id, save_id)] = (client_hash, server_hash)
 
     def _device_syncs_for(self, save: dict[str, Any]) -> list[dict[str, Any]]:
         """Compute a save's ``device_syncs`` list from the sync ledger.

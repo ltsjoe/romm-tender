@@ -22,11 +22,14 @@ import type { BiosAnswer, CachedGameDetail } from "../api/backend";
 import { HostTransportError } from "../api/host";
 import { setStrandedAnswer } from "../test-utils/stranded-panel";
 import * as cachedStore from "../utils/cachedGameDetailStore";
-import { formatReleaseDate } from "../utils/formatters";
+import { formatReleaseDate, formatTimestamp } from "../utils/formatters";
+import { CONTENT_DIR_HINT } from "../utils/saveSyncStatement";
 import { getBiosStatusShared, _resetSharedReadsForTests } from "../api/sharedReads";
 import * as slotState from "../utils/slotState";
 import { isStopObserved } from "../utils/sessionManager";
 import { setSettingsResetState } from "../utils/settingsResetStore";
+import { lineWithText, throbberIn } from "../test-utils/throbber";
+import { findOutermostScrollParent } from "../utils/scrollHelpers";
 import { resetUpdateInstallStoreForTests, setUpdateInstallAttempt } from "../utils/updateInstallStore";
 import {
   installDomEventListenerSpy,
@@ -42,7 +45,16 @@ import {
   setServerRetryProgress,
   getServerRetryProgress,
 } from "../utils/connectionState";
-import type { MigrationStatus, RomMetadata, DownloadCompleteEvent, CoreInfo, InstalledRom, SaveStatus } from "../types";
+import type {
+  MigrationStatus,
+  RomMetadata,
+  DownloadCompleteEvent,
+  CoreInfo,
+  InstalledRom,
+  SaveStatus,
+  SaveSyncAvailability,
+  LocalSaveFiles,
+} from "../types";
 
 // Type-only imports — vi.mock(...) below replaces the runtime impl, but
 // pinning captured-props shapes to the real component keeps assertions in
@@ -110,7 +122,12 @@ vi.mock("../utils/slotState", () => ({
   applyRefreshSlotResult: vi.fn(),
 }));
 
-vi.mock("../utils/scrollHelpers", () => ({ scrollFocusedToCenter: vi.fn() }));
+vi.mock("../utils/scrollHelpers", () => ({
+  scrollFocusedToCenter: vi.fn(),
+  findOutermostScrollParent: vi.fn(() => null),
+  offsetWithinScroller: vi.fn(() => 0),
+  scrollToTop: vi.fn(),
+}));
 
 // The game page's tabs reach Steam's tabbed page through this module, a webpack
 // probe with no answer under happy-dom.
@@ -157,6 +174,7 @@ vi.mock("../utils/migrationStore", () => {
   return mod;
 });
 import * as migrationStore from "../utils/migrationStore";
+import { coreInfo as coreInfoFixture } from "../test-utils/coreFixtures";
 
 // ----- @decky/ui — global stub from test-setup.ts covers Focusable +
 // DialogButton. Pass-through is enough for this panel.
@@ -213,6 +231,7 @@ function biosNeedingDetail(overrides: Partial<CachedGameDetail> = {}): CachedGam
     found: true,
     rom_id: 60,
     platform_slug: "snes",
+    platform_fs_slug: "snes",
     save_sync_enabled: true,
     metadata: makeMetadata(),
     stale_fields: [],
@@ -324,17 +343,19 @@ describe("RomMGameInfoPanel", () => {
     vi.mocked(backend.getBiosStatus).mockResolvedValue({ bios_status_unknown: true });
     // Core info comes from the dedicated get_platform_core_info path (#923),
     // decoupled from BIOS status. Default: no cores. Tests opt into shapes.
-    vi.mocked(backend.getPlatformCoreInfo).mockResolvedValue({
-      emulator_data_available: true,
-      emulator_data_reason: null,
-      emulator_source: { kind: "retrodeck", starts_games: true },
-      platform_system: null,
-      emulators: [],
-      active_core: null,
-      active_core_label: null,
-      platform_core_label: null,
-      has_game_override: false,
-    });
+    vi.mocked(backend.getPlatformCoreInfo).mockResolvedValue(
+      coreInfoFixture({
+        emulator_data_available: true,
+        emulator_data_reason: null,
+        emulator_source: { kind: "retrodeck", starts_games: true },
+        platform_system: null,
+        emulators: [],
+        active_core: null,
+        active_core_label: null,
+        platform_core_label: null,
+        has_game_override: false,
+      }),
+    );
     vi.mocked(backend.getSaveStatus).mockResolvedValue({
       rom_id: 0,
       files: [],
@@ -351,6 +372,7 @@ describe("RomMGameInfoPanel", () => {
     vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({
       configured: false,
       active_slot: null,
+      setup_needed: true,
     });
     vi.mocked(backend.getSaveSlots).mockResolvedValue({
       success: true,
@@ -411,6 +433,13 @@ describe("RomMGameInfoPanel", () => {
       expect(container.textContent).toContain("Loading...");
       // loadData stays pending by design, but the sibling refreshMigrationState
       // effect does resolve — its store writes have to land inside act.
+      await flushAsync();
+    });
+
+    it("puts the throbber beside Loading... before loadData resolves", async () => {
+      vi.mocked(cachedStore.getCachedGameDetail).mockReturnValue(new Promise(() => {}));
+      const { container } = render(<RomMGameInfoPanel appId={testAppId} />);
+      expect(throbberIn(lineWithText(container, "Loading..."))).not.toBeNull();
       await flushAsync();
     });
 
@@ -973,7 +1002,6 @@ describe("RomMGameInfoPanel", () => {
         system: "snes",
         platform_slug: "snes",
         installed_at: "2024-01-01",
-        launchable: true,
       });
       const { container, queryByText } = render(<RomMGameInfoPanel appId={testAppId} />);
       await flushAsync();
@@ -1007,7 +1035,6 @@ describe("RomMGameInfoPanel", () => {
         system: "snes",
         platform_slug: "snes",
         installed_at: "2024-01-01",
-        launchable: true,
       });
       const { queryByText } = render(<RomMGameInfoPanel appId={testAppId} />);
       await flushAsync();
@@ -1051,7 +1078,6 @@ describe("RomMGameInfoPanel", () => {
         system: "snes",
         platform_slug: "snes",
         installed_at: "2024-01-01",
-        launchable: true,
       });
       const { queryByText } = render(<RomMGameInfoPanel appId={testAppId} />);
       await flushAsync();
@@ -1065,8 +1091,6 @@ describe("RomMGameInfoPanel", () => {
           rom_name: "Test",
           platform_name: "Super Nintendo",
           file_path: "/roms/test.sfc",
-          app_id: testAppId,
-          launch_options: "cmd",
         });
         await Promise.resolve();
         await Promise.resolve();
@@ -1076,61 +1100,6 @@ describe("RomMGameInfoPanel", () => {
       // Cache invalidated so a fast re-mount inside the 3s TTL doesn't re-serve
       // the stale installed:false.
       expect(vi.mocked(cachedStore.invalidateCachedGameDetail)).toHaveBeenCalledWith(testAppId);
-    });
-
-    it("an unlaunchable install states why the game will not start and that the files were kept (#1652)", async () => {
-      // A PS3 title downloaded as a .pkg installer. The install is real — the
-      // section still renders its filename — but the game page is the one place
-      // that explains why no launch command was written.
-      vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue({
-        found: true,
-        rom_id: 100,
-        installed: true,
-        platform_name: "PlayStation 3",
-        metadata: makeMetadata(),
-        stale_fields: [],
-      });
-      vi.mocked(backend.getInstalledRom).mockResolvedValue({
-        rom_id: 100,
-        file_name: "Puppeteer.pkg",
-        file_path: "/roms/ps3/Puppeteer/Puppeteer.pkg",
-        system: "ps3",
-        platform_slug: "ps3",
-        installed_at: "2024-01-01",
-        launchable: false,
-      });
-      const { container, queryByText } = render(<RomMGameInfoPanel appId={testAppId} />);
-      await flushAsync();
-
-      expect(queryByText("ROM File")).not.toBeNull();
-      expect(queryByText("Puppeteer.pkg")).not.toBeNull();
-      expect(container.textContent).toContain("nothing here is a format ps3 can launch");
-      expect(container.textContent).toContain("The files are on disk");
-    });
-
-    it("a launchable install shows the filename with no no-launch-target notice", async () => {
-      vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue({
-        found: true,
-        rom_id: 100,
-        installed: true,
-        platform_name: "Super Nintendo",
-        metadata: makeMetadata(),
-        stale_fields: [],
-      });
-      vi.mocked(backend.getInstalledRom).mockResolvedValue({
-        rom_id: 100,
-        file_name: "test.sfc",
-        file_path: "/roms/test.sfc",
-        system: "snes",
-        platform_slug: "snes",
-        installed_at: "2024-01-01",
-        launchable: true,
-      });
-      const { container, queryByText } = render(<RomMGameInfoPanel appId={testAppId} />);
-      await flushAsync();
-
-      expect(queryByText("test.sfc")).not.toBeNull();
-      expect(container.textContent).not.toContain("The files are on disk");
     });
 
     it("download_complete: mismatching rom_id → section stays hidden, no fetch", async () => {
@@ -1149,7 +1118,6 @@ describe("RomMGameInfoPanel", () => {
         system: "snes",
         platform_slug: "snes",
         installed_at: "2024-01-01",
-        launchable: true,
       });
       const { queryByText } = render(<RomMGameInfoPanel appId={testAppId} />);
       await flushAsync();
@@ -1160,8 +1128,6 @@ describe("RomMGameInfoPanel", () => {
           rom_name: "Other",
           platform_name: "Super Nintendo",
           file_path: "/roms/other.sfc",
-          app_id: 1,
-          launch_options: "cmd",
         });
         await Promise.resolve();
       });
@@ -1181,6 +1147,7 @@ describe("RomMGameInfoPanel", () => {
       vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({
         configured: true,
         active_slot: null,
+        setup_needed: false,
       });
       const { queryByTestId } = render(<RomMGameInfoPanel appId={testAppId} />);
       await flushAsync();
@@ -1220,6 +1187,7 @@ describe("RomMGameInfoPanel", () => {
       vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue({
         found: true,
         rom_id: romId,
+        platform_fs_slug: "snes",
         save_sync_enabled: true,
         metadata: makeMetadata(),
         stale_fields: [],
@@ -1279,9 +1247,9 @@ describe("RomMGameInfoPanel", () => {
       expect(vi.mocked(backend.getSaveStatus)).toHaveBeenCalledWith(55);
     });
 
-    it("save_sync_settings enabled=false → no fetch (early return path), saveSyncEnabled flips false", async () => {
-      // cached.save_sync_enabled=true so Saves tab is reachable, then we
-      // disable via the event and observe the SAVES tab being hidden.
+    it("save_sync_settings enabled=false → no status fetch, and SAVES stays", async () => {
+      // Save sync starts on; the event switches it off. No status is read, and
+      // SAVES stays in the tab row.
       vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue({
         found: true,
         rom_id: 55,
@@ -1302,18 +1270,17 @@ describe("RomMGameInfoPanel", () => {
         await Promise.resolve();
       });
       expect(vi.mocked(backend.getSaveStatus)).not.toHaveBeenCalled();
-      // SAVES tab now hidden in the rendered tab row.
-      expect(container.textContent).not.toContain("SAVES");
+      expect(container.textContent).toContain("SAVES");
     });
 
-    // #1748 — the tab strip asks whether save sync is still on, the pane below
-    // it only asks which tab is active. Switching the setting off under an open
-    // SAVES tab is where the two disagree.
-    it("save_sync_settings enabled=false while the SAVES tab is open → falls back to the info tab (#1748)", async () => {
+    // Switching the setting off under an open SAVES tab keeps the tab and
+    // switches its pane to this device's files (#2527).
+    it("save_sync_settings enabled=false while the SAVES tab is open → the tab stays and shows this device's files (#2527)", async () => {
       // configured=true so the open tab is SavesTab itself, not the setup wizard.
       vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({
         configured: true,
         active_slot: "main",
+        setup_needed: false,
       });
       vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue({
         found: true,
@@ -1340,17 +1307,15 @@ describe("RomMGameInfoPanel", () => {
         await Promise.resolve();
       });
 
-      // The button went with the setting; the pane must go with the button,
-      // leaving the tab every ROM has — asserted on the info tab's BODY (the
-      // RomM game name), not on its button, which is present either way.
-      expect(container.textContent).not.toContain("SAVES");
+      await flushAsync();
+
       expect(queryByTestId("saves-tab")).toBeNull();
-      expect(container.textContent).toContain("Game (USA)");
+      expect(container.querySelector('[data-testid="steam-tab-content"]')?.textContent).toContain("Save sync is off.");
+      expect(vi.mocked(backend.getLocalSaveFiles)).toHaveBeenCalledWith(55);
     });
 
     it("save_sync_settings enabled=false leaves a user standing on another tab where they are", async () => {
-      // The over-fix this invites: only the SAVES tab loses its button, so
-      // nobody else may be moved.
+      // Switching save sync off moves nobody off the tab they stand on.
       vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue(biosNeedingDetail());
       const { container } = render(<RomMGameInfoPanel appId={testAppId} />);
       await flushAsync();
@@ -1371,7 +1336,6 @@ describe("RomMGameInfoPanel", () => {
         await Promise.resolve();
       });
 
-      expect(container.textContent).not.toContain("SAVES");
       expect(container.textContent).toContain(
         "The launching emulator marks none of its BIOS files as required (1/2 RomM library files)",
       );
@@ -1384,8 +1348,9 @@ describe("RomMGameInfoPanel", () => {
       vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({
         configured: true,
         active_slot: "main",
+        setup_needed: false,
       });
-      const { container } = await mountWithRomId(55);
+      await mountWithRomId(55);
       vi.mocked(backend.getSaveStatus).mockRejectedValue(new Error("net"));
       capturedSavesTab.length = 0;
       await act(async () => {
@@ -1400,10 +1365,9 @@ describe("RomMGameInfoPanel", () => {
       // Rejection didn't crash the panel and didn't surface debugLog
       // (the inline .catch swallows).
       expect(vi.mocked(backend.debugLog)).not.toHaveBeenCalledWith(expect.stringContaining("onDataChanged error"));
-      // Fallback observable: saveSyncEnabled stays true (SAVES tab still
-      // rendered) AND saveStatus is set to the null fallback. Switch to
-      // saves tab to capture SavesTab props.
-      expect(container.textContent).toContain("SAVES");
+      // Fallback observable: saveStatus is set to the null fallback, as the
+      // SavesTab (rendered only while save sync is on) receives it. Switch to
+      // the saves tab to capture its props.
       await act(async () => {
         globalThis.dispatchEvent(new CustomEvent("romm_tab_switch", { detail: { tab: "saves" } }));
         await Promise.resolve();
@@ -1419,6 +1383,7 @@ describe("RomMGameInfoPanel", () => {
       vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({
         configured: true,
         active_slot: "main",
+        setup_needed: false,
       });
       await mountWithRomId(33);
       vi.mocked(backend.getSaveStatus).mockClear();
@@ -1482,7 +1447,11 @@ describe("RomMGameInfoPanel", () => {
     });
 
     it("save_sync: prune-active status preserves the previously displayed save state", async () => {
-      vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({ configured: true, active_slot: "main" });
+      vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({
+        configured: true,
+        active_slot: "main",
+        setup_needed: false,
+      });
       await mountWithRomId(33);
       const knownStatus = {
         rom_id: 33,
@@ -1642,12 +1611,8 @@ describe("RomMGameInfoPanel", () => {
       expect(container.textContent).not.toContain("Checking…");
     });
 
-    it("bios: answers for the game's own core, not the platform default (#1718)", async () => {
-      // The game's core needs firmware the platform's default core does not. The
-      // rom-keyed read is the one that knows about the per-game pin, so its
-      // answer is the one on the page; the platform-keyed check is not asked.
+    it("bios: shows the rom-keyed answer, which knows the per-game pin (#1718)", async () => {
       vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue(biosNeedingDetail());
-      vi.mocked(backend.checkPlatformBios).mockResolvedValue({ needs_bios: false });
       vi.mocked(backend.getBiosStatus).mockImplementation((romId: number) =>
         Promise.resolve(
           romId === 60
@@ -1680,7 +1645,6 @@ describe("RomMGameInfoPanel", () => {
       });
       await flushAsync();
 
-      expect(vi.mocked(backend.checkPlatformBios)).not.toHaveBeenCalled();
       expect(container.textContent).toContain("3/4");
     });
 
@@ -1736,7 +1700,9 @@ describe("RomMGameInfoPanel", () => {
     });
 
     it("bios: replaces a row's file for this panel's own platform", async () => {
-      vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue(biosNeedingDetail({ platform_slug: "psx" }));
+      vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue(
+        biosNeedingDetail({ platform_slug: "psx", platform_fs_slug: "psx" }),
+      );
       vi.mocked(backend.getBiosStatus).mockResolvedValue({
         bios_status: {
           platform_slug: "psx",
@@ -1798,7 +1764,7 @@ describe("RomMGameInfoPanel", () => {
       });
       await flushAsync();
 
-      expect(vi.mocked(backend.replaceBiosFile)).toHaveBeenCalledWith("psx", "/bios/scph5501.bin", 60);
+      expect(vi.mocked(backend.replaceBiosFile)).toHaveBeenCalledWith("psx", "psx", "/bios/scph5501.bin", 60);
     });
 
     it("bios: reads the tab's BIOS answer once after a press", async () => {
@@ -2275,29 +2241,30 @@ describe("RomMGameInfoPanel", () => {
         stale_fields: [],
       };
       vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue(detail);
-      vi.mocked(backend.getPlatformCoreInfo).mockResolvedValue({
-        active_core: "initial_core.so",
-        active_core_label: "INITIAL_CORE",
-        platform_core_label: null,
-        has_game_override: false,
-        emulator_data_available: true,
-        emulator_data_reason: null,
-        emulator_source: { kind: "retrodeck", starts_games: true },
-        platform_system: null,
-        emulators: [
-          {
-            label: "INITIAL_CORE",
-            labels: ["INITIAL_CORE"],
-            name: "INITIAL_CORE",
-            kind: "libretro",
-            core_so: "initial_core.so",
-            emulator: "initial_core.so",
-            is_default: true,
-            bakeable: true,
-            reason: null,
-          },
-        ],
-      });
+      vi.mocked(backend.getPlatformCoreInfo).mockResolvedValue(
+        coreInfoFixture({
+          active_core: "initial_core.so",
+          active_core_label: "INITIAL_CORE",
+          platform_core_label: null,
+          has_game_override: false,
+          emulator_data_available: true,
+          emulator_data_reason: null,
+          emulator_source: { kind: "retrodeck", starts_games: true },
+          platform_system: null,
+          emulators: [
+            {
+              label: "INITIAL_CORE",
+              declared_index: null,
+              chosen_in_frontend: false,
+              kind: "core",
+              core_so: "initial_core.so",
+              emulator: "initial_core.so",
+              is_default: true,
+              reason: null,
+            },
+          ],
+        }),
+      );
       render(<RomMGameInfoPanel appId={testAppId} />);
       await flushAsync();
       await act(async () => {
@@ -2307,17 +2274,19 @@ describe("RomMGameInfoPanel", () => {
       vi.mocked(backend.getPlatformCoreInfo).mockClear();
       vi.mocked(backend.getSaveStatus).mockClear();
       vi.mocked(cachedStore.invalidateCachedGameDetail).mockClear();
-      vi.mocked(backend.getPlatformCoreInfo).mockResolvedValue({
-        active_core: null,
-        active_core_label: null,
-        platform_core_label: null,
-        has_game_override: false,
-        emulator_data_available: false,
-        emulator_data_reason: "switched_off",
-        emulator_source: null,
-        platform_system: null,
-        emulators: [],
-      });
+      vi.mocked(backend.getPlatformCoreInfo).mockResolvedValue(
+        coreInfoFixture({
+          active_core: null,
+          active_core_label: null,
+          platform_core_label: null,
+          has_game_override: false,
+          emulator_data_available: false,
+          emulator_data_reason: "switched_off",
+          emulator_source: null,
+          platform_system: null,
+          emulators: [],
+        }),
+      );
 
       await act(async () => {
         globalThis.dispatchEvent(new CustomEvent("romm_data_changed", { detail: { type: "emulator_sources" } }));
@@ -2367,6 +2336,7 @@ describe("RomMGameInfoPanel", () => {
       vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue({
         found: true,
         rom_id: 60,
+        platform_fs_slug: "snes",
         rom_file: "mario.sfc",
         save_sync_enabled: true,
         metadata: makeMetadata(),
@@ -2381,6 +2351,7 @@ describe("RomMGameInfoPanel", () => {
       vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue({
         found: true,
         rom_id: 60,
+        platform_fs_slug: "snes",
         rom_file: "mario.sfc",
         bios_status: {
           platform_slug: "snes",
@@ -2395,33 +2366,34 @@ describe("RomMGameInfoPanel", () => {
       });
       // Core data comes from the dedicated path (#923), keyed on rom_id so the
       // active core reflects the per-game DB override (epic #945).
-      vi.mocked(backend.getPlatformCoreInfo).mockResolvedValue({
-        active_core: "from_core_changed.so",
-        active_core_label: "FROM_CORE_CHANGED",
-        platform_core_label: null,
-        has_game_override: false,
-        emulator_data_available: true,
-        emulator_data_reason: null,
-        emulator_source: { kind: "retrodeck", starts_games: true },
-        platform_system: null,
-        emulators: [
-          {
-            label: "FROM_CORE_CHANGED",
-            labels: ["FROM_CORE_CHANGED"],
-            name: "FROM_CORE_CHANGED",
-            kind: "libretro",
-            core_so: "from_core_changed.so",
-            emulator: "from_core_changed.so",
-            is_default: true,
-            bakeable: true,
-            reason: null,
-          },
-        ],
-      });
+      vi.mocked(backend.getPlatformCoreInfo).mockResolvedValue(
+        coreInfoFixture({
+          active_core: "from_core_changed.so",
+          active_core_label: "FROM_CORE_CHANGED",
+          platform_core_label: null,
+          has_game_override: false,
+          emulator_data_available: true,
+          emulator_data_reason: null,
+          emulator_source: { kind: "retrodeck", starts_games: true },
+          platform_system: null,
+          emulators: [
+            {
+              label: "FROM_CORE_CHANGED",
+              declared_index: null,
+              chosen_in_frontend: false,
+              kind: "core",
+              core_so: "from_core_changed.so",
+              emulator: "from_core_changed.so",
+              is_default: true,
+              reason: null,
+            },
+          ],
+        }),
+      );
       await act(async () => {
         globalThis.dispatchEvent(
           new CustomEvent("romm_data_changed", {
-            detail: { type: "core_changed", platform_slug: "snes" },
+            detail: { type: "core_changed", platform_fs_slug: "snes" },
           }),
         );
         await Promise.resolve();
@@ -2452,7 +2424,7 @@ describe("RomMGameInfoPanel", () => {
       await act(async () => {
         globalThis.dispatchEvent(
           new CustomEvent("romm_data_changed", {
-            detail: { type: "core_changed", platform_slug: "snes" },
+            detail: { type: "core_changed", platform_fs_slug: "snes" },
           }),
         );
         await Promise.resolve();
@@ -2475,7 +2447,7 @@ describe("RomMGameInfoPanel", () => {
       await act(async () => {
         globalThis.dispatchEvent(
           new CustomEvent("romm_data_changed", {
-            detail: { type: "core_changed", platform_slug: "snes" },
+            detail: { type: "core_changed", platform_fs_slug: "snes" },
           }),
         );
         await Promise.resolve();
@@ -2507,29 +2479,30 @@ describe("RomMGameInfoPanel", () => {
         stale_fields: [],
       });
       // Initial core label from the dedicated path (loadData background fetch).
-      vi.mocked(backend.getPlatformCoreInfo).mockResolvedValue({
-        active_core: "initial_core.so",
-        active_core_label: "INITIAL_CORE",
-        platform_core_label: null,
-        has_game_override: false,
-        emulator_data_available: true,
-        emulator_data_reason: null,
-        emulator_source: { kind: "retrodeck", starts_games: true },
-        platform_system: null,
-        emulators: [
-          {
-            label: "INITIAL_CORE",
-            labels: ["INITIAL_CORE"],
-            name: "INITIAL_CORE",
-            kind: "libretro",
-            core_so: "initial_core.so",
-            emulator: "initial_core.so",
-            is_default: true,
-            bakeable: true,
-            reason: null,
-          },
-        ],
-      });
+      vi.mocked(backend.getPlatformCoreInfo).mockResolvedValue(
+        coreInfoFixture({
+          active_core: "initial_core.so",
+          active_core_label: "INITIAL_CORE",
+          platform_core_label: null,
+          has_game_override: false,
+          emulator_data_available: true,
+          emulator_data_reason: null,
+          emulator_source: { kind: "retrodeck", starts_games: true },
+          platform_system: null,
+          emulators: [
+            {
+              label: "INITIAL_CORE",
+              declared_index: null,
+              chosen_in_frontend: false,
+              kind: "core",
+              core_so: "initial_core.so",
+              emulator: "initial_core.so",
+              is_default: true,
+              reason: null,
+            },
+          ],
+        }),
+      );
       const view = render(<RomMGameInfoPanel appId={testAppId} />);
       await flushAsync();
       // Second resolve: found=false. The handler's early-return means
@@ -2540,7 +2513,7 @@ describe("RomMGameInfoPanel", () => {
       await act(async () => {
         globalThis.dispatchEvent(
           new CustomEvent("romm_data_changed", {
-            detail: { type: "core_changed", platform_slug: "snes" },
+            detail: { type: "core_changed", platform_fs_slug: "snes" },
           }),
         );
         await Promise.resolve();
@@ -2644,7 +2617,7 @@ describe("RomMGameInfoPanel", () => {
       await act(async () => {
         globalThis.dispatchEvent(
           new CustomEvent("romm_data_changed", {
-            detail: { type: "core_changed", platform_slug: "snes" },
+            detail: { type: "core_changed", platform_fs_slug: "snes" },
           }),
         );
         await Promise.resolve();
@@ -2746,7 +2719,7 @@ describe("RomMGameInfoPanel", () => {
       expect(getByText("BIOS", { selector: '[role="tab"]' })).not.toBeNull();
     });
 
-    it("SAVES tab visible only when save_sync_enabled=true", async () => {
+    it("SAVES tab visible with save_sync_enabled=false too", async () => {
       vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue({
         found: true,
         rom_id: 1,
@@ -2756,7 +2729,7 @@ describe("RomMGameInfoPanel", () => {
       });
       const { container } = render(<RomMGameInfoPanel appId={testAppId} />);
       await flushAsync();
-      expect(container.textContent).not.toContain("SAVES");
+      expect(container.querySelector('[data-testid="tab-saves"]')).not.toBeNull();
     });
 
     it("achievements tab activation triggers lazy-load (getAchievements + getAchievementProgress)", async () => {
@@ -3130,6 +3103,7 @@ describe("RomMGameInfoPanel", () => {
       vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({
         configured: true,
         active_slot: "main",
+        setup_needed: false,
       });
       render(<RomMGameInfoPanel appId={testAppId} />);
       await flushAsync();
@@ -3168,6 +3142,7 @@ describe("RomMGameInfoPanel", () => {
       vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({
         configured: true,
         active_slot: "main",
+        setup_needed: false,
       });
       setRommConnectionState("offline");
       const { queryByTestId } = render(<RomMGameInfoPanel appId={testAppId} />);
@@ -3209,6 +3184,7 @@ describe("RomMGameInfoPanel", () => {
       vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({
         configured: true,
         active_slot: "main",
+        setup_needed: false,
       });
       setRommConnectionState("offline");
       render(<RomMGameInfoPanel appId={testAppId} />);
@@ -3242,7 +3218,11 @@ describe("RomMGameInfoPanel", () => {
         metadata: makeMetadata(),
         stale_fields: [],
       });
-      vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({ configured: true, active_slot: "main" });
+      vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({
+        configured: true,
+        active_slot: "main",
+        setup_needed: false,
+      });
       render(<RomMGameInfoPanel appId={testAppId} />);
       await flushAsync();
       capturedSavesTab.length = 0;
@@ -3294,7 +3274,11 @@ describe("RomMGameInfoPanel", () => {
         metadata: makeMetadata(),
         stale_fields: [],
       });
-      vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({ configured: true, active_slot: "main" });
+      vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({
+        configured: true,
+        active_slot: "main",
+        setup_needed: false,
+      });
       setServerRetryProgress(null);
       render(<RomMGameInfoPanel appId={testAppId} />);
       await flushAsync();
@@ -3370,7 +3354,11 @@ describe("RomMGameInfoPanel", () => {
         metadata: makeMetadata(),
         stale_fields: [],
       });
-      vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({ configured: true, active_slot: "main" });
+      vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({
+        configured: true,
+        active_slot: "main",
+        setup_needed: false,
+      });
       render(<RomMGameInfoPanel appId={testAppId} />);
       await flushAsync();
 
@@ -3424,7 +3412,11 @@ describe("RomMGameInfoPanel", () => {
         metadata: makeMetadata(),
         stale_fields: [],
       });
-      vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({ configured: true, active_slot: "main" });
+      vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({
+        configured: true,
+        active_slot: "main",
+        setup_needed: false,
+      });
       vi.mocked(backend.getSaveSlots).mockResolvedValue(slotsResult);
       render(<RomMGameInfoPanel appId={testAppId} />);
       await flushAsync();
@@ -3467,6 +3459,7 @@ describe("RomMGameInfoPanel", () => {
       vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({
         configured: false,
         active_slot: null,
+        setup_needed: true,
       });
       const { queryByTestId } = render(<RomMGameInfoPanel appId={testAppId} />);
       await flushAsync();
@@ -3489,6 +3482,7 @@ describe("RomMGameInfoPanel", () => {
       vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({
         configured: true,
         active_slot: "main",
+        setup_needed: false,
       });
       const { queryByTestId } = render(<RomMGameInfoPanel appId={testAppId} />);
       await flushAsync();
@@ -3512,6 +3506,7 @@ describe("RomMGameInfoPanel", () => {
       vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({
         configured: true,
         active_slot: "main",
+        setup_needed: false,
       });
       render(<RomMGameInfoPanel appId={testAppId} />);
       await flushAsync();
@@ -3566,6 +3561,7 @@ describe("RomMGameInfoPanel", () => {
       vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({
         configured: false,
         active_slot: null,
+        setup_needed: true,
       });
       const { queryByTestId } = render(<RomMGameInfoPanel appId={testAppId} />);
       await flushAsync();
@@ -3581,6 +3577,7 @@ describe("RomMGameInfoPanel", () => {
       vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({
         configured: true,
         active_slot: "default",
+        setup_needed: false,
       });
       const listener = vi.fn();
       globalThis.addEventListener("romm_data_changed", listener);
@@ -3641,29 +3638,30 @@ describe("RomMGameInfoPanel", () => {
         stale_fields: [],
       });
       // Core info from the dedicated path.
-      vi.mocked(backend.getPlatformCoreInfo).mockResolvedValue({
-        active_core: "snes9x_libretro.so",
-        active_core_label: "Snes9x",
-        platform_core_label: null,
-        has_game_override: false,
-        emulator_data_available: true,
-        emulator_data_reason: null,
-        emulator_source: { kind: "retrodeck", starts_games: true },
-        platform_system: null,
-        emulators: [
-          {
-            label: "Snes9x",
-            labels: ["Snes9x"],
-            name: "Snes9x",
-            kind: "libretro",
-            core_so: "snes9x_libretro",
-            emulator: "snes9x_libretro.so",
-            is_default: true,
-            bakeable: true,
-            reason: null,
-          },
-        ],
-      });
+      vi.mocked(backend.getPlatformCoreInfo).mockResolvedValue(
+        coreInfoFixture({
+          active_core: "snes9x_libretro.so",
+          active_core_label: "Snes9x",
+          platform_core_label: null,
+          has_game_override: false,
+          emulator_data_available: true,
+          emulator_data_reason: null,
+          emulator_source: { kind: "retrodeck", starts_games: true },
+          platform_system: null,
+          emulators: [
+            {
+              label: "Snes9x",
+              declared_index: null,
+              chosen_in_frontend: false,
+              kind: "core",
+              core_so: "snes9x_libretro",
+              emulator: "snes9x_libretro.so",
+              is_default: true,
+              reason: null,
+            },
+          ],
+        }),
+      );
       const { container } = render(<RomMGameInfoPanel appId={testAppId} />);
       await flushAsync();
       await act(async () => {
@@ -4152,17 +4150,19 @@ describe("RomMGameInfoPanel", () => {
         metadata: makeMetadata(),
         stale_fields: [],
       });
-      vi.mocked(backend.getPlatformCoreInfo).mockResolvedValue({
-        emulator_data_available: false,
-        emulator_data_reason: "sealed",
-        emulator_source: { kind: "emudeck", starts_games: false },
-        platform_system: null,
-        emulators: [],
-        active_core: null,
-        active_core_label: null,
-        platform_core_label: null,
-        has_game_override: false,
-      });
+      vi.mocked(backend.getPlatformCoreInfo).mockResolvedValue(
+        coreInfoFixture({
+          emulator_data_available: false,
+          emulator_data_reason: "sealed",
+          emulator_source: { kind: "emudeck", starts_games: false },
+          platform_system: null,
+          emulators: [],
+          active_core: null,
+          active_core_label: null,
+          platform_core_label: null,
+          has_game_override: false,
+        }),
+      );
       const { container } = render(<RomMGameInfoPanel appId={testAppId} />);
       await flushAsync();
       await act(async () => {
@@ -4177,7 +4177,7 @@ describe("RomMGameInfoPanel", () => {
   });
 
   describe("biosStatusFromCache + saveStatusFromCache (cache-first rendering)", () => {
-    it("biosStatusFromCache(null) yields no biosStatus → the BIOS tab shows Steam's spinner and Checking…", async () => {
+    it("biosStatusFromCache(null) yields no biosStatus → the BIOS tab shows the throbber and Checking…", async () => {
       vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue({
         found: true,
         rom_id: 1,
@@ -4301,6 +4301,7 @@ describe("RomMGameInfoPanel", () => {
       found: true,
       rom_id: 60,
       platform_slug: "snes",
+      platform_fs_slug: "snes",
       metadata: makeMetadata(),
       stale_fields: ["bios"],
       ...overrides,
@@ -4456,7 +4457,7 @@ describe("RomMGameInfoPanel", () => {
       vi.mocked(backend.getBiosStatus).mockResolvedValue(biosAnswer(3));
       await act(async () => {
         globalThis.dispatchEvent(
-          new CustomEvent("romm_data_changed", { detail: { type: "core_changed", platform_slug: "snes" } }),
+          new CustomEvent("romm_data_changed", { detail: { type: "core_changed", platform_fs_slug: "snes" } }),
         );
       });
       await flushAsync();
@@ -4585,7 +4586,7 @@ describe("RomMGameInfoPanel", () => {
       vi.mocked(cachedStore.getCachedGameDetail).mockImplementationOnce(() => coreChangeDetail.promise);
       await act(async () => {
         globalThis.dispatchEvent(
-          new CustomEvent("romm_data_changed", { detail: { type: "core_changed", platform_slug: "snes" } }),
+          new CustomEvent("romm_data_changed", { detail: { type: "core_changed", platform_fs_slug: "snes" } }),
         );
       });
 
@@ -4911,6 +4912,7 @@ describe("RomMGameInfoPanel", () => {
       vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({
         configured: true,
         active_slot: "main",
+        setup_needed: false,
       });
       render(<RomMGameInfoPanel appId={testAppId} />);
       await flushAsync();
@@ -4967,6 +4969,7 @@ describe("RomMGameInfoPanel", () => {
       vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({
         configured: true,
         active_slot: "main",
+        setup_needed: false,
       });
       render(<RomMGameInfoPanel appId={testAppId} />);
       await flushAsync();
@@ -5031,6 +5034,7 @@ describe("RomMGameInfoPanel", () => {
       vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({
         configured: true,
         active_slot: "main",
+        setup_needed: false,
       });
       render(<RomMGameInfoPanel appId={testAppId} />);
       await flushAsync();
@@ -5111,18 +5115,17 @@ describe("RomMGameInfoPanel", () => {
       expect(vi.mocked(backend.getAchievementProgress)).toHaveBeenCalledWith(2);
     });
 
-    // #1742 — the ROM File row and the launch-target note under it are decided
-    // by the installed-rom record, which describes ONE version. The switch
+    // #1742 — the ROM File row is decided by the installed-rom record, which
+    // describes ONE version. The switch
     // writes `installed` from the fresh detail, so the record has to follow it.
     describe("ROM File row across a version switch (#1742)", () => {
-      const installedRomFor = (romId: number, fileName: string, launchable = true): InstalledRom => ({
+      const installedRomFor = (romId: number, fileName: string): InstalledRom => ({
         rom_id: romId,
         file_name: fileName,
         file_path: `/roms/snes/${fileName}`,
         system: "snes",
         platform_slug: "snes",
         installed_at: "2026-01-01",
-        launchable,
       });
 
       const detailFor = (romId: number, installed: boolean): CachedGameDetail => ({
@@ -5161,25 +5164,6 @@ describe("RomMGameInfoPanel", () => {
         expect(vi.mocked(backend.getInstalledRom)).toHaveBeenCalledWith(2);
         expect(container.textContent).toContain("ROM File");
         expect(container.textContent).toContain("Game (Japan).sfc");
-      });
-
-      it("decides the launch-target note from the switched-to version's record", async () => {
-        // The version left behind launches; the one switched to is a sealed
-        // package that does not. The previous version's record would withhold
-        // the note that says so.
-        vi.mocked(backend.getInstalledRom).mockImplementation((romId: number) =>
-          Promise.resolve(
-            romId === 1 ? installedRomFor(1, "Game (USA).sfc") : installedRomFor(2, "Game (Japan).pkg", false),
-          ),
-        );
-        vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue(detailFor(1, true));
-        const { container } = render(<RomMGameInfoPanel appId={testAppId} />);
-        await flushAsync();
-        expect(container.textContent).not.toContain("nothing here is a format");
-
-        await switchToRom2(true);
-
-        expect(container.textContent).toContain("nothing here is a format snes can launch");
       });
 
       it("issues no installed-rom read when the switched-to version is not installed", async () => {
@@ -5245,6 +5229,7 @@ describe("RomMGameInfoPanel", () => {
         vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({
           configured: true,
           active_slot: "main",
+          setup_needed: false,
         });
         vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue({ ...detailFor(1, true), ...overrides });
         const view = render(<RomMGameInfoPanel appId={testAppId} />);
@@ -5269,39 +5254,24 @@ describe("RomMGameInfoPanel", () => {
         await flushAsync();
       };
 
-      it("leaves the SAVES tab for the info tab when the switched-to detail says save sync is off", async () => {
+      it("stays on the SAVES tab when the switched-to detail says save sync is off, listing the new version's files", async () => {
+        vi.mocked(backend.getLocalSaveFiles).mockResolvedValue({
+          available: true,
+          installed: true,
+          files: [
+            { filename: "Japan.srm", directory: "/saves/snes", size: 8192, modified_at: "2026-01-02T00:00:00+00:00" },
+          ],
+        });
         const { container, queryByTestId } = await mountOnSavesTab();
 
         await switchToRom2();
 
-        // Asserted on the info tab's BODY (the new version's RomM name), not on
-        // its button, which is present either way.
-        expect(container.textContent).not.toContain("SAVES");
         expect(queryByTestId("saves-tab")).toBeNull();
-        expect(container.textContent).toContain("Game (Japan)");
-      });
-
-      it("lands on the info tab when the switch takes SAVES away, with BIOS still in the bar", async () => {
-        // SAVES loses its button while BIOS keeps its own, which no switch takes
-        // away. The user is on SAVES, so that is the dead end that has to be
-        // caught.
-        const { container, getByText, queryByTestId } = await mountOnSavesTab({
-          bios_status: {
-            platform_slug: "snes",
-            server_count: 2,
-            local_count: 1,
-            ratio_server_count: 2,
-            ratio_local_count: 1,
-            all_downloaded: false,
-          },
-          bios_level: "partial",
-        });
-
-        await switchToRom2();
-
-        expect(getByText("BIOS", { selector: '[role="tab"]' })).not.toBeNull();
-        expect(queryByTestId("saves-tab")).toBeNull();
-        expect(container.textContent).toContain("Game (Japan)");
+        expect(container.querySelector('[data-testid="steam-tab-content"]')?.textContent).toContain(
+          "Save sync is off.",
+        );
+        expect(vi.mocked(backend.getLocalSaveFiles)).toHaveBeenCalledWith(2);
+        expect(container.querySelector('[data-testid="steam-tab-content"]')?.textContent).toContain("Japan.srm");
       });
     });
 
@@ -5310,29 +5280,29 @@ describe("RomMGameInfoPanel", () => {
     // shown against must follow the new active version.
     describe("BIOS tab across a version switch (#1681)", () => {
       /** A `get_platform_core_info` answer whose launching emulator is `label`. */
-      const coreInfoFor = (label: string, coreSo: string): CoreInfo => ({
-        active_core: coreSo,
-        active_core_label: label,
-        platform_core_label: null,
-        has_game_override: false,
-        emulator_data_available: true,
-        emulator_data_reason: null,
-        emulator_source: { kind: "retrodeck", starts_games: true },
-        platform_system: null,
-        emulators: [
-          {
-            label,
-            labels: [label],
-            name: label,
-            kind: "libretro",
-            core_so: coreSo,
-            emulator: `${coreSo}.so`,
-            is_default: true,
-            bakeable: true,
-            reason: null,
-          },
-        ],
-      });
+      const coreInfoFor = (label: string, coreSo: string): CoreInfo =>
+        coreInfoFixture({
+          active_core: coreSo,
+          active_core_label: label,
+          platform_core_label: null,
+          has_game_override: false,
+          emulator_data_available: true,
+          emulator_data_reason: null,
+          emulator_source: { kind: "retrodeck", starts_games: true },
+          platform_system: null,
+          emulators: [
+            {
+              label,
+              declared_index: null,
+              chosen_in_frontend: false,
+              kind: "core",
+              core_so: coreSo,
+              emulator: `${coreSo}.so`,
+              is_default: true,
+              reason: null,
+            },
+          ],
+        });
 
       /** A cached detail whose core needs BIOS, `localCount` of 3 files present. */
       const detailNeedingBios = (romId: number, localCount: number) => ({
@@ -5611,7 +5581,6 @@ describe("RomMGameInfoPanel", () => {
           system: "snes",
           platform_slug: "snes",
           installed_at: "2026-01-01",
-          launchable: true,
         });
         vi.mocked(backend.getInstalledRom).mockImplementation(installedRom.impl);
         vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue(detailFor(1, { installed: true }));
@@ -5628,7 +5597,6 @@ describe("RomMGameInfoPanel", () => {
             system: "snes",
             platform_slug: "snes",
             installed_at: "2026-01-01",
-            launchable: true,
           });
         });
         await flushAsync();
@@ -5764,9 +5732,10 @@ describe("RomMGameInfoPanel", () => {
         // slotConfirmed is the SlotSetupWizard-vs-SavesTab gate: a stale
         // "configured" answer replaces the new version's unconfigured wizard
         // with a saves tab it has no slots for.
-        const tracking = holdReadFor<{ configured: boolean; active_slot: string | null }>(1, {
+        const tracking = holdReadFor<{ configured: boolean; active_slot: string | null; setup_needed: boolean }>(1, {
           configured: false,
           active_slot: null,
+          setup_needed: true,
         });
         vi.mocked(backend.isSaveTrackingConfigured).mockImplementation(tracking.impl);
         vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue(detailFor(1, { save_sync_enabled: true }));
@@ -5778,7 +5747,7 @@ describe("RomMGameInfoPanel", () => {
         expect(queryByTestId("slot-setup-wizard")).not.toBeNull();
 
         await act(async () => {
-          tracking.release({ configured: true, active_slot: "main" });
+          tracking.release({ configured: true, active_slot: "main", setup_needed: false });
         });
         await flushAsync();
 
@@ -5795,7 +5764,11 @@ describe("RomMGameInfoPanel", () => {
         vi.mocked(slotState.applyRefreshSlotResult).mockImplementation(realSlotState.applyRefreshSlotResult);
         const slots = holdReadFor<backend.SaveSlotsResult>(1, { success: true, slots: [], active_slot: "japan" });
         vi.mocked(backend.getSaveSlots).mockImplementation(slots.impl);
-        vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({ configured: true, active_slot: "main" });
+        vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({
+          configured: true,
+          active_slot: "main",
+          setup_needed: false,
+        });
         vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue(detailFor(1, { save_sync_enabled: true }));
         render(<RomMGameInfoPanel appId={testAppId} />);
         await flushAsync();
@@ -5816,12 +5789,17 @@ describe("RomMGameInfoPanel", () => {
       it("does not fold a save-sync-settings read issued for the previous version", async () => {
         const saveStatus = holdReadFor<backend.SaveStatusResult>(1, emptySaveStatus(2));
         vi.mocked(backend.getSaveStatus).mockImplementation(saveStatus.impl);
+        vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({
+          configured: true,
+          active_slot: "main",
+          setup_needed: false,
+        });
         vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue(detailFor(1, { save_sync_enabled: false }));
         const { container } = render(<RomMGameInfoPanel appId={testAppId} />);
         await flushAsync();
 
         // Save sync is switched on globally while rom 1 is showing — the handler
-        // reads rom 1's status to decide what the SAVES tab shows.
+        // reads rom 1's status for the SAVES tab.
         await act(async () => {
           globalThis.dispatchEvent(
             new CustomEvent("romm_data_changed", {
@@ -5829,22 +5807,31 @@ describe("RomMGameInfoPanel", () => {
             }),
           );
         });
-        await switchToRom2({ save_sync_enabled: false });
+        // The switch reads no status for rom 2, and takes no status ticket: only
+        // the binding stands between rom 1's late answer and rom 2's slots.
+        await switchToRom2({ save_sync_enabled: true });
 
         await act(async () => {
           saveStatus.release(emptySaveStatus(1));
         });
         await flushAsync();
+        await act(async () => {
+          globalThis.dispatchEvent(new CustomEvent("romm_tab_switch", { detail: { tab: "saves" } }));
+        });
+        await flushAsync();
 
-        // The switched-to version has save sync off, so its tab row carries no
-        // SAVES tab — the refused write is what keeps it that way.
-        expect(container.textContent).not.toContain("SAVES");
+        expect(container.querySelector('[data-testid="saves-tab"]')).not.toBeNull();
+        expect(capturedSavesTab.some((props) => props.saveStatus?.rom_id === 1)).toBe(false);
       });
 
       it("does not fold a save-sync read issued for the previous version", async () => {
         const saveStatus = holdReadFor<backend.SaveStatusResult>(1, emptySaveStatus(2));
         vi.mocked(backend.getSaveStatus).mockImplementation(saveStatus.impl);
-        vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({ configured: true, active_slot: "main" });
+        vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({
+          configured: true,
+          active_slot: "main",
+          setup_needed: false,
+        });
         vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue(detailFor(1, { save_sync_enabled: true }));
         render(<RomMGameInfoPanel appId={testAppId} />);
         await flushAsync();
@@ -5922,7 +5909,11 @@ describe("RomMGameInfoPanel", () => {
         // The tab gets no React key, so it survives the version switch holding
         // the callback it was rendered with — which still answers for the
         // previous version's rom (#1754).
-        vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({ configured: true, active_slot: "main" });
+        vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({
+          configured: true,
+          active_slot: "main",
+          setup_needed: false,
+        });
         vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue(detailFor(1, { save_sync_enabled: true }));
         render(<RomMGameInfoPanel appId={testAppId} />);
         await flushAsync();
@@ -5953,7 +5944,11 @@ describe("RomMGameInfoPanel", () => {
         // previous version's `isSaveTrackingConfigured` READ open; this one lets
         // the read answer normally and fires the wizard callback instead, which
         // is the write that reaches `slotConfirmed` without going near a fence.
-        vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({ configured: false, active_slot: null });
+        vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({
+          configured: false,
+          active_slot: null,
+          setup_needed: true,
+        });
         vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue(detailFor(1, { save_sync_enabled: true }));
         const { queryByTestId } = render(<RomMGameInfoPanel appId={testAppId} />);
         await flushAsync();
@@ -5998,6 +5993,7 @@ describe("RomMGameInfoPanel", () => {
       rom_id: romId,
       rom_name: romName,
       platform_slug: "snes",
+      platform_fs_slug: "snes",
       metadata: makeMetadata(),
       stale_fields: [],
       ...overrides,
@@ -6116,7 +6112,7 @@ describe("RomMGameInfoPanel", () => {
       await flushAsync();
 
       vi.mocked(backend.getBiosStatus).mockResolvedValue(biosStatusFor(3));
-      await dispatchDataChanged({ type: "core_changed", platform_slug: "snes" });
+      await dispatchDataChanged({ type: "core_changed", platform_fs_slug: "snes" });
       await flushAsync();
       await openBiosTab();
       expect(container.textContent).toContain(
@@ -6181,7 +6177,7 @@ describe("RomMGameInfoPanel", () => {
       vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue(
         detailFor(1, "Game", { ...biosStatusFor(3), stale_fields: [] }),
       );
-      await dispatchDataChanged({ type: "core_changed", platform_slug: "snes" });
+      await dispatchDataChanged({ type: "core_changed", platform_fs_slug: "snes" });
       await flushAsync();
       await openBiosTab();
       expect(container.textContent).toContain(
@@ -6205,7 +6201,11 @@ describe("RomMGameInfoPanel", () => {
 
     it("keeps the newest save-status answer when an earlier read lands last", async () => {
       vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue(detailFor(1, "Game", { save_sync_enabled: true }));
-      vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({ configured: true, active_slot: "main" });
+      vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({
+        configured: true,
+        active_slot: "main",
+        setup_needed: false,
+      });
       render(<RomMGameInfoPanel appId={testAppId} />);
       await flushAsync();
       await openSavesTab();
@@ -6228,27 +6228,15 @@ describe("RomMGameInfoPanel", () => {
       expect(capturedSavesTab.some((props) => props.saveStatus?.files[0]?.filename === "FIRST.srm")).toBe(false);
     });
 
-    it("does not let a status read issued before save sync was switched off put the tab back", async () => {
-      vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue(detailFor(1, "Game", { save_sync_enabled: false }));
-      const { container } = render(<RomMGameInfoPanel appId={testAppId} />);
-      await flushAsync();
-
-      const enableRead = heldRead<backend.SaveStatusResult>();
-      vi.mocked(backend.getSaveStatus).mockImplementationOnce(() => enableRead.promise);
-      await dispatchDataChanged({ type: "save_sync_settings", save_sync_enabled: true });
-      await dispatchDataChanged({ type: "save_sync_settings", save_sync_enabled: false });
-
-      await act(async () => {
-        enableRead.release(statusWithFile(1, "ANY.srm"));
-      });
-      await flushAsync();
-
-      expect(container.textContent).not.toContain("SAVES");
-    });
-
-    it("shows the SAVES tab after save sync is switched on even when the status read is overtaken", async () => {
+    it("shows the slots pane after save sync is switched on even when the status read is overtaken", async () => {
       // The fence orders the status ANSWER. The setting is not an answer, and
-      // nothing re-issues it — swallowing it here hides the tab until remount.
+      // nothing re-issues it — swallowing it here leaves the SAVES tab on this
+      // device's files until remount.
+      vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({
+        configured: true,
+        active_slot: "main",
+        setup_needed: false,
+      });
       vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue(detailFor(1, "Game", { save_sync_enabled: false }));
       const { container } = render(<RomMGameInfoPanel appId={testAppId} />);
       await flushAsync();
@@ -6265,8 +6253,13 @@ describe("RomMGameInfoPanel", () => {
         enableRead.release(statusWithFile(1, "OVERTAKEN.srm"));
       });
       await flushAsync();
+      await act(async () => {
+        globalThis.dispatchEvent(new CustomEvent("romm_tab_switch", { detail: { tab: "saves" } }));
+      });
+      await flushAsync();
 
-      expect(container.textContent).toContain("SAVES");
+      expect(container.querySelector('[data-testid="saves-tab"]')).not.toBeNull();
+      expect(container.textContent).not.toContain("Save sync is off.");
     });
 
     it("keeps the newest slot list when the lazy SAVES load's answer lands last", async () => {
@@ -6275,7 +6268,11 @@ describe("RomMGameInfoPanel", () => {
       // the read is issued has no such gap.
       await useRealSlotHelpers();
       vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue(detailFor(1, "Game", { save_sync_enabled: true }));
-      vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({ configured: true, active_slot: "main" });
+      vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({
+        configured: true,
+        active_slot: "main",
+        setup_needed: false,
+      });
       vi.mocked(backend.getSaveSlots).mockResolvedValue({ success: true, slots: [], active_slot: "mount" });
       render(<RomMGameInfoPanel appId={testAppId} />);
       await flushAsync();
@@ -6310,7 +6307,11 @@ describe("RomMGameInfoPanel", () => {
       // over the newer read's answer.
       await useRealSlotHelpers();
       vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue(detailFor(1, "Game", { save_sync_enabled: true }));
-      vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({ configured: true, active_slot: "main" });
+      vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({
+        configured: true,
+        active_slot: "main",
+        setup_needed: false,
+      });
       vi.mocked(backend.getSaveSlots).mockResolvedValue({ success: true, slots: [], active_slot: "mount" });
       render(<RomMGameInfoPanel appId={testAppId} />);
       await flushAsync();
@@ -6357,7 +6358,7 @@ describe("RomMGameInfoPanel", () => {
       // re-issue that read.
       await useRealSlotHelpers();
       vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue(detailFor(1, "Game", { save_sync_enabled: true }));
-      const tracking = heldRead<{ configured: boolean; active_slot: string | null }>();
+      const tracking = heldRead<{ configured: boolean; active_slot: string | null; setup_needed: boolean }>();
       vi.mocked(backend.isSaveTrackingConfigured).mockImplementation(() => tracking.promise);
       vi.mocked(backend.getSaveSlots).mockResolvedValue({ success: true, slots: [], active_slot: "main" });
       const { queryByTestId } = render(<RomMGameInfoPanel appId={testAppId} />);
@@ -6369,7 +6370,7 @@ describe("RomMGameInfoPanel", () => {
       expect(queryByTestId("slot-setup-wizard")).not.toBeNull();
 
       await act(async () => {
-        tracking.release({ configured: true, active_slot: "main" });
+        tracking.release({ configured: true, active_slot: "main", setup_needed: false });
       });
       await flushAsync();
 
@@ -6433,11 +6434,11 @@ describe("RomMGameInfoPanel", () => {
       expect(shownTab(container)).toBe("tab-info");
     });
 
-    it("leaves ACHIEVEMENTS and SAVES out of the tabbed page for a game without an ra_id and with save sync off", async () => {
+    it("leaves ACHIEVEMENTS out of the tabbed page for a game without an ra_id, and keeps SAVES with save sync off", async () => {
       vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue(detail());
       const { container } = render(<RomMGameInfoPanel appId={testAppId} />);
       await flushAsync();
-      expect(tabIds(container)).toEqual(["tab-info", "tab-bios", "tab-artwork"]);
+      expect(tabIds(container)).toEqual(["tab-info", "tab-saves", "tab-bios", "tab-artwork"]);
     });
 
     it("shows the tab Steam's tabbed page reports shown", async () => {
@@ -6522,13 +6523,31 @@ describe("RomMGameInfoPanel", () => {
         );
       });
       await flushAsync();
-      expect(tabIds(container)).toEqual(["tab-info", "tab-bios", "tab-artwork"]);
+      expect(tabIds(container)).toEqual(["tab-info", "tab-saves", "tab-bios", "tab-artwork"]);
       expect(getByTestId("steam-tabs").getAttribute("data-active-tab")).toBe("info");
 
       await act(async () => {
         pull(playRow(container), R1);
       });
-      expect(shownTab(container)).toBe("tab-bios");
+      expect(shownTab(container)).toBe("tab-saves");
+    });
+
+    it("lets the scroll that follows focus coming into the tabs from outside run to its end", async () => {
+      vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue(detail());
+      const { container } = section();
+      await flushAsync();
+      vi.useFakeTimers();
+      try {
+        fireEvent.focusIn(container.querySelector('[data-testid="tab-info"]') as HTMLElement, {
+          relatedTarget: playRow(container).querySelector("button"),
+        });
+        act(() => {
+          vi.advanceTimersByTime(60);
+        });
+      } finally {
+        vi.useRealTimers();
+      }
+      expect(findOutermostScrollParent).toHaveBeenCalledWith(container.querySelector(".romm-game-page-tabs"));
     });
 
     it("shows no achievements of the version switched away from while the new one's cannot load", async () => {
@@ -6686,6 +6705,567 @@ describe("RomMGameInfoPanel", () => {
         expect(container.textContent).not.toContain("Loading achievements");
         expect(backend.getAchievements).toHaveBeenCalledTimes(1);
       });
+    });
+  });
+
+  describe("whether a game's saves sync, on its SAVES tab (#2149)", () => {
+    const REFUSED: SaveSyncAvailability = {
+      available: false,
+      installed: true,
+      established: true,
+      emulator_label: "PCSX2",
+      reason: "save_shape_unsupported",
+      message: "a refusal's sentence",
+    };
+    const SYNCS: SaveSyncAvailability = {
+      available: true,
+      installed: true,
+      established: true,
+      emulator_label: "mGBA",
+    };
+
+    const detailFor = (romId: number): CachedGameDetail => ({
+      found: true,
+      rom_id: romId,
+      rom_name: `Game ${romId}`,
+      platform_slug: "ps2",
+      platform_fs_slug: "ps2",
+      save_sync_enabled: true,
+      metadata: makeMetadata(),
+      stale_fields: [],
+    });
+
+    const mark = (container: HTMLElement) =>
+      container.querySelector('[data-testid="tab-saves"] [data-testid="saves-tab-warning"]');
+
+    const switchTo = async (romId: number) => {
+      vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue(detailFor(romId));
+      await act(async () => {
+        globalThis.dispatchEvent(
+          new CustomEvent("romm_data_changed", {
+            detail: { type: "version_switched", app_id: testAppId, rom_id: romId },
+          }),
+        );
+      });
+      await flushAsync();
+    };
+
+    it("marks nothing while the answer loads, and marks the tab once it refuses", async () => {
+      vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue(detailFor(1));
+      const read = heldRead<SaveSyncAvailability>();
+      vi.mocked(backend.getSaveSyncAvailability).mockReturnValue(read.promise);
+      const { container } = render(<RomMGameInfoPanel appId={testAppId} />);
+      await flushAsync();
+
+      expect(container.querySelector('[data-testid="tab-saves"]')).not.toBeNull();
+      expect(mark(container)).toBeNull();
+
+      await act(async () => {
+        read.release(REFUSED);
+      });
+      await flushAsync();
+
+      expect(vi.mocked(backend.getSaveSyncAvailability)).toHaveBeenCalledWith(1);
+      expect(mark(container)).not.toBeNull();
+    });
+
+    it("marks nothing for a game whose saves sync", async () => {
+      vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue(detailFor(1));
+      vi.mocked(backend.getSaveSyncAvailability).mockResolvedValue(SYNCS);
+      const { container } = render(<RomMGameInfoPanel appId={testAppId} />);
+      await flushAsync();
+
+      expect(vi.mocked(backend.getSaveSyncAvailability)).toHaveBeenCalledWith(1);
+      expect(mark(container)).toBeNull();
+    });
+
+    it("marks the tab on a switch to a version whose saves cannot sync, and unmarks it on the way back", async () => {
+      vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue(detailFor(1));
+      vi.mocked(backend.getSaveSyncAvailability).mockImplementation(async (romId) => (romId === 2 ? REFUSED : SYNCS));
+      const { container } = render(<RomMGameInfoPanel appId={testAppId} />);
+      await flushAsync();
+      expect(mark(container)).toBeNull();
+
+      await switchTo(2);
+      expect(mark(container)).not.toBeNull();
+
+      await switchTo(1);
+      expect(mark(container)).toBeNull();
+    });
+
+    it("drops an answer read for the version the page has switched away from", async () => {
+      vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue(detailFor(1));
+      const first = heldRead<SaveSyncAvailability>();
+      vi.mocked(backend.getSaveSyncAvailability).mockImplementation((romId) =>
+        romId === 1 ? first.promise : Promise.resolve(SYNCS),
+      );
+      const { container } = render(<RomMGameInfoPanel appId={testAppId} />);
+      await flushAsync();
+
+      await switchTo(2);
+      await act(async () => {
+        first.release(REFUSED);
+      });
+      await flushAsync();
+
+      expect(mark(container)).toBeNull();
+    });
+
+    it("asks again when the game's emulator changes", async () => {
+      vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue(detailFor(1));
+      vi.mocked(backend.getSaveSyncAvailability).mockResolvedValue(SYNCS);
+      const { container } = render(<RomMGameInfoPanel appId={testAppId} />);
+      await flushAsync();
+      expect(mark(container)).toBeNull();
+
+      vi.mocked(backend.getSaveSyncAvailability).mockResolvedValue(REFUSED);
+      await act(async () => {
+        globalThis.dispatchEvent(
+          new CustomEvent("romm_data_changed", { detail: { type: "core_changed", platform_fs_slug: "ps2" } }),
+        );
+      });
+      await flushAsync();
+
+      expect(mark(container)).not.toBeNull();
+    });
+
+    it("asks again each time the SAVES tab opens, keeping the shown answer until the new one lands (#2149 D8)", async () => {
+      const openTab = async (container: HTMLElement, tab: string) => {
+        await act(async () => {
+          fireEvent.click(container.querySelector(`[data-testid="tab-${tab}"]`) as HTMLElement);
+        });
+        await flushAsync();
+      };
+      vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue(detailFor(1));
+      vi.mocked(backend.getSaveSyncAvailability).mockResolvedValue(REFUSED);
+      const { container } = render(<RomMGameInfoPanel appId={testAppId} />);
+      await flushAsync();
+      await openTab(container, "saves");
+      expect(mark(container)).not.toBeNull();
+      expect(container.textContent).toContain(REFUSED.message);
+
+      // The emulator's setting changed while the page stood open.
+      await openTab(container, "info");
+      const reread = heldRead<SaveSyncAvailability>();
+      vi.mocked(backend.getSaveSyncAvailability).mockReturnValue(reread.promise);
+      await openTab(container, "saves");
+      expect(mark(container)).not.toBeNull();
+
+      await act(async () => {
+        reread.release(SYNCS);
+      });
+      await flushAsync();
+
+      expect(mark(container)).toBeNull();
+      expect(container.textContent).not.toContain(REFUSED.message);
+    });
+
+    it("asks again once the game is downloaded, and once it is uninstalled", async () => {
+      vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue(detailFor(1));
+      vi.mocked(backend.getSaveSyncAvailability).mockResolvedValue({ ...REFUSED, installed: false });
+      const { container } = render(<RomMGameInfoPanel appId={testAppId} />);
+      await flushAsync();
+      expect(mark(container)).toBeNull();
+
+      vi.mocked(backend.getSaveSyncAvailability).mockResolvedValue(REFUSED);
+      await act(async () => {
+        emitHostEvent<DownloadCompleteEvent>("download_complete", {
+          rom_id: 1,
+          rom_name: "Game 1",
+          platform_name: "PlayStation 2",
+          file_path: "/roms/game.iso",
+        });
+      });
+      await flushAsync();
+      expect(mark(container)).not.toBeNull();
+
+      vi.mocked(backend.getSaveSyncAvailability).mockResolvedValue({ ...REFUSED, installed: false });
+      await act(async () => {
+        globalThis.dispatchEvent(new CustomEvent("romm_rom_uninstalled", { detail: { rom_id: 1 } }));
+      });
+      await flushAsync();
+      expect(mark(container)).toBeNull();
+    });
+
+    it("asks nothing while save sync is off, and asks once it is switched on", async () => {
+      vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue({ ...detailFor(1), save_sync_enabled: false });
+      vi.mocked(backend.getSaveSyncAvailability).mockResolvedValue(REFUSED);
+      const { container } = render(<RomMGameInfoPanel appId={testAppId} />);
+      await flushAsync();
+      expect(vi.mocked(backend.getSaveSyncAvailability)).not.toHaveBeenCalled();
+
+      await act(async () => {
+        globalThis.dispatchEvent(
+          new CustomEvent("romm_data_changed", {
+            detail: { type: "save_sync_settings", save_sync_enabled: true },
+          }),
+        );
+      });
+      await flushAsync();
+
+      expect(mark(container)).not.toBeNull();
+    });
+  });
+
+  describe("the SAVES tab with save sync off (#2527)", () => {
+    const FILES: LocalSaveFiles = {
+      available: true,
+      installed: true,
+      files: [
+        {
+          filename: "Game.srm",
+          directory: "/saves/gba",
+          size: 2048,
+          modified_at: "2026-01-02T03:04:05+00:00",
+        },
+      ],
+    };
+    const OTHER_FILES: LocalSaveFiles = {
+      ...FILES,
+      files: [{ filename: "Other.srm", directory: "/saves/gba", size: 512, modified_at: "2026-01-03T00:00:00+00:00" }],
+    };
+    const REFUSED: LocalSaveFiles = {
+      available: false,
+      installed: true,
+      files: [],
+      reason: "savefiles_in_content_dir",
+      message: "Save sync is unavailable: saves are written to the game's content directory.",
+    };
+
+    const detailFor = (romId: number, saveSyncEnabled = false): CachedGameDetail => ({
+      found: true,
+      rom_id: romId,
+      rom_name: `Game ${romId}`,
+      platform_slug: "gba",
+      save_sync_enabled: saveSyncEnabled,
+      metadata: makeMetadata(),
+      stale_fields: [],
+    });
+
+    const openTab = async (container: HTMLElement, tab: string) => {
+      await act(async () => {
+        fireEvent.click(container.querySelector(`[data-testid="tab-${tab}"]`) as HTMLElement);
+      });
+      await flushAsync();
+    };
+
+    const pane = (container: HTMLElement) =>
+      container.querySelector('[data-testid="steam-tab-content"]') as HTMLElement;
+
+    const mount = async (romId = 1, saveSyncEnabled = false) => {
+      vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue(detailFor(romId, saveSyncEnabled));
+      const view = render(<RomMGameInfoPanel appId={testAppId} />);
+      await flushAsync();
+      return view;
+    };
+
+    const switchTo = async (romId: number) => {
+      vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue(detailFor(romId));
+      await act(async () => {
+        globalThis.dispatchEvent(
+          new CustomEvent("romm_data_changed", {
+            detail: { type: "version_switched", app_id: testAppId, rom_id: romId },
+          }),
+        );
+      });
+      await flushAsync();
+    };
+
+    it("lists this device's save files — name, folder, size and last change — under the line, asking RomM nothing", async () => {
+      vi.mocked(backend.getLocalSaveFiles).mockResolvedValue(FILES);
+      const { container } = await mount();
+
+      await openTab(container, "saves");
+
+      expect(vi.mocked(backend.getLocalSaveFiles)).toHaveBeenCalledWith(1);
+      const text = pane(container).textContent;
+      expect(text).toContain("Save sync is off.");
+      expect(text).toContain("Game.srm");
+      expect(text).toContain("/saves/gba");
+      expect(text).toContain("2.0 KB");
+      expect(text).toContain(formatTimestamp("2026-01-02T03:04:05+00:00"));
+      for (const read of [
+        backend.getSaveStatus,
+        backend.getSaveSlots,
+        backend.getSaveSetupInfo,
+        backend.getSaveSyncAvailability,
+        backend.isSaveTrackingConfigured,
+      ]) {
+        expect(vi.mocked(read)).not.toHaveBeenCalled();
+      }
+    });
+
+    it("reads that there is no save on this device where none lies there", async () => {
+      vi.mocked(backend.getLocalSaveFiles).mockResolvedValue({ ...FILES, files: [] });
+      const { container } = await mount();
+
+      await openTab(container, "saves");
+
+      expect(pane(container).textContent).toContain("No save on this device.");
+    });
+
+    it("reads the refusal's sentence for a game whose saves cannot sync, and lists no files", async () => {
+      vi.mocked(backend.getLocalSaveFiles).mockResolvedValue(REFUSED);
+      const { container } = await mount();
+
+      await openTab(container, "saves");
+
+      const text = pane(container).textContent;
+      expect(text).toContain("Save sync is off.");
+      expect(text).toContain(REFUSED.message);
+      expect(text).toContain(CONTENT_DIR_HINT);
+      expect(text).not.toContain("No save on this device.");
+      expect(pane(container).querySelectorAll("button")).toHaveLength(0);
+    });
+
+    it.each([
+      ["whose saves would sync once it is", { available: true, installed: false, files: [] }],
+      ["whose saves would not sync once it is", { ...REFUSED, installed: false }],
+    ] satisfies [string, LocalSaveFiles][])(
+      "reads that a game not downloaded holds no save here, with no refusal sentence (#2527 D5): %s",
+      async (_, answer) => {
+        vi.mocked(backend.getLocalSaveFiles).mockResolvedValue(answer);
+        const { container } = await mount();
+
+        await openTab(container, "saves");
+
+        const text = pane(container).textContent;
+        expect(text).toContain("Save sync is off.");
+        expect(text).toContain("Not downloaded — no save on this device.");
+        expect(text).not.toContain(REFUSED.message);
+      },
+    );
+
+    it("offers no action that needs save sync: no slots, no setup, and nothing on the pane reaches the backend", async () => {
+      vi.mocked(backend.getLocalSaveFiles).mockResolvedValue(FILES);
+      const { container, queryByTestId } = await mount();
+      await openTab(container, "saves");
+
+      expect(queryByTestId("saves-tab")).toBeNull();
+      expect(queryByTestId("slot-setup-wizard")).toBeNull();
+      expect(capturedSavesTab).toHaveLength(0);
+      expect(capturedSlotSetupWizard).toHaveLength(0);
+      const rows = [...pane(container).querySelectorAll("button")];
+      expect(rows).toHaveLength(1);
+      for (const row of rows) {
+        await act(async () => {
+          fireEvent.click(row);
+        });
+      }
+      for (const action of [
+        backend.syncRomSaves,
+        backend.switchSlot,
+        backend.confirmSlotChoice,
+        backend.copySaveToSlot,
+        backend.savesRollbackToVersion,
+        backend.deleteSlot,
+      ]) {
+        expect(vi.mocked(action)).not.toHaveBeenCalled();
+      }
+    });
+
+    it("carries no warning mark while save sync is off, even for a downloaded game whose saves cannot sync", async () => {
+      // The mark stands while save sync is on, from the answer read then; switching it off takes the mark away.
+      vi.mocked(backend.getLocalSaveFiles).mockResolvedValue(REFUSED);
+      vi.mocked(backend.getSaveSyncAvailability).mockResolvedValue({
+        available: false,
+        installed: true,
+        established: true,
+        emulator_label: "mGBA",
+        reason: "savefiles_in_content_dir",
+        message: "Save sync is unavailable: saves are written to the game's content directory.",
+      });
+      const mark = (container: HTMLElement) =>
+        container.querySelector('[data-testid="tab-saves"] [data-testid="saves-tab-warning"]');
+      const { container } = await mount(1, true);
+      expect(mark(container)).not.toBeNull();
+
+      await act(async () => {
+        globalThis.dispatchEvent(
+          new CustomEvent("romm_data_changed", { detail: { type: "save_sync_settings", save_sync_enabled: false } }),
+        );
+      });
+      await flushAsync();
+      await openTab(container, "saves");
+
+      expect(pane(container).textContent).toContain(REFUSED.message);
+      expect(mark(container)).toBeNull();
+    });
+
+    it("shows nothing beneath the line while the files are read", async () => {
+      const read = heldRead<LocalSaveFiles>();
+      vi.mocked(backend.getLocalSaveFiles).mockReturnValue(read.promise);
+      const { container } = await mount();
+
+      await openTab(container, "saves");
+
+      expect(pane(container).textContent).toContain("Save sync is off.");
+      expect(pane(container).textContent).not.toContain("No save on this device.");
+      expect(pane(container).querySelectorAll("button")).toHaveLength(0);
+
+      await act(async () => {
+        read.release(FILES);
+      });
+      await flushAsync();
+      expect(pane(container).textContent).toContain("Game.srm");
+    });
+
+    it("reads again each time the tab opens, keeping the shown files until the new answer lands", async () => {
+      vi.mocked(backend.getLocalSaveFiles).mockResolvedValue(FILES);
+      const { container } = await mount();
+      await openTab(container, "saves");
+      expect(pane(container).textContent).toContain("Game.srm");
+
+      await openTab(container, "info");
+      const reread = heldRead<LocalSaveFiles>();
+      vi.mocked(backend.getLocalSaveFiles).mockReturnValue(reread.promise);
+      await openTab(container, "saves");
+      expect(vi.mocked(backend.getLocalSaveFiles)).toHaveBeenCalledTimes(2);
+      expect(pane(container).textContent).toContain("Game.srm");
+
+      await act(async () => {
+        reread.release(OTHER_FILES);
+      });
+      await flushAsync();
+      expect(pane(container).textContent).toContain("Other.srm");
+      expect(pane(container).textContent).not.toContain("Game.srm");
+    });
+
+    it("drops files read for the version the page has switched away from", async () => {
+      // The switch comes while another tab is open, so no read for the new version overtakes the old one: only the
+      // binding to the ROM keeps the previous version's files off the tab.
+      const first = heldRead<LocalSaveFiles>();
+      const second = heldRead<LocalSaveFiles>();
+      vi.mocked(backend.getLocalSaveFiles).mockImplementation((romId) =>
+        romId === 1 ? first.promise : second.promise,
+      );
+      const { container } = await mount();
+      await openTab(container, "saves");
+      await openTab(container, "info");
+
+      await switchTo(2);
+      await act(async () => {
+        first.release(FILES);
+      });
+      await flushAsync();
+      await openTab(container, "saves");
+
+      expect(vi.mocked(backend.getLocalSaveFiles)).toHaveBeenLastCalledWith(2);
+      expect(pane(container).textContent).not.toContain("Game.srm");
+
+      await act(async () => {
+        second.release(OTHER_FILES);
+      });
+      await flushAsync();
+      expect(pane(container).textContent).toContain("Other.srm");
+    });
+
+    it("shows no files of the version switched away from while the new one's are read", async () => {
+      const second = heldRead<LocalSaveFiles>();
+      vi.mocked(backend.getLocalSaveFiles).mockImplementation((romId) =>
+        romId === 1 ? Promise.resolve(FILES) : second.promise,
+      );
+      const { container } = await mount();
+      await openTab(container, "saves");
+      expect(pane(container).textContent).toContain("Game.srm");
+
+      await switchTo(2);
+
+      expect(pane(container).textContent).toContain("Save sync is off.");
+      expect(pane(container).textContent).not.toContain("Game.srm");
+    });
+
+    it("drops an older read of the same game that lands after a newer one", async () => {
+      const older = heldRead<LocalSaveFiles>();
+      vi.mocked(backend.getLocalSaveFiles).mockReturnValue(older.promise);
+      const { container } = await mount();
+      await openTab(container, "saves");
+      await openTab(container, "info");
+      vi.mocked(backend.getLocalSaveFiles).mockResolvedValue(OTHER_FILES);
+      await openTab(container, "saves");
+
+      await act(async () => {
+        older.release(FILES);
+      });
+      await flushAsync();
+
+      expect(pane(container).textContent).toContain("Other.srm");
+      expect(pane(container).textContent).not.toContain("Game.srm");
+    });
+
+    it("reads the files again when the game is downloaded under the open tab", async () => {
+      vi.mocked(backend.getLocalSaveFiles).mockResolvedValue({ available: true, installed: false, files: [] });
+      vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue({ ...detailFor(1), installed: false });
+      const { container } = render(<RomMGameInfoPanel appId={testAppId} />);
+      await flushAsync();
+      await openTab(container, "saves");
+      expect(pane(container).textContent).toContain("Not downloaded — no save on this device.");
+
+      vi.mocked(backend.getLocalSaveFiles).mockResolvedValue(FILES);
+      await act(async () => {
+        emitHostEvent<DownloadCompleteEvent>("download_complete", {
+          rom_id: 1,
+          rom_name: "Game 1",
+          platform_name: "Game Boy Advance",
+          file_path: "/roms/gba/Game.gba",
+        });
+      });
+      await flushAsync();
+
+      expect(vi.mocked(backend.getLocalSaveFiles)).toHaveBeenCalledTimes(2);
+      expect(pane(container).textContent).toContain("Game.srm");
+    });
+
+    it("reads the files again when the game is uninstalled under the open tab", async () => {
+      vi.mocked(backend.getLocalSaveFiles).mockResolvedValue(FILES);
+      vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue({ ...detailFor(1), installed: true });
+      const { container } = render(<RomMGameInfoPanel appId={testAppId} />);
+      await flushAsync();
+      await openTab(container, "saves");
+      expect(pane(container).textContent).toContain("Game.srm");
+
+      vi.mocked(backend.getLocalSaveFiles).mockResolvedValue({ available: true, installed: false, files: [] });
+      await act(async () => {
+        globalThis.dispatchEvent(new CustomEvent("romm_rom_uninstalled", { detail: { rom_id: 1 } }));
+      });
+      await flushAsync();
+
+      expect(vi.mocked(backend.getLocalSaveFiles)).toHaveBeenCalledTimes(2);
+      expect(pane(container).textContent).toContain("Not downloaded — no save on this device.");
+      expect(pane(container).textContent).not.toContain("Game.srm");
+    });
+
+    it("switches the open tab's pane when save sync is switched off, and back when it is switched on", async () => {
+      vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({
+        configured: true,
+        active_slot: "main",
+        setup_needed: false,
+      });
+      vi.mocked(backend.getLocalSaveFiles).mockResolvedValue(FILES);
+      const { container, queryByTestId } = await mount(1, true);
+      await openTab(container, "saves");
+      expect(queryByTestId("saves-tab")).not.toBeNull();
+      expect(vi.mocked(backend.getLocalSaveFiles)).not.toHaveBeenCalled();
+
+      await act(async () => {
+        globalThis.dispatchEvent(
+          new CustomEvent("romm_data_changed", { detail: { type: "save_sync_settings", save_sync_enabled: false } }),
+        );
+      });
+      await flushAsync();
+      expect(queryByTestId("saves-tab")).toBeNull();
+      expect(pane(container).textContent).toContain("Save sync is off.");
+      expect(pane(container).textContent).toContain("Game.srm");
+      expect(vi.mocked(backend.getLocalSaveFiles)).toHaveBeenCalledWith(1);
+
+      await act(async () => {
+        globalThis.dispatchEvent(
+          new CustomEvent("romm_data_changed", { detail: { type: "save_sync_settings", save_sync_enabled: true } }),
+        );
+      });
+      await flushAsync();
+      expect(queryByTestId("saves-tab")).not.toBeNull();
+      expect(pane(container).textContent).not.toContain("Save sync is off.");
     });
   });
 });

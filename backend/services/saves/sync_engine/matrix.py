@@ -13,7 +13,7 @@ use-case orchestration live on
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import Enum
 from typing import TYPE_CHECKING, Any
@@ -22,8 +22,10 @@ from domain.iso_time import parse_iso_to_epoch
 from domain.rom_save_sync_state import FileSyncState, RomSaveSyncState
 from domain.save_slot import filter_saves_to_slot
 from domain.sync_action import Conflict, Download, Skip, SyncAction, Upload
-from lib.errors import RommApiError, RommConflictError, classify_error
+from lib.errors import RommApiError, RommConflictError, RommNotFoundError, classify_error
 from services.saves._helpers import local_save_target
+from services.saves._refusals import GoneFromRomm, gone_from_romm
+from services.saves._sync_stop import SyncStopped
 
 if TYPE_CHECKING:
     import logging
@@ -41,6 +43,7 @@ if TYPE_CHECKING:
         RommSyncApi,
         SaveFileStore,
     )
+    from services.saves._sync_stop import SyncStop
     from services.saves.rom_info import RomInfoService
     from services.saves.save_transfer import SaveTransfer
 
@@ -113,14 +116,22 @@ class SyncRunOptions:
     autocleanup_limit: int | None = None
 
 
+@dataclass
+class _RomLookup:
+    """RomM's lookup of the ROM in one run: ``None`` until asked, then whether the lookup proved the ROM gone."""
+
+    proven_gone: bool | None = None
+
+
 @dataclass(frozen=True)
 class RomDispatchContext:
     """The ROM-level constants threaded through one ROM's sync dispatch.
 
-    Built once per ``do_sync_rom_saves`` run and passed to
+    Built once per ``sync_rom_saves`` run and passed to
     ``_dispatch_sync_action`` and its sub-dispatchers, so the remaining
     per-call args stay to the values that actually vary per file (mirrors
-    ``DispatchSink`` / ``SyncRunOptions``).
+    ``DispatchSink`` / ``SyncRunOptions``). ``stop`` is the run's own stop,
+    where it can be stopped; ``lookup`` keeps the run's one lookup of the ROM.
     """
 
     rom_id: int
@@ -131,6 +142,8 @@ class RomDispatchContext:
     saves_dir: str
     system: str
     core_so: str | None
+    stop: SyncStop | None = None
+    lookup: _RomLookup = field(default_factory=_RomLookup)
 
 
 class MatrixExecutor:
@@ -139,10 +152,7 @@ class MatrixExecutor:
     Owns every code path that reads the server save list for a sync, runs
     ``compute_sync_action`` against per-filename inputs, and hands the
     resulting :class:`SyncAction` to the :class:`SaveTransfer` step that
-    carries it out. The loaded :class:`RomSaveSyncState` aggregate is threaded
-    in by the public rom-level orchestration use cases on :class:`SyncEngine`;
-    it is mutated in memory only — the operation entry owns the single write
-    Unit of Work.
+    carries it out.
     """
 
     def __init__(
@@ -262,10 +272,10 @@ class MatrixExecutor:
         """
         head = action.server_save
         if not action.adopt_baseline or head is None or local_path is None or local_hash is None:
-            self._log_debug(f"do_sync_rom_saves({ctx.rom_id}): skip {filename} ({action.reason})")
+            self._log_debug(f"sync_rom_saves({ctx.rom_id}): skip {filename} ({action.reason})")
             return
         self._log_debug(
-            f"do_sync_rom_saves({ctx.rom_id}): skip + adopt {filename} as save {head.get('id')}"
+            f"sync_rom_saves({ctx.rom_id}): skip + adopt {filename} as save {head.get('id')}"
             f" (acknowledge={action.acknowledge})"
         )
         if action.acknowledge:
@@ -310,8 +320,10 @@ class MatrixExecutor:
         :meth:`SaveTransfer.upload_save_file` turns into a ``RommConflictError``. Either way :meth:`_handle_upload_409`
         re-fetches the slot and lets ``resolve_upload_conflict`` decide from
         hashes alone (download the fresh head when local is provably unchanged,
-        else surface a conflict). Any other ``RommApiError`` propagates to the
-        generic handler in :meth:`_dispatch_sync_action`. Returns the transfer
+        else surface a conflict). A 404 :meth:`_rom_gone_from_romm` confirms
+        raises :class:`GoneFromRomm`, which ends the ROM's run. Any other
+        ``RommApiError`` propagates to the generic handler in
+        :meth:`_dispatch_sync_action`. Returns the transfer
         direction that was issued (``UPLOAD`` on a clean POST, ``DOWNLOAD`` when
         the backstop downgrades), or ``None`` when nothing transferred.
         """
@@ -352,6 +364,38 @@ class MatrixExecutor:
                 options=options,
                 sink=sink,
             )
+        except RommNotFoundError as e:
+            if self._rom_gone_from_romm(ctx):
+                self._logger.info(f"_dispatch_upload({ctx.rom_id}): RomM no longer has this ROM; no further upload")
+                raise gone_from_romm() from e
+            raise
+
+    def _rom_gone_from_romm(self, ctx: RomDispatchContext) -> bool:
+        """Whether RomM's own lookup of the run's ROM answers that it has no such ROM.
+
+        The proof an upload's 404 needs before it means the ROM is gone
+        (``.claude/rules/romm-http.md``, "A 404 is an entity verdict only on
+        proof"): only the lookup's :class:`RommNotFoundError` gives it. An answer,
+        or any other error, leaves the upload's 404 an ordinary error. Asked at
+        most once per run: the verdict is kept on *ctx*.
+        """
+        if ctx.lookup.proven_gone is not None:
+            return ctx.lookup.proven_gone
+        try:
+            self._romm_api.get_rom(ctx.rom_id)
+        except RommNotFoundError:
+            ctx.lookup.proven_gone = True
+            return True
+        except RommApiError as e:
+            self._logger.info(
+                f"_rom_gone_from_romm({ctx.rom_id}): the lookup proves nothing, the 404 stays: {type(e).__name__}: {e}"
+            )
+        except Exception:
+            self._logger.warning(f"_rom_gone_from_romm({ctx.rom_id}): the lookup failed, the 404 stays", exc_info=True)
+        else:
+            self._logger.info(f"_rom_gone_from_romm({ctx.rom_id}): RomM still has this ROM, the 404 stays")
+        ctx.lookup.proven_gone = False
+        return False
 
     def _handle_upload_409(
         self,
@@ -399,7 +443,14 @@ class MatrixExecutor:
             == "download"
         ):
             self._transfer.download_save_file(
-                fresh, ctx.saves_dir, filename, ctx.save_state, ctx.device_id, ctx.system, options.default_slot
+                fresh,
+                ctx.saves_dir,
+                filename,
+                ctx.save_state,
+                ctx.device_id,
+                ctx.system,
+                options.default_slot,
+                stop=ctx.stop,
             )
             return TransferDirection.DOWNLOAD
         sink.conflicts.append(self.build_sync_conflict_entry(ctx.rom_id, filename, fresh, local_path, local_hash))
@@ -430,7 +481,8 @@ class MatrixExecutor:
         guard) are threaded through for the upload 409 backstop (canonical-target
         regroup + hash re-decision). Returns the :class:`TransferDirection` a
         transfer moved, or ``None`` for a skip, a surfaced conflict, or a failed
-        transfer.
+        transfer. A download its stop ended raises :class:`SyncStopped`, and an
+        upload of a ROM RomM no longer has :class:`GoneFromRomm`.
         """
         try:
             if isinstance(action, Skip):
@@ -464,6 +516,7 @@ class MatrixExecutor:
                     ctx.device_id,
                     ctx.system,
                     options.default_slot,
+                    stop=ctx.stop,
                 )
                 return TransferDirection.DOWNLOAD
             if isinstance(action, Conflict):
@@ -471,6 +524,8 @@ class MatrixExecutor:
                     self.build_sync_conflict_entry(ctx.rom_id, filename, action.server_save, local_path, local_hash)
                 )
                 return None
+        except (SyncStopped, GoneFromRomm):
+            raise
         except RommApiError as e:
             _code, _msg = classify_error(e)
             self._logger.warning(f"_dispatch_sync_action({ctx.rom_id}): {filename} failed: {_msg}")
@@ -479,6 +534,46 @@ class MatrixExecutor:
             self._logger.warning(f"_dispatch_sync_action({ctx.rom_id}): {filename} unexpected error: {e}")
             self._handle_unexpected_error(e, filename, sink.errors)
         return None
+
+    def _dispatch_outcome(
+        self,
+        outcome: MatrixOutcome,
+        *,
+        ctx: RomDispatchContext,
+        options: SyncRunOptions,
+        sink: DispatchSink,
+    ) -> TransferDirection | None:
+        """Dispatch one file's outcome of a sync run, backfilling its content size first.
+
+        Returns the :class:`TransferDirection` it moved, if any. Raises
+        :class:`SyncStopped` when the run's stop ends it before or during this
+        file.
+        """
+        if outcome.local_hash is not None and outcome.local_content_size is not None:
+            ctx.save_state.backfill_content_size(
+                outcome.filename, local_hash=outcome.local_hash, content_size=outcome.local_content_size
+            )
+        if ctx.stop is not None and ctx.stop.stops_here():
+            self._log_debug(f"sync_rom_saves({ctx.rom_id}): stopped before {outcome.filename}")
+            raise SyncStopped
+        origin = "local" if outcome.local_path is not None else "server-only"
+        self._log_debug(f"sync_rom_saves({ctx.rom_id}): {origin} {outcome.filename} -> {type(outcome.action).__name__}")
+        try:
+            return self._dispatch_sync_action(
+                outcome.action,
+                ctx=ctx,
+                filename=outcome.filename,
+                local_path=outcome.local_path,
+                local_hash=outcome.local_hash,
+                last_sync_hash=outcome.file_state.last_sync_hash,
+                last_sync_server_hash=outcome.file_state.last_sync_server_hash,
+                server_candidates=outcome.server_candidates,
+                options=options,
+                sink=sink,
+            )
+        except SyncStopped:
+            self._log_debug(f"sync_rom_saves({ctx.rom_id}): stopped before placing {outcome.filename}")
+            raise
 
     def iter_matrix_outcomes(
         self,
@@ -630,6 +725,7 @@ class MatrixExecutor:
         default_slot: str | None = None,
         autocleanup_limit: int | None = None,
         save_answer: SaveAnswer | None = None,
+        stop: SyncStop | None = None,
     ) -> tuple[int, int, list[str], list[dict[str, Any]]]:
         """Sync saves for a single ROM, mutating *save_state* in memory.
 
@@ -651,6 +747,11 @@ class MatrixExecutor:
         seeds the active slot when a brand-new ROM's first sync lands;
         *autocleanup_limit* caps server-retained versions on the POST (create)
         upload; the operation entry owns the surrounding read/write Unit of Work.
+
+        A *stop* that a check of this run sees ends the run there: the counts
+        are of what moved before it. An upload that finds RomM no longer has the
+        ROM raises :class:`GoneFromRomm` and ends the run with *save_state*
+        not marked as evaluated.
         """
         t_total = self._clock.time()
         rom_id = int(rom_id)
@@ -661,7 +762,7 @@ class MatrixExecutor:
         # already pays a second one for the device-wide negotiate inventory.
         info = self._rom_info.get_rom_save_info(rom_id, save_answer=save_answer)
         if not info:
-            self._log_debug(f"do_sync_rom_saves({rom_id}): no save info, skipping")
+            self._log_debug(f"sync_rom_saves({rom_id}): no save info, skipping")
             return 0, 0, [], []
         system = info["system"]
         answer = info["save_answer"]
@@ -669,11 +770,12 @@ class MatrixExecutor:
         answer_dir = answer.sync_directory
         # The backstop every sync path crosses. A refusing answer, and a save
         # beside the content, pair their names with a ``None`` directory, so
-        # nothing is probed and no state is written — the sweep has no room in
-        # its one result to say which ROM was passed over, and the per-ROM entry
-        # points have already named the skip.
+        # nothing is probed and no state is written — the per-ROM entry points
+        # and the whole-library sweep have already refused or passed such a ROM
+        # over; this is the backstop for any path that reaches the matrix
+        # without either.
         if answer_dir is None:
-            self._log_debug(f"do_sync_rom_saves({rom_id}): no per-game save set Tender syncs, skipping")
+            self._log_debug(f"sync_rom_saves({rom_id}): no per-game save set Tender syncs, skipping")
             return 0, 0, [], []
         saves_dir = answer_dir
 
@@ -681,16 +783,16 @@ class MatrixExecutor:
         try:
             server_saves = self._retry.with_retry(lambda: self._romm_api.list_saves(rom_id, device_id=device_id))
         except Exception as e:
-            self._logger.error(f"do_sync_rom_saves({rom_id}): failed to list saves: {e}")
+            self._logger.error(f"sync_rom_saves({rom_id}): failed to list saves: {e}")
             _code, _msg = classify_error(e)
             return 0, 0, [f"Failed to fetch saves: {_msg}"], []
-        self._log_debug(f"[TIMING] do_sync_rom_saves({rom_id}): list_saves {self._clock.time() - t0:.3f}s")
+        self._log_debug(f"[TIMING] sync_rom_saves({rom_id}): list_saves {self._clock.time() - t0:.3f}s")
 
         active_slot = save_state.active_slot
         server_in_slot = filter_saves_to_slot(server_saves, active_slot)
 
         self._log_debug(
-            f"do_sync_rom_saves({rom_id}): system={system}, rom_name={info['rom_name']}, "
+            f"sync_rom_saves({rom_id}): system={system}, rom_name={info['rom_name']}, "
             f"server_saves={len(server_saves)}, saves_dir={saves_dir}"
         )
 
@@ -707,6 +809,7 @@ class MatrixExecutor:
             saves_dir=saves_dir,
             system=system,
             core_so=core_so,
+            stop=stop,
         )
         uploaded = 0
         downloaded = 0
@@ -721,26 +824,10 @@ class MatrixExecutor:
             # so the pairing that makes a refusal probe nothing survives here too.
             saves_dir=answer_dir,
         ):
-            if outcome.local_hash is not None and outcome.local_content_size is not None:
-                save_state.backfill_content_size(
-                    outcome.filename, local_hash=outcome.local_hash, content_size=outcome.local_content_size
-                )
-            origin = "local" if outcome.local_path is not None else "server-only"
-            self._log_debug(
-                f"do_sync_rom_saves({rom_id}): {origin} {outcome.filename} -> {type(outcome.action).__name__}"
-            )
-            direction = self._dispatch_sync_action(
-                outcome.action,
-                ctx=ctx,
-                filename=outcome.filename,
-                local_path=outcome.local_path,
-                local_hash=outcome.local_hash,
-                last_sync_hash=outcome.file_state.last_sync_hash,
-                last_sync_server_hash=outcome.file_state.last_sync_server_hash,
-                server_candidates=outcome.server_candidates,
-                options=options,
-                sink=sink,
-            )
+            try:
+                direction = self._dispatch_outcome(outcome, ctx=ctx, options=options, sink=sink)
+            except SyncStopped:
+                break
             if direction is TransferDirection.UPLOAD:
                 uploaded += 1
             elif direction is TransferDirection.DOWNLOAD:
@@ -750,7 +837,7 @@ class MatrixExecutor:
         save_state.mark_sync_evaluated(self._clock.now().isoformat())
 
         self._log_debug(
-            f"[TIMING] do_sync_rom_saves({rom_id}): TOTAL {self._clock.time() - t_total:.3f}s"
+            f"[TIMING] sync_rom_saves({rom_id}): TOTAL {self._clock.time() - t_total:.3f}s"
             f" uploaded={uploaded} downloaded={downloaded} errors={len(errors)}"
         )
         return uploaded, downloaded, errors, conflicts

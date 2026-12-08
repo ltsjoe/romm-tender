@@ -1,8 +1,8 @@
 """Tests for the atlas catalogue adapter — the translation into Tender's vocabulary.
 
 What is under test is the adapter's own work: recovering the DECLARED order from
-an answer stated in effective order, classifying each entry through Tender's
-own bake kernel, telling the six catalogue refusals apart from a frontend that
+an answer stated in effective order, reading each entry into Tender's
+own option, telling the six catalogue refusals apart from a frontend that
 genuinely declares no emulator, and refusing to turn any failure into an empty
 list. The resolver's own decisions are upstream's and are not re-tested here.
 
@@ -22,36 +22,82 @@ from __future__ import annotations
 
 import json
 import os
-from typing import Any, cast
+from dataclasses import replace
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 from _vendor.atlas import (
+    AVAILABILITY_NOT_INSTALLED,
+    AVAILABILITY_STARTABLE,
     AVAILABILITY_UNESTABLISHED,
+    CAVEAT_CORE_NOT_INSTALLED,
+    CAVEAT_CORE_RULES_MISSING,
     CAVEAT_EMULATOR_CATALOGUE_EXCLUSIVE,
     CAVEAT_EMULATOR_CATALOGUE_SEALED,
     CAVEAT_EMULATOR_CATALOGUE_UNAVAILABLE,
     CAVEAT_EMULATOR_CATALOGUE_UNESTABLISHED,
     CAVEAT_EMULATOR_CATALOGUE_UNREADABLE,
     CAVEAT_EMULATOR_LIST_DERIVED,
+    CAVEAT_EMULATOR_NOT_FOUND,
+    CAVEAT_EMULATOR_RULES_MISSING,
+    CAVEAT_FIND_RULES_UNREADABLE,
+    CAVEAT_LAUNCH_PATH_UNESTABLISHED,
+    CAVEAT_LAUNCH_RESOLUTION_UNSUPPORTED,
+    CAVEAT_RUN_GAME_DIFFERS,
     HEALTH_ISSUE_CATALOGUE_INVALID,
     HEALTH_ISSUE_NOT_SET_UP,
     HEALTH_ISSUE_ROOT_MISSING,
     KIND_LIBRETRO,
+    KIND_RETROARCH_FOREIGN_CORE,
     KIND_STANDALONE,
+    RESOLUTION_AMBIGUOUS,
+    RESOLUTION_CONFLICT,
+    RESOLUTION_UNANIMOUS,
+    RESOLUTION_UNKNOWN,
+    SystemCandidate,
+    SystemResolution,
+    find_rules,
+    translate,
 )
 from _vendor.atlas.esde import CatalogueKind, EmulatorSpec
-from _vendor.atlas.installations import CatalogueAnswer, EmulatorEntry, RomPlacement, SystemsAnswer
-from _vendor.atlas.launch import LaunchResolution
+from _vendor.atlas.installations import CatalogueAnswer, EmulatorEntry, RomPlacement
+from _vendor.atlas.launch import Launcher, LaunchResolution
 from _vendor.atlas.placement import Caveat
 
+from adapters import atlas_catalogue
 from adapters.atlas_catalogue import AtlasCatalogueAdapter
 from adapters.emulator_sources import EmulatorSourcesAdapter
-from domain.shortcut_data import EmulatorInvocation
+from domain.emulator_commands import CORE, FOREIGN_CORE, PROGRAM, default_option
+from domain.platform_system import SystemPair
+
+if TYPE_CHECKING:
+    from _vendor.atlas import Availability
 
 _RETROARCH = "%EMULATOR_RETROARCH% -L %CORE_RETROARCH%/{core}.so %ROM%"
 
+# Where the resolver states RetroDECK keeps its cores, spelled inside its sandbox.
+_CORES = "/var/config/retroarch/cores"
+
 # The answering source a catalogue answer names where RetroDECK answers.
 _RETRODECK = {"kind": "retrodeck", "starts_games": True}
+
+
+def _default_label(adapter: AtlasCatalogueAdapter, system: str) -> str | None:
+    """The label of the entry Tender takes as *system*'s default, ``None`` where there is none."""
+    result = adapter.get_emulator_options(system)
+    default = default_option(result["options"]) if result["available"] else None
+    return default.label if default is not None else None
+
+
+# Where RetroDECK's sandbox keeps RPCS3's launcher — what the resolver states ES-DE runs for it.
+_LAUNCHER = "/app/retrodeck/components/rpcs3/component_launcher.sh"
+
+
+def _launcher(*, app_id: str | None = "net.retrodeck.retrodeck", replacement: str | None = None) -> Launcher:
+    return Launcher(path=_LAUNCHER, replacement_command=replacement, app_id=app_id, rule="staticpath", entry=_LAUNCHER)
+
+
+_STARTABLE = LaunchResolution(availability=AVAILABILITY_STARTABLE, launcher=_launcher())
 
 _HEALTH = Caveat(code=HEALTH_ISSUE_ROOT_MISSING, message="a health finding, on every answer this machine gives")
 
@@ -81,13 +127,14 @@ def _entry(
     selection: str | None = None,
     system: str = "ps3",
     emulator: str | None = None,
+    launch: LaunchResolution = _STARTABLE,
 ) -> EmulatorEntry:
     """One catalogue entry, as the resolver hands it over.
 
     The host an entry is bound to answers its identity and its placement
     questions; only the first is asked here, and the adapter reads the spec's
-    other fields directly. Its launch answer is one the adapter does not read,
-    so it is left unestablished.
+    other fields directly. Its launch answer defaults to startable, through a
+    launcher in RetroDECK's sandbox.
     """
     return EmulatorEntry(
         cast("Any", _Identifying(emulator)),
@@ -102,11 +149,21 @@ def _entry(
             selection=selection,
         ),
         caveats=(),
-        launch=LaunchResolution(availability=AVAILABILITY_UNESTABLISHED),
+        launch=launch,
     )
 
 
-def _libretro(*, label: str, core: str, declared_index: int | None, selection: str | None = None) -> EmulatorEntry:
+def _libretro(
+    *,
+    label: str,
+    core: str,
+    declared_index: int | None,
+    selection: str | None = None,
+    launch: LaunchResolution | None = None,
+) -> EmulatorEntry:
+    """A core entry, started with its core file found in RetroDECK's cores folder unless *launch* says otherwise."""
+    if launch is None:
+        launch = LaunchResolution(AVAILABILITY_STARTABLE, _launcher(), f"{_CORES}/{core}.so")
     return _entry(
         label=label,
         command=_RETROARCH.format(core=core),
@@ -114,6 +171,7 @@ def _libretro(*, label: str, core: str, declared_index: int | None, selection: s
         kind=KIND_LIBRETRO,
         core_so=f"{core}.so",
         selection=selection,
+        launch=launch,
     )
 
 
@@ -133,16 +191,13 @@ class _Installation:
         *,
         catalogue: CatalogueAnswer | Exception | None = None,
         placement: RomPlacement | Exception | None = None,
-        systems: SystemsAnswer | Exception | None = None,
         kind: str = "retrodeck",
     ) -> None:
         self.kind = kind
         self._catalogue = catalogue
         self._placement = placement
-        self._systems = systems
         self.catalogue_calls: list[str] = []
         self.placement_calls: list[str] = []
-        self.systems_calls = 0
 
     def emulators_for(self, system: str, *, content_path: str | None = None) -> CatalogueAnswer:
         self.catalogue_calls.append(system)
@@ -151,10 +206,6 @@ class _Installation:
     def rom_location(self, system: str) -> RomPlacement:
         self.placement_calls.append(system)
         return _answered(self._placement, RomPlacement())
-
-    def systems(self) -> SystemsAnswer:
-        self.systems_calls += 1
-        return _answered(self._systems, SystemsAnswer())
 
 
 def _answered(prepared: Any, fallback: Any) -> Any:
@@ -185,12 +236,10 @@ def _adapter(
     installation: _Installation | None,
     traces: list[str],
     *,
-    installed: bool = True,
     sources: EmulatorSourcesAdapter | None = None,
 ) -> AtlasCatalogueAdapter:
     return AtlasCatalogueAdapter(
         sources=sources if sources is not None else _sources([] if installation is None else [installation], traces),
-        emulator_installed=lambda command: installed,
         log_debug=traces.append,
     )
 
@@ -200,7 +249,7 @@ def _labels(adapter: AtlasCatalogueAdapter, system: str = "ps3") -> list[str]:
 
 
 class TestDeclaredOrder:
-    """ES-DE's own selections never move Tender's default (ADR-0012)."""
+    """ES-DE's own selections never move Tender's default (ADR-0012); the rows keep the resolver's order."""
 
     def test_a_promoted_entry_does_not_become_the_default(self, traces):
         # The answer is in EFFECTIVE order: the user's gamelist promotion put the
@@ -219,8 +268,8 @@ class TestDeclaredOrder:
         )
         adapter = _adapter(installation, traces)
 
-        assert _labels(adapter) == ["RPCS3", "RPCS3 Firmware", "RPCS3 Directory"]
-        assert adapter.get_default_emulator("ps3") == EmulatorInvocation.standalone("%EMULATOR_RPCS3% %ROM%", "RPCS3")
+        assert _labels(adapter) == ["RPCS3 Directory", "RPCS3", "RPCS3 Firmware"]
+        assert _default_label(adapter, "ps3") == "RPCS3"
 
     def test_the_promoted_entry_is_marked_default_when_it_is_also_declared_first(self, traces):
         installation = _Installation(
@@ -237,23 +286,27 @@ class TestDeclaredOrder:
         adapter = _adapter(installation, traces)
 
         assert _labels(adapter) == ["RPCS3", "RPCS3 Directory"]
-        assert adapter.get_default_emulator("ps3") == EmulatorInvocation.standalone("%EMULATOR_RPCS3% %ROM%", "RPCS3")
+        assert _default_label(adapter, "ps3") == "RPCS3"
 
     def test_a_skipped_declared_position_is_ordered_not_indexed(self, traces):
         # ES-DE's own walk skips a position where an empty-text <command> holds
-        # one, so the values are ascending but need not start at 0 or be dense.
+        # one, so the values are ascending but need not start at 0 or be dense:
+        # the default is the lowest, not the 0.
         installation = _Installation(
             catalogue=_answer(
-                _entry(label="Third", command="%EMULATOR_C% %ROM%", declared_index=5),
                 _entry(label="First", command="%EMULATOR_A% %ROM%", declared_index=1),
                 _entry(label="Second", command="%EMULATOR_B% %ROM%", declared_index=4),
+                _entry(label="Third", command="%EMULATOR_C% %ROM%", declared_index=5),
             )
         )
-        assert _labels(_adapter(installation, traces)) == ["First", "Second", "Third"]
+        adapter = _adapter(installation, traces)
+
+        assert _labels(adapter) == ["First", "Second", "Third"]
+        assert _default_label(adapter, "ps3") == "First"
 
     def test_an_entry_with_no_declared_position_is_never_the_default(self, traces):
         # The derived enumeration: no layer declared these, so none has a shipped
-        # position — and each carries an empty command, which is unbakeable.
+        # position.
         installation = _Installation(
             catalogue=_answer(
                 _entry(label="mGBA", command="", declared_index=None, kind=KIND_LIBRETRO, core_so="mgba_libretro.so"),
@@ -266,17 +319,7 @@ class TestDeclaredOrder:
         result = adapter.get_emulator_options("gba")
         assert result["available"] is True
         assert [option.label for option in result["options"]] == ["mGBA", "VBA-M"]
-        assert all(option.status == "unbakeable" for option in result["options"])
-        assert adapter.get_default_emulator("gba") is None
-
-    def test_an_undeclared_entry_sorts_behind_every_declared_one(self, traces):
-        installation = _Installation(
-            catalogue=_answer(
-                _entry(label="Derived", command="", declared_index=None),
-                _entry(label="Declared", command="%EMULATOR_A% %ROM%", declared_index=0),
-            )
-        )
-        assert _labels(_adapter(installation, traces)) == ["Declared", "Derived"]
+        assert _default_label(adapter, "gba") is None
 
     def test_an_undeclared_entry_says_so_in_the_log(self, traces):
         # "No default" is not a bug in this one shape, so the log has to be able
@@ -351,7 +394,7 @@ class TestCatalogueRefusals:
             "reason": "sealed",
             "source": _RETRODECK,
         }
-        assert adapter.get_default_emulator("ps3") is None
+        assert _default_label(adapter, "ps3") is None
         assert adapter.get_active_core("ps3") == (None, None)
 
     def test_an_empty_answer_without_a_refusal_is_a_real_none(self, traces):
@@ -386,9 +429,7 @@ class TestCatalogueRefusals:
         adapter = _adapter(installation, traces)
 
         assert _labels(adapter) == ["My PCSX2"]
-        assert adapter.get_default_emulator("ps3") == EmulatorInvocation.standalone(
-            "%EMULATOR_PCSX2% -batch %ROM%", "My PCSX2"
-        )
+        assert _default_label(adapter, "ps3") == "My PCSX2"
 
     def test_the_codes_reach_the_log(self, traces):
         installation = _Installation(catalogue=_answer(caveats=(_refusal(CAVEAT_EMULATOR_CATALOGUE_UNREADABLE),)))
@@ -399,15 +440,15 @@ class TestCatalogueRefusals:
         # The resolver never logs, so a code that reaches no log reaches nobody
         # — and the catalogue is not the only answer that carries one.
         installation = _Installation(
-            systems=SystemsAnswer(caveats=(_refusal(CAVEAT_EMULATOR_CATALOGUE_UNESTABLISHED),)),
+            catalogue=_answer(caveats=(_refusal(CAVEAT_EMULATOR_CATALOGUE_UNESTABLISHED),)),
             placement=RomPlacement(caveats=(_refusal(CAVEAT_EMULATOR_CATALOGUE_UNREADABLE),)),
         )
         adapter = _adapter(installation, traces)
 
-        adapter.is_known_system("ps3")
+        adapter.get_emulator_options("ps3")
         adapter.get_supported_extensions("ps3")
 
-        assert any("systems" in line and CAVEAT_EMULATOR_CATALOGUE_UNESTABLISHED in line for line in traces)
+        assert any("entries" in line and CAVEAT_EMULATOR_CATALOGUE_UNESTABLISHED in line for line in traces)
         assert any("extensions" in line and CAVEAT_EMULATOR_CATALOGUE_UNREADABLE in line for line in traces)
 
 
@@ -423,7 +464,7 @@ class TestNothingToAsk:
             "reason": "no_source",
             "source": None,
         }
-        assert adapter.get_default_emulator("ps3") is None
+        assert _default_label(adapter, "ps3") is None
         assert adapter.get_active_core("ps3") == (None, None)
         assert adapter.is_known_system("ps3") is None
         assert adapter.get_supported_extensions("ps3") == frozenset()
@@ -458,8 +499,8 @@ class TestNothingToAsk:
             "source": None,
         }
 
-    def test_a_raising_systems_read_answers_neither_yes_nor_no(self, traces):
-        installation = _Installation(systems=ValueError("an invariant of its own"))
+    def test_a_raising_location_read_answers_neither_yes_nor_no(self, traces):
+        installation = _Installation(placement=ValueError("an invariant of its own"))
         assert _adapter(installation, traces).is_known_system("ps3") is None
 
     def test_a_raising_location_read_answers_the_default_safe_empty(self, traces):
@@ -498,10 +539,9 @@ class TestActiveCore:
         )
         assert _adapter(installation, traces).get_active_core("ps3") == (None, None)
 
-    def test_a_libretro_command_tender_cannot_bake_still_names_its_core(self, traces):
-        # Bakeability is a fact about Tender's -e override; which core a
-        # command loads is a fact about the command, and the BIOS filter asks
-        # the second question.
+    def test_a_libretro_command_names_its_core_whatever_starting_with_it_comes_to(self, traces):
+        # Which core a command loads is a fact about the command, and the BIOS
+        # filter asks that question.
         installation = _Installation(
             catalogue=_answer(
                 _entry(
@@ -516,58 +556,197 @@ class TestActiveCore:
         adapter = _adapter(installation, traces)
 
         assert adapter.get_active_core("arcade") == ("mame_libretro", "MAME")
-        assert adapter.get_emulator_options("arcade")["options"][0].status == "unbakeable"
 
 
-class TestInstalledProbe:
-    """The injected find-rules verdict reaches the classifier's downgrade rule."""
+def _launch(availability: Availability, *codes: str, launcher: Launcher | None = None) -> LaunchResolution:
+    return LaunchResolution(
+        availability=availability,
+        launcher=launcher,
+        caveats=tuple(Caveat(code=code, message="stated by the resolver") for code in codes),
+    )
 
-    def test_a_missing_standalone_is_downgraded_and_loses_the_default(self, traces):
+
+class TestTheResolversAvailability:
+    """Whether what an entry launches is there is the resolver's ``availability``, libretro cores included."""
+
+    def test_a_standalone_the_resolver_states_not_installed_is_withheld_and_stays_the_default(self, traces):
         installation = _Installation(
             catalogue=_answer(
-                _entry(label="Ryubing", command="%EMULATOR_RYUBING% %ROM%", declared_index=0),
+                _entry(
+                    label="Ryubing",
+                    command="%EMULATOR_RYUBING% %ROM%",
+                    declared_index=0,
+                    launch=_launch(AVAILABILITY_NOT_INSTALLED, CAVEAT_EMULATOR_NOT_FOUND),
+                ),
                 _libretro(label="Yuzu", core="yuzu_libretro", declared_index=1),
             )
         )
-        adapter = _adapter(installation, traces, installed=False)
+        adapter = _adapter(installation, traces)
 
         options = adapter.get_emulator_options("switch")["options"]
-        assert (options[0].status, options[0].reason) == ("needs_setup", "not_installed")
-        assert adapter.get_default_emulator("switch") == EmulatorInvocation.libretro(
-            "yuzu_libretro", "Yuzu", "yuzu_libretro.so"
-        )
+        assert options[0].not_installed is True
+        # Nothing later is taken instead (#2195 D7).
+        assert _default_label(adapter, "switch") == "Ryubing"
 
-    def test_a_libretro_entry_is_never_downgraded(self, traces):
-        installation = _Installation(catalogue=_answer(_libretro(label="mGBA", core="mgba_libretro", declared_index=0)))
-        adapter = _adapter(installation, traces, installed=False)
-
-        assert adapter.get_emulator_options("gba")["options"][0].status == "bakeable"
-
-    def test_the_probe_is_re_run_on_every_call(self, traces):
-        # The on-disk verdict is asked on every call, so an emulator the user
-        # installs mid-session is seen on the next one.
+    def test_a_libretro_core_the_resolver_states_not_installed_is_withheld(self, traces):
         installation = _Installation(
-            catalogue=_answer(_entry(label="Ryubing", command="%EMULATOR_RYUBING% %ROM%", declared_index=0))
+            catalogue=_answer(
+                _libretro(
+                    label="mGBA",
+                    core="mgba_libretro",
+                    declared_index=0,
+                    launch=_launch(AVAILABILITY_NOT_INSTALLED, CAVEAT_CORE_NOT_INSTALLED),
+                )
+            )
         )
-        installed = {"value": False}
-        adapter = AtlasCatalogueAdapter(
-            sources=_sources([installation], traces),
-            emulator_installed=lambda command: installed["value"],
-            log_debug=traces.append,
+        adapter = _adapter(installation, traces)
+
+        option = adapter.get_emulator_options("gba")["options"][0]
+        assert option.not_installed is True
+        assert _default_label(adapter, "gba") == "mGBA"
+
+    @pytest.mark.parametrize(
+        ("code", "reason"),
+        [
+            (CAVEAT_EMULATOR_RULES_MISSING, "no_find_rule"),
+            (CAVEAT_CORE_RULES_MISSING, "no_find_rule"),
+            (CAVEAT_FIND_RULES_UNREADABLE, "find_rules_unread"),
+            (CAVEAT_LAUNCH_RESOLUTION_UNSUPPORTED, "lookup_unsupported"),
+            (CAVEAT_LAUNCH_PATH_UNESTABLISHED, "path_unseen"),
+        ],
+    )
+    def test_an_entry_the_resolver_cannot_establish_stays_selectable_with_its_note_and_is_never_the_default(
+        self, traces, code, reason
+    ):
+        installation = _Installation(
+            catalogue=_answer(
+                _entry(
+                    label="BlastEm",
+                    command="%EMULATOR_BLASTEM% %ROM%",
+                    declared_index=0,
+                    launch=_launch(AVAILABILITY_UNESTABLISHED, code),
+                )
+            )
+        )
+        adapter = _adapter(installation, traces)
+
+        option = adapter.get_emulator_options("megadrive")["options"][0]
+        assert (option.not_installed, option.not_established) == (False, reason)
+        assert _default_label(adapter, "megadrive") is None
+
+    def test_an_unestablished_entry_without_a_known_reason_is_plainly_not_established(self, traces):
+        installation = _Installation(
+            catalogue=_answer(
+                _entry(
+                    label="RPCS3",
+                    command="%EMULATOR_RPCS3% %ROM%",
+                    declared_index=0,
+                    launch=_launch(AVAILABILITY_UNESTABLISHED),
+                )
+            )
         )
 
-        assert adapter.get_emulator_options("switch")["options"][0].status == "needs_setup"
-        installed["value"] = True
-        assert adapter.get_emulator_options("switch")["options"][0].status == "bakeable"
+        option = _adapter(installation, traces).get_emulator_options("ps3")["options"][0]
+        assert (option.not_installed, option.not_established) == (False, "not_established")
+
+    def test_a_note_beside_a_startable_entry_changes_nothing(self, traces):
+        installation = _Installation(
+            catalogue=_answer(
+                _entry(
+                    label="PICO-8",
+                    command="%EMULATOR_PICO-8% -run %ROM%",
+                    declared_index=0,
+                    launch=_launch(AVAILABILITY_STARTABLE, CAVEAT_RUN_GAME_DIFFERS, launcher=_launcher()),
+                )
+            )
+        )
+
+        option = _adapter(installation, traces).get_emulator_options("pico8")["options"][0]
+        assert (option.not_installed, option.not_established) == (False, None)
+
+
+class TestWhatAnEntryIs:
+    """What an entry launches and its core are read off the entry, never off its command."""
+
+    def test_each_of_the_resolvers_kinds_reads_as_tenders_own(self, traces):
+        installation = _Installation(
+            catalogue=_answer(
+                _libretro(label="mGBA", core="mgba_libretro", declared_index=0),
+                _entry(label="RPCS3", command="%EMULATOR_RPCS3% %ROM%", declared_index=1),
+                _entry(
+                    label="Citra",
+                    command="%EMULATOR_RETROARCH% -L %CORE_RETROARCH%/citra_libretro.dll %ROM%",
+                    declared_index=2,
+                    kind=KIND_RETROARCH_FOREIGN_CORE,
+                ),
+            )
+        )
+
+        options = _adapter(installation, traces).get_emulator_options("gba")["options"]
+        assert [(o.kind, o.core_so) for o in options] == [
+            (CORE, "mgba_libretro"),
+            (PROGRAM, None),
+            (FOREIGN_CORE, None),
+        ]
+
+    def test_a_core_whose_command_passes_more_than_its_core_is_still_a_core(self, traces):
+        installation = _Installation(
+            catalogue=_answer(
+                _entry(
+                    label="FinalBurn Neo",
+                    command="%EMULATOR_RETROARCH% --subsystem neocd -L %CORE_RETROARCH%/fbneo_libretro.so %ROM%",
+                    declared_index=0,
+                    kind=KIND_LIBRETRO,
+                    core_so="fbneo_libretro.so",
+                    launch=LaunchResolution(AVAILABILITY_STARTABLE, _launcher(), f"{_CORES}/fbneo_libretro.so"),
+                )
+            )
+        )
+
+        assert _default_label(_adapter(installation, traces), "neogeocd") == "FinalBurn Neo"
+
+
+class TestEveryLaunchLookupCodeIsClassified:
+    """Each code of the resolver's launch lookup is in exactly one of the reading's three sets."""
+
+    def test_each_code_has_one_place(self):
+        launch_command_codes = {
+            "CAVEAT_FRONTEND_BUILD_UNPINNED",
+            "CAVEAT_FRONTEND_BUILD_SEALED",
+            "CAVEAT_LAUNCHER_SCRIPT_UNPINNED",
+            "CAVEAT_LAUNCH_ENVIRONMENT_UNPINNED",
+            "CAVEAT_LAUNCH_ENVIRONMENT_UNREAD",
+        }
+        lookup = {
+            value
+            for name, value in vars(find_rules).items()
+            if name.startswith("CAVEAT_")
+            and not name.startswith("CAVEAT_LAUNCH_COMMAND_")
+            and name not in launch_command_codes
+        } | {CAVEAT_CORE_NOT_INSTALLED}
+        places = [
+            set(atlas_catalogue._NOT_ESTABLISHED_BECAUSE),
+            set(atlas_catalogue._NOT_INSTALLED_BECAUSE),
+            set(atlas_catalogue._LAUNCH_NOTES),
+        ]
+        for code in lookup:
+            assert sum(code in place for place in places) == 1, code
+        assert set().union(*places) == lookup
 
 
 class TestAcceptList:
-    def test_the_declared_extensions_arrive_lowercased(self, traces):
+    def test_the_declared_extensions_arrive_verbatim(self, traces):
+        # ES-DE compares them case-exactly (#2195 D3), so a list naming only
+        # ``.M3U`` does not take the ``.m3u`` a download writes.
         installation = _Installation(placement=RomPlacement(dir="/roms/psx", extensions=(".CUE", ".chd", ".M3U")))
         adapter = _adapter(installation, traces)
 
-        assert adapter.get_supported_extensions("psx") == frozenset({".cue", ".chd", ".m3u"})
-        assert adapter.system_supports_m3u("psx") is True
+        assert adapter.get_supported_extensions("psx") == frozenset({".CUE", ".chd", ".M3U"})
+        assert adapter.system_supports_m3u("psx") is False
+
+    def test_a_system_listing_m3u_says_so(self, traces):
+        installation = _Installation(placement=RomPlacement(dir="/roms/psx", extensions=(".cue", ".m3u", ".M3U")))
+        assert _adapter(installation, traces).system_supports_m3u("psx") is True
 
     def test_a_system_without_m3u_says_so(self, traces):
         installation = _Installation(placement=RomPlacement(dir="/roms/switch", extensions=(".nsp", ".xci")))
@@ -578,18 +757,120 @@ class TestAcceptList:
         assert _adapter(installation, traces).get_supported_extensions("psx") == frozenset()
 
 
+_NOT_HELD = SystemResolution(RESOLUTION_UNKNOWN, None, None)
+
+
 class TestKnownSystem:
-    def test_a_listed_system_is_known(self, traces):
-        installation = _Installation(systems=SystemsAnswer(systems=("psx", "ps2", "ps3")))
+    """Whether the catalogue holds a system is the resolver's resolution of it, never a name compared by Tender."""
+
+    def test_a_system_the_resolver_resolves_is_known(self, traces):
+        installation = _Installation(placement=RomPlacement(dir="/roms/ps2", extensions=(".chd",)))
         assert _adapter(installation, traces).is_known_system("ps2") is True
 
-    def test_a_system_the_catalogue_does_not_name_is_a_positive_no(self, traces):
-        installation = _Installation(systems=SystemsAnswer(systems=("psx", "ps2")))
+    def test_a_system_the_catalogue_does_not_hold_is_a_positive_no(self, traces):
+        installation = _Installation(placement=RomPlacement(resolution=_NOT_HELD))
         assert _adapter(installation, traces).is_known_system("nintendo64") is False
 
     def test_a_refused_catalogue_answers_none_rather_than_no(self, traces):
-        installation = _Installation(systems=SystemsAnswer(caveats=(_refusal(CAVEAT_EMULATOR_CATALOGUE_UNREADABLE),)))
+        installation = _Installation(placement=RomPlacement(caveats=(_refusal(CAVEAT_EMULATOR_CATALOGUE_UNREADABLE),)))
         assert _adapter(installation, traces).is_known_system("ps2") is None
+
+    def test_several_systems_answer_neither_yes_nor_no(self, traces):
+        several = SystemResolution(
+            RESOLUTION_AMBIGUOUS,
+            None,
+            None,
+            candidates=(
+                SystemCandidate(("esde", "mark3"), "declared"),
+                SystemCandidate(("esde", "mastersystem"), "declared"),
+            ),
+            translation=translate((("romm", "sms"),)),
+        )
+        installation = _Installation(placement=RomPlacement(resolution=several))
+        pairs = (SystemPair("romm", "sms"), SystemPair("folder", "sms"))
+        assert _adapter(installation, traces).is_known_system(pairs) is None
+
+    def test_several_systems_answering_alike_answer_neither_yes_nor_no(self, traces):
+        """Whether the catalogue holds a system is one system's question; a shared answer names none (#2751 D3)."""
+        alike = SystemResolution(
+            RESOLUTION_UNANIMOUS,
+            None,
+            None,
+            candidates=(
+                SystemCandidate(("esde", "mark3"), "declared"),
+                SystemCandidate(("esde", "mastersystem"), "declared"),
+            ),
+            translation=translate((("romm", "sms"),)),
+        )
+        installation = _Installation(placement=RomPlacement(resolution=alike))
+        pairs = (SystemPair("romm", "sms"), SystemPair("folder", "sms"))
+        assert _adapter(installation, traces).is_known_system(pairs) is None
+
+    def test_pairs_that_name_different_systems_answer_neither_yes_nor_no(self, traces):
+        """A contradiction says nothing about what the catalogue holds."""
+        conflict = SystemResolution(RESOLUTION_CONFLICT, None, None, translation=translate((("romm", "snes"),)))
+        installation = _Installation(placement=RomPlacement(resolution=conflict))
+        pairs = (SystemPair("romm", "snes"), SystemPair("folder", "xbox360"))
+        assert _adapter(installation, traces).is_known_system(pairs) is None
+
+
+class TestASystemThatResolvedToNoOneSystem:
+    """#2751: an emulator list under a resolution other than resolved is no list, never "this frontend knows none"."""
+
+    def test_several_systems_answering_is_unavailable_for_that_reason(self, traces):
+        several = SystemResolution(
+            RESOLUTION_AMBIGUOUS,
+            None,
+            None,
+            candidates=(
+                SystemCandidate(("esde", "mark3"), "declared"),
+                SystemCandidate(("esde", "mastersystem"), "declared"),
+            ),
+            translation=translate((("romm", "sms"),)),
+        )
+        installation = _Installation(catalogue=replace(_answer(), resolution=several))
+        pairs = (SystemPair("romm", "sms"), SystemPair("folder", "sms"))
+
+        answer = _adapter(installation, traces).get_emulator_options(pairs)
+
+        assert (answer["available"], answer["options"], answer["reason"]) == (False, [], "platform_systems_several")
+        assert installation.catalogue_calls == [pairs]
+
+    def test_several_systems_answering_alike_give_their_shared_list(self, traces):
+        """#2225 D8, #2751 D3: where they agree the list holds for the platform and names no system."""
+        alike = SystemResolution(
+            RESOLUTION_UNANIMOUS,
+            None,
+            None,
+            candidates=(
+                SystemCandidate(("esde", "mark3"), "declared"),
+                SystemCandidate(("esde", "mastersystem"), "declared"),
+            ),
+            translation=translate((("romm", "sms"),)),
+        )
+        installation = _Installation(catalogue=replace(_answer(), resolution=alike))
+        pairs = (SystemPair("romm", "sms"), SystemPair("folder", "sms"))
+
+        answer = _adapter(installation, traces).get_emulator_options(pairs)
+
+        assert (answer["available"], answer["reason"]) == (True, None)
+        assert (
+            answer["options"]
+            == _adapter(_Installation(catalogue=_answer()), traces).get_emulator_options("mastersystem")["options"]
+        )
+
+    def test_a_system_the_source_does_not_hold_is_unavailable(self, traces):
+        installation = _Installation(catalogue=replace(_answer(), resolution=_NOT_HELD))
+
+        answer = _adapter(installation, traces).get_emulator_options("nintendo64")
+
+        # A system the source does not list is said as such, naming it — no failed read.
+        assert (answer["available"], answer["reason"], answer["system"]) == (False, "system_unknown", ["nintendo64"])
+
+    def test_its_extensions_are_the_default_safe_empty_set(self, traces):
+        installation = _Installation(placement=RomPlacement(extensions=(".z64",), resolution=_NOT_HELD))
+
+        assert _adapter(installation, traces).get_supported_extensions("nintendo64") == frozenset()
 
 
 class TestHowLongAnAnswerIsKept:
@@ -616,18 +897,18 @@ class TestHowLongAnAnswerIsKept:
 
         assert installation.catalogue_calls == ["ps3", "psx"]
 
-    def test_a_panel_call_asks_the_listing_afresh(self, traces):
+    def test_a_panel_call_asks_the_location_afresh(self, traces):
         # Nothing outlives the call that asked it: each call takes a reading of
         # its own, so a catalogue edited between two calls is read again rather
         # than answered from the first.
-        installation = _Installation(systems=SystemsAnswer(systems=("psx", "ps2")))
+        installation = _Installation(placement=RomPlacement(dir="/roms/psx"))
         adapter = _adapter(installation, traces)
 
         adapter.is_known_system("psx")
-        adapter.is_known_system("ps2")
-        adapter.is_known_system("n64")
+        adapter.is_known_system("psx")
+        adapter.is_known_system("psx")
 
-        assert installation.systems_calls == 3
+        assert installation.placement_calls == ["psx", "psx", "psx"]
 
     def test_a_run_reading_asks_each_question_once(self, traces):
         installation = _Installation(
@@ -638,7 +919,7 @@ class TestHowLongAnAnswerIsKept:
 
         reading = sources.read()
         adapter.get_emulator_options("ps3", reading=reading)
-        adapter.get_default_emulator("ps3", reading=reading)
+        adapter.get_emulator_options("ps3", reading=reading)
         adapter.get_active_core("ps3", reading=reading)
         adapter.get_emulator_options("psx", reading=reading)
 
@@ -654,7 +935,7 @@ class TestHowLongAnAnswerIsKept:
         for _run in range(2):
             reading = sources.read()
             adapter.get_emulator_options("ps3", reading=reading)
-            adapter.get_default_emulator("ps3", reading=reading)
+            adapter.get_emulator_options("ps3", reading=reading)
 
         assert installation.catalogue_calls == ["ps3", "ps3"]
 
@@ -744,6 +1025,98 @@ class TestWhichSourceAnswers:
         assert adapter.get_emulator_options("psx")["source"] == {"kind": "emudeck", "starts_games": False}
 
 
+class _AskedInstallation(_Installation):
+    """An installation that records the content path each catalogue question was asked with."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.content_paths: list[str | None] = []
+
+    def emulators_for(self, system: str, *, content_path: str | None = None) -> CatalogueAnswer:
+        self.content_paths.append(content_path)
+        return super().emulators_for(system, content_path=content_path)
+
+
+class TestTheChoiceMadeInEsDe:
+    """The entry the user chose inside ES-DE is marked where it is not the shipped default (#2195 D7)."""
+
+    def _chosen(self, traces, *entries: EmulatorEntry) -> list[tuple[str, bool]]:
+        installation = _Installation(catalogue=_answer(*entries))
+        options = _adapter(installation, traces).get_emulator_options("mastersystem")["options"]
+        return [(option.label, option.chosen_in_frontend) for option in options]
+
+    def test_a_promoted_entry_is_marked_and_stays_out_of_the_default(self, traces):
+        installation = _Installation(
+            catalogue=_answer(
+                _libretro(label="Gearsystem", core="gearsystem_libretro", declared_index=2, selection="gamelist"),
+                _libretro(label="Genesis Plus GX", core="genesis_plus_gx_libretro", declared_index=0),
+            )
+        )
+        adapter = _adapter(installation, traces)
+
+        options = adapter.get_emulator_options("mastersystem")["options"]
+        assert [(o.label, o.chosen_in_frontend, o.declared_index) for o in options] == [
+            ("Gearsystem", True, 2),
+            ("Genesis Plus GX", False, 0),
+        ]
+        assert _default_label(adapter, "mastersystem") == "Genesis Plus GX"
+
+    def test_choosing_the_shipped_default_in_es_de_marks_nothing(self, traces):
+        assert self._chosen(
+            traces,
+            _libretro(label="Genesis Plus GX", core="genesis_plus_gx_libretro", declared_index=0, selection="gamelist"),
+            _libretro(label="Gearsystem", core="gearsystem_libretro", declared_index=1),
+        ) == [("Genesis Plus GX", False), ("Gearsystem", False)]
+
+    def test_no_selection_marks_nothing(self, traces):
+        assert self._chosen(
+            traces,
+            _libretro(label="Genesis Plus GX", core="genesis_plus_gx_libretro", declared_index=0),
+            _libretro(label="Gearsystem", core="gearsystem_libretro", declared_index=1),
+        ) == [("Genesis Plus GX", False), ("Gearsystem", False)]
+
+    def test_a_game_s_question_carries_its_path_and_is_asked_apart(self, traces):
+        installation = _AskedInstallation(
+            catalogue=_answer(_libretro(label="Gearsystem", core="gearsystem_libretro", declared_index=0))
+        )
+        adapter = _adapter(installation, traces)
+        reading = adapter.sources_reading()
+
+        adapter.get_emulator_options("mastersystem", reading=reading)
+        adapter.get_emulator_options("mastersystem", reading=reading, content_path="/roms/mastersystem/a.sms")
+        adapter.get_emulator_options("mastersystem", reading=reading, content_path="/roms/mastersystem/a.sms")
+
+        assert installation.content_paths == [None, "/roms/mastersystem/a.sms"]
+
+
+class TestEachSourceAnswersForItself:
+    """A named source is asked in place of the answering one, for the page that shows every source's default."""
+
+    def test_a_named_source_answers_with_its_own_list(self, traces):
+        retrodeck = _Installation(catalogue=_answer(_libretro(label="mGBA", core="mgba_libretro", declared_index=0)))
+        emudeck = _Installation(
+            catalogue=_answer(_libretro(label="VBA-M", core="vbam_libretro", declared_index=0)), kind="emudeck"
+        )
+        adapter = _adapter(None, traces, sources=_sources([retrodeck, emudeck], traces))
+
+        answer = adapter.get_emulator_options("gba", source="emudeck")
+
+        assert [option.label for option in answer["options"]] == ["VBA-M"]
+        assert answer["source"] == {"kind": "emudeck", "starts_games": False}
+        assert retrodeck.catalogue_calls == []
+
+    def test_a_source_not_detected_answers_unavailable(self, traces):
+        retrodeck = _Installation(catalogue=_answer(_libretro(label="mGBA", core="mgba_libretro", declared_index=0)))
+        adapter = _adapter(None, traces, sources=_sources([retrodeck], traces))
+
+        assert adapter.get_emulator_options("gba", source="emudeck") == {
+            "available": False,
+            "options": [],
+            "reason": "unavailable",
+            "source": None,
+        }
+
+
 # --- The real resolver, over a fabricated RetroDECK deploy -------------------
 
 _LINUX_SYSTEMS_SUFFIX = os.path.join(
@@ -804,7 +1177,6 @@ class TestTheRealResolverOverARealTree:
     def _adapter(self, home: str, traces: list[str]) -> AtlasCatalogueAdapter:
         return AtlasCatalogueAdapter(
             sources=EmulatorSourcesAdapter(user_home=home, settings={}, log_debug=traces.append),
-            emulator_installed=lambda command: True,
             log_debug=traces.append,
         )
 
@@ -828,7 +1200,7 @@ class TestTheRealResolverOverARealTree:
             "reason": "catalogue_invalid",
             "source": _RETRODECK,
         }
-        assert adapter.get_default_emulator("gba") is None
+        assert _default_label(adapter, "gba") is None
         assert adapter.get_active_core("gba") == (None, None)
         assert adapter.is_known_system("gba") is None
 
@@ -844,17 +1216,20 @@ class TestTheRealResolverOverARealTree:
         }
         assert adapter.is_known_system("gba") is None
 
-    def test_an_empty_but_valid_catalogue_is_a_real_knows_none(self, tmp_path, traces):
+    def test_an_empty_but_valid_catalogue_holds_no_system_and_lists_no_emulator_as_none(self, tmp_path, traces):
         # The boundary of the case above: a document ES-DE loads fine that simply
-        # declares no system is a statement about the machine, not a failure.
+        # declares no system is a statement about the machine, not a failure —
+        # it holds no gba, so the gba question resolves to no system, and its
+        # empty entry list is no list (#2751).
         home = _seed_retrodeck(tmp_path, catalogue='<?xml version="1.0"?>\n<systemList/>\n')
         adapter = self._adapter(home, traces)
 
         assert adapter.get_emulator_options("gba") == {
-            "available": True,
+            "available": False,
             "options": [],
-            "reason": None,
+            "reason": "system_unknown",
             "source": _RETRODECK,
+            "system": ["gba"],
         }
         assert adapter.is_known_system("gba") is False
 
@@ -870,7 +1245,7 @@ class TestTheRealResolverOverARealTree:
             "reason": "not_set_up",
             "source": _RETRODECK,
         }
-        assert adapter.get_default_emulator("gba") is None
+        assert _default_label(adapter, "gba") is None
         assert adapter.get_active_core("gba") == (None, None)
         assert adapter.is_known_system("gba") is None
 
@@ -903,3 +1278,50 @@ class TestTheRealResolverOverARealTree:
             )
 
         assert _labels(adapter, "gba") == ["mGBA", "VBA-M"]
+
+    _SWITCH_AND_PS3 = """\
+<?xml version="1.0"?>
+<systemList>
+  <system>
+    <name>switch</name>
+    <extension>.nsp</extension>
+    <command label="Ryubing (Standalone)">%EMULATOR_RYUBING% %ROM%</command>
+  </system>
+  <system>
+    <name>ps3</name>
+    <extension>.ps3</extension>
+    <command label="RPCS3 Directory (Standalone)">%EMULATOR_RPCS3% --no-gui %ROM%</command>
+  </system>
+</systemList>
+"""
+
+    _FIND_RULES = """\
+<?xml version="1.0"?>
+<ruleList>
+  <emulator name="RYUBING">
+    <rule type="staticpath"><entry>/app/retrodeck/components/ryubing/component_launcher.sh</entry></rule>
+  </emulator>
+  <emulator name="RPCS3">
+    <rule type="staticpath"><entry>/app/retrodeck/components/rpcs3/component_launcher.sh</entry></rule>
+  </emulator>
+</ruleList>
+"""
+
+    def test_the_resolvers_lookup_decides_what_is_installed(self, tmp_path, traces):
+        home = _seed_retrodeck(tmp_path, catalogue=self._SWITCH_AND_PS3)
+        files = os.path.join(
+            home, ".local", "share", "flatpak", "app", "net.retrodeck.retrodeck", "current", "active", "files"
+        )
+        systems = os.path.dirname(os.path.join(files, _LINUX_SYSTEMS_SUFFIX))
+        with open(os.path.join(systems, "es_find_rules.xml"), "w", encoding="utf-8") as handle:
+            handle.write(self._FIND_RULES)
+        rpcs3 = os.path.join(files, "retrodeck", "components", "rpcs3", "component_launcher.sh")
+        os.makedirs(os.path.dirname(rpcs3))
+        with open(rpcs3, "w", encoding="utf-8") as handle:
+            handle.write("#!/bin/sh\n")
+        adapter = self._adapter(home, traces)
+
+        ryubing = adapter.get_emulator_options("switch")["options"][0]
+        assert ryubing.not_installed is True
+        directory = adapter.get_emulator_options("ps3")["options"][0]
+        assert (directory.not_installed, directory.not_established) == (False, None)

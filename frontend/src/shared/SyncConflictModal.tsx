@@ -2,6 +2,7 @@ import { FC, useState } from "react";
 import { showToast } from "../utils/toast";
 import { ModalRoot, DialogButton, showModal } from "@decky/ui";
 import type { SyncConflict } from "../types";
+import { ThrobberLabel } from "./Throbber";
 import {
   CONFLICT_EXPLANATION,
   conflictTitle,
@@ -30,7 +31,8 @@ interface SyncConflictModalProps {
  *                                                Conflict re-fires on next sync if state still holds.
  *
  * If `onResolve` throws, the parent should set `errorMessage` and keep the modal
- * mounted so the user can retry. Buttons are disabled while `isLoading` is true.
+ * mounted so the user can retry. Buttons are disabled while `isLoading` is true,
+ * and the one pressed carries the throbber.
  */
 const SyncConflictModal: FC<SyncConflictModalProps> = ({
   conflict,
@@ -39,7 +41,11 @@ const SyncConflictModal: FC<SyncConflictModalProps> = ({
   isLoading = false,
   errorMessage = null,
 }) => {
+  const [pressed, setPressed] = useState<SyncConflictAction | null>(null);
   const handleResolve = (action: SyncConflictAction) => {
+    // A disabled button still reports a press on the device; the throbber stays
+    // on the press that is being resolved.
+    if (!isLoading) setPressed(action);
     onResolve(action).catch(() => {
       // onResolve owns its own error handling; swallow rejections at the
       // event-handler boundary so React doesn't see an unhandled promise.
@@ -88,7 +94,7 @@ const SyncConflictModal: FC<SyncConflictModalProps> = ({
           </div>
           <div style={{ marginTop: "8px" }}>
             <DialogButton onClick={() => handleResolve("keep_local")} disabled={isLoading}>
-              Keep Local
+              <ThrobberLabel busy={isLoading && pressed === "keep_local"}>Keep Local</ThrobberLabel>
             </DialogButton>
           </div>
         </div>
@@ -111,7 +117,7 @@ const SyncConflictModal: FC<SyncConflictModalProps> = ({
           </div>
           <div style={{ marginTop: "8px" }}>
             <DialogButton onClick={() => handleResolve("use_server")} disabled={isLoading}>
-              Use Server
+              <ThrobberLabel busy={isLoading && pressed === "use_server"}>Use Server</ThrobberLabel>
             </DialogButton>
           </div>
         </div>
@@ -145,6 +151,7 @@ const SyncConflictModal: FC<SyncConflictModalProps> = ({
 
 interface SyncConflictModalHostProps {
   conflict: SyncConflict;
+  beforeStart: boolean;
   closeModal?: () => void;
   onDone: (resolution: SyncConflictResolution) => void;
 }
@@ -154,14 +161,14 @@ interface SyncConflictModalHostProps {
  * the open dialog, or the toast once it closes — and times the close. Used by
  * `showSyncConflictModal`.
  */
-const SyncConflictModalHost: FC<SyncConflictModalHostProps> = ({ conflict, closeModal, onDone }) => {
+const SyncConflictModalHost: FC<SyncConflictModalHostProps> = ({ conflict, beforeStart, closeModal, onDone }) => {
   const [isLoading, setIsLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const handleResolve = async (action: SyncConflictAction): Promise<void> => {
     setIsLoading(true);
     setErrorMessage(null);
-    const outcome = await resolveOneConflict(conflict, action);
+    const outcome = await resolveOneConflict(conflict, action, beforeStart);
     if (!outcome.ok) {
       setErrorMessage(outcome.message);
       setIsLoading(false);
@@ -189,21 +196,33 @@ const SyncConflictModalHost: FC<SyncConflictModalHostProps> = ({ conflict, close
   );
 };
 
+/** Where a conflict is resolved: `beforeStart` only from the launch check (`resolveOneConflict`). */
+export interface ConflictResolutionPlace {
+  beforeStart?: boolean;
+}
+
 /**
  * Show the sync-conflict modal and return a Promise that resolves once the
  * user picks an action (or cancels).
  */
-export function showSyncConflictModal(conflict: SyncConflict): Promise<SyncConflictResolution> {
+export function showSyncConflictModal(
+  conflict: SyncConflict,
+  place: ConflictResolutionPlace = {},
+): Promise<SyncConflictResolution> {
   return new Promise<SyncConflictResolution>((resolve) => {
-    showModal(<SyncConflictModalHost conflict={conflict} onDone={resolve} />);
+    showModal(<SyncConflictModalHost conflict={conflict} beforeStart={place.beforeStart === true} onDone={resolve} />);
   });
 }
 
 /**
  * Walk a list of conflicts through the resolution modal — the walk's contract is
  * `resolveConflictsSequentially`'s. Called by the Play button's Resolve, and by a
- * launch's gate verdict as `gamepadLaunchPrompts.resolveConflicts`.
+ * launch's gate verdict as `gamepadLaunchPrompts.resolveConflicts`, which passes
+ * `beforeStart`.
  */
-export function handleConflicts(conflicts: SyncConflict[]): Promise<"cancel" | "resolved"> {
-  return resolveConflictsSequentially(conflicts, showSyncConflictModal);
+export function handleConflicts(
+  conflicts: SyncConflict[],
+  place: ConflictResolutionPlace = {},
+): Promise<"cancel" | "resolved"> {
+  return resolveConflictsSequentially(conflicts, (conflict) => showSyncConflictModal(conflict, place));
 }

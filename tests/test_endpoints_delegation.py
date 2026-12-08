@@ -1,6 +1,6 @@
 """Coverage for the delegation seams of ``main.Endpoints``.
 
-Every endpoint but ``get_host_status`` forwards to a backend service.
+Every endpoint forwards to a backend service.
 These tests exercise each delegation by:
 
 - building ``Endpoints`` over an ``Application`` whose services are all
@@ -23,7 +23,6 @@ from unittest.mock import AsyncMock
 import pytest
 from _factories import _make_application, _make_services_bundle
 
-from host import HostStatus
 from lib.errors import Refused
 from main import Endpoints
 
@@ -37,7 +36,7 @@ def services():
 @pytest.fixture
 def endpoints(services):
     """The real ``Endpoints`` over an ``Application`` holding *services*."""
-    return Endpoints(_make_application(services), HostStatus())
+    return Endpoints(_make_application(services))
 
 
 # ── Settings / connection / log-level endpoints ───────────────────────
@@ -218,31 +217,26 @@ class TestCoreEndpointDelegation:
     @pytest.mark.asyncio
     async def test_set_system_core_delegates(self, endpoints, services):
         services.core_service.set_system_core = AsyncMock(return_value={"success": True})
-        result = await endpoints.set_system_core("snes", "core_a")
-        services.core_service.set_system_core.assert_awaited_once_with("snes", "core_a")
+        result = await endpoints.set_system_core("snes", "snes", "core_a")
+        services.core_service.set_system_core.assert_awaited_once_with("snes", "snes", "core_a")
         assert result == {"success": True}
 
     @pytest.mark.asyncio
     async def test_set_game_core_delegates(self, endpoints, services):
         # The per-game pin is keyed by rom_id (the DB anchor), not by
         # platform_slug + rom_path: the override lives on the Rom aggregate.
-        services.core_service.set_game_core = AsyncMock(
-            return_value={"success": True, "launch_options": "flatpak run …", "app_id": 99}
-        )
+        services.core_service.set_game_core = AsyncMock(return_value={"success": True})
         result = await endpoints.set_game_core(42, "Snes9x")
         services.core_service.set_game_core.assert_awaited_once_with(42, "Snes9x")
-        assert result == {"success": True, "launch_options": "flatpak run …", "app_id": 99}
+        assert result == {"success": True}
 
     @pytest.mark.asyncio
     async def test_clear_game_core_delegates(self, endpoints, services):
-        # Reset / Follow default drops the pin; delegates by rom_id and returns
-        # the PLAIN launch options for the live shortcut.
-        services.core_service.clear_game_core = AsyncMock(
-            return_value={"success": True, "launch_options": "flatpak run …", "app_id": 99}
-        )
+        # Reset / Follow default drops the pin; delegates by rom_id.
+        services.core_service.clear_game_core = AsyncMock(return_value={"success": True})
         result = await endpoints.clear_game_core(42)
         services.core_service.clear_game_core.assert_awaited_once_with(42)
-        assert result == {"success": True, "launch_options": "flatpak run …", "app_id": 99}
+        assert result == {"success": True}
 
     @pytest.mark.asyncio
     async def test_get_platform_core_info_delegates(self, endpoints, services):
@@ -268,33 +262,24 @@ class TestFirmwareEndpointDelegation:
     @pytest.mark.asyncio
     async def test_download_all_firmware_delegates(self, endpoints, services):
         services.firmware_service.download_all_firmware = AsyncMock(return_value={"success": True})
-        result = await endpoints.download_all_firmware("snes", 7)
-        services.firmware_service.download_all_firmware.assert_awaited_once_with("snes", 7)
+        result = await endpoints.download_all_firmware("snes", "snes", 7)
+        services.firmware_service.download_all_firmware.assert_awaited_once_with("snes", "snes", 7)
         assert result == {"success": True}
 
     @pytest.mark.asyncio
     async def test_download_required_firmware_delegates(self, endpoints, services):
         services.firmware_service.download_required_firmware = AsyncMock(return_value={"success": True})
-        result = await endpoints.download_required_firmware("snes", None)
-        services.firmware_service.download_required_firmware.assert_awaited_once_with("snes", None, None)
+        result = await endpoints.download_required_firmware("snes", "snes", None)
+        services.firmware_service.download_required_firmware.assert_awaited_once_with("snes", "snes", None, None)
         assert result == {"success": True}
 
     @pytest.mark.asyncio
     async def test_download_required_firmware_passes_the_shown_emulator(self, endpoints, services):
         services.firmware_service.download_required_firmware = AsyncMock(return_value={"success": True})
-        await endpoints.download_required_firmware("saturn", "kronos_libretro.so")
+        await endpoints.download_required_firmware("saturn", "saturn", "kronos_libretro.so")
         services.firmware_service.download_required_firmware.assert_awaited_once_with(
-            "saturn", "kronos_libretro.so", None
+            "saturn", "saturn", "kronos_libretro.so", None
         )
-
-    @pytest.mark.asyncio
-    async def test_check_platform_bios_delegates(self, endpoints, services):
-        services.firmware_service.check_platform_bios = AsyncMock(return_value={"present": []})
-        # The frontend sends only the slug; main.py threads no per-game
-        # core, so the system default drives the BIOS filter (active_core_so=None).
-        result = await endpoints.check_platform_bios("snes")
-        services.firmware_service.check_platform_bios.assert_awaited_once_with("snes")
-        assert result == {"present": []}
 
     @pytest.mark.asyncio
     async def test_get_bios_status_delegates(self, endpoints, services):
@@ -306,8 +291,8 @@ class TestFirmwareEndpointDelegation:
     @pytest.mark.asyncio
     async def test_delete_platform_bios_delegates(self, endpoints, services):
         services.firmware_service.delete_platform_bios = AsyncMock(return_value={"removed": 0})
-        result = await endpoints.delete_platform_bios("snes")
-        services.firmware_service.delete_platform_bios.assert_awaited_once_with("snes")
+        result = await endpoints.delete_platform_bios("snes", "snes")
+        services.firmware_service.delete_platform_bios.assert_awaited_once_with("snes", "snes")
         assert result == {"removed": 0}
 
 
@@ -441,6 +426,15 @@ class TestShortcutRemovalEndpointDelegation:
         services.shortcut_removal_service.report_removal_results = AsyncMock(return_value={"ok": True})
         result = await endpoints.report_removal_results([1, 2], "shortcut_removal:1")
         services.shortcut_removal_service.report_removal_results.assert_awaited_once_with([1, 2], "shortcut_removal:1")
+        assert result == {"ok": True}
+
+    @pytest.mark.asyncio
+    async def test_report_sync_removals_delegates(self, endpoints, services):
+        services.shortcut_removal_service.report_sync_removals = AsyncMock(return_value={"ok": True})
+        stale = [{"rom_id": 1, "app_id": 100}]
+        converged = [{"rom_id": 2, "app_id": 200}]
+        result = await endpoints.report_sync_removals(stale, converged)
+        services.shortcut_removal_service.report_sync_removals.assert_awaited_once_with(stale, converged)
         assert result == {"ok": True}
 
 
@@ -651,6 +645,7 @@ class TestSavesEndpointDelegation:
             "save.srm",
             99,
             "keep_local",
+            False,
         )
         assert result == {"ok": True}
 

@@ -140,7 +140,9 @@ in Steam. The knock is answered, though — the panel is told, below.
    beside the name. So a game Steam keeps listed after it exited, reading ReadyToLaunch, does not hold the reload. A
    store it cannot read, a shape it does not know, or no renderer attached is no answer, and it keeps waiting. Then it
    asks the page whose panel it carries, rather than trusting the last reading, and acts only if it is still the earlier
-   backend's. The same gate stands in front of the fallback.
+   backend's. The same gate stands in front of the fallback. Each entry of the reading also names its `appid`, which the
+   reload does not read; the save sync and the removed-game cleanup match it to a ROM, to leave a running game's saves
+   and files alone ([Is the game running](save-file-sync-architecture.md#is-the-game-running)).
 2. **Asks Steam to rebuild its JS context** with `SteamClient.Browser.RestartJSContext()`, evaluated in
    `SharedJSContext`. Evaluated directly, the call answers "Cannot find default execution context" — the answer that led
    [ADR-0024](../adr/0024-session-budget-rss-gate.md) to rule the call out. Scheduled with `setTimeout`, as Decky Loader
@@ -388,6 +390,13 @@ find anything, what the real installer answers against a real module registry, o
 handheld. Those stay device tests: whether the panel appears, whether a forced context rebuild brings it back, whether
 the card draws where a broken bundle is served, and whether a backend restart with Steam open brings the panel back — in
 Game Mode above all, where none of it has been measured.
+
+Neither can it see whether Steam still has what the injector's expressions name. Every name of Steam's client the
+backend spells — in the expressions it evaluates, the `steam://` URL, the debugger target's title and the origin of
+Steam's interface — is listed in `backend/domain/steam_internals.py`, the backend's half of the list
+[Every Steam internal Tender reaches](frontend-bundles.md#every-steam-internal-tender-reaches) describes, and
+`tests/domain/test_steam_internals.py` holds every string under `backend/` but `_vendor/` and `native/` that names Steam
+to it.
 
 ## Related
 

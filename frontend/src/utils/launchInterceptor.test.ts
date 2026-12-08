@@ -1,6 +1,7 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { recheckStranded, toaster } from "../api/host";
 import { setStrandedAnswer } from "../test-utils/stranded-panel";
+import { coreInfo, emulatorStart, standaloneEmu } from "../test-utils/coreFixtures";
 import * as backend from "../api/backend";
 import * as rommAppIds from "./rommAppIds";
 import * as launchGate from "./launchGate";
@@ -24,16 +25,26 @@ vi.mock("../api/backend", () => ({
   checkCoreChange: vi.fn(),
   probeReachability: vi.fn(),
   preLaunchSync: vi.fn(),
+  preLaunchSyncState: vi.fn(),
+  stopPreLaunchSync: vi.fn(),
   checkLocalDrift: vi.fn(),
   getVersionList: vi.fn(),
   // The shared reconcile helper (real module) pulls the single-ROM command here
   // before each watcher relaunch (#1152).
-  getRomRelaunchOptions: vi.fn(),
+  prepareGameStart: vi.fn(),
   releaseOrphanedPruneLeases: vi.fn(() => Promise.resolve({ success: true, released: 0 })),
   releasePruneConflictLease: vi.fn(),
   renewPruneConflictLease: vi.fn(),
   logInfo: vi.fn(),
   logError: vi.fn(),
+  // The game's emulator, read before the gate; a refused start is the page's own sentence.
+  getPlatformCoreInfo: vi.fn(() =>
+    Promise.resolve({
+      start: { state: "starts", reason: null, entry: null },
+      emulators: [],
+      active_core_label: null,
+    }),
+  ),
   // Called by runPreLaunchSync during the watcher's pre-launch sync (D6) and
   // by connectionState transitions.
   debugLog: vi.fn(),
@@ -93,10 +104,11 @@ const prompts = {
   askOfflineDrift: vi.fn<LaunchPrompts["askOfflineDrift"]>(),
   confirmFallbackLaunch: vi.fn<LaunchPrompts["confirmFallbackLaunch"]>(),
   confirmUncheckedSource: vi.fn<LaunchPrompts["confirmUncheckedSource"]>(),
+  askSyncWait: vi.fn<LaunchPrompts["askSyncWait"]>(),
 };
 
 /** Register with the stub prompts — every test drives the interceptor through this. */
-const register = (): void => registerLaunchInterceptor(prompts);
+const register = (): void => registerLaunchInterceptor(() => prompts);
 
 /**
  * A shortcut's start as Steam reports it: the 64-bit game ID in decimal, whose
@@ -168,7 +180,6 @@ describe("launchInterceptor — full funnel watcher", () => {
       system: "snes",
       platform_slug: "snes",
       installed_at: "2026-01-01T00:00:00Z",
-      launchable: true,
     });
     // Default: the source games start through is switched on.
     vi.mocked(backend.checkStartSource).mockResolvedValue({ switched_off: null });
@@ -181,13 +192,13 @@ describe("launchInterceptor — full funnel watcher", () => {
     // existing funnel tests run unchanged. Overridden per-test.
     vi.mocked(sessionManager.readGameRunning).mockReturnValue(NOT_RUNNING);
     vi.mocked(launchGate.runLaunchGate).mockResolvedValue({ decision: "allow" });
-    // The shared relaunch re-confirm (#1152) runs on every relaunch; default it
-    // to a resolved command + a clean confirm-set so the existing verdict tests
-    // exercise the happy path without per-test wiring.
-    vi.mocked(backend.getRomRelaunchOptions).mockResolvedValue({
+    // Every relaunch prepares its start (#2221 D15); default it to a prepared
+    // start + a clean confirm-set so the existing verdict tests exercise the
+    // happy path without per-test wiring.
+    vi.mocked(backend.prepareGameStart).mockResolvedValue({
       success: true,
       app_id: APP_ID,
-      launch_options: "flatpak run x",
+      launch_options: String(APP_ID),
       prune_lease_token: "launch-lease",
     });
     vi.mocked(backend.releasePruneConflictLease).mockResolvedValue({ success: true, message: "released" });
@@ -357,7 +368,7 @@ describe("launchInterceptor — full funnel watcher", () => {
       handler(78, GAME_ID, "LaunchApp", PLAY_SOURCE);
       await flush();
       expect(backend.logInfo).toHaveBeenCalledWith(
-        `Launch interceptor: appId=${APP_ID} not running — running the launch gate [decided by stop]`,
+        `Launch interceptor: appId=${APP_ID} not running — running the launch gate [decided by stop] launchSource=${PLAY_SOURCE}`,
       );
     });
 
@@ -466,7 +477,7 @@ describe("launchInterceptor — full funnel watcher", () => {
       backend.probeReachability,
       backend.preLaunchSync,
       backend.checkLocalDrift,
-      backend.getRomRelaunchOptions,
+      backend.prepareGameStart,
       backend.logInfo,
       backend.logError,
     ];
@@ -521,9 +532,9 @@ describe("launchInterceptor — full funnel watcher", () => {
   });
 
   describe("first backend contact", () => {
-    const NOT_RESPONDING = { title: "Tender", body: "Tender isn't responding — started without syncing saves." };
+    const NOT_RESPONDING = { title: "Tender", body: "Tender isn't responding — couldn't start the game." };
 
-    it("a backend that never answers gets the start going with the event's game ID at the deadline, not before", async () => {
+    it("a backend that never answers refuses the start at the deadline, not before, and says so", async () => {
       vi.useFakeTimers();
       try {
         vi.mocked(backend.getInstalledRom).mockReturnValue(new Promise<never>(() => {}));
@@ -536,8 +547,8 @@ describe("launchInterceptor — full funnel watcher", () => {
         expect(toaster.toast).not.toHaveBeenCalled();
 
         await vi.advanceTimersByTimeAsync(1);
-        expect(runGameMock()).toHaveBeenCalledTimes(1);
-        expect(runGameMock()).toHaveBeenCalledWith(GAME_ID, "", -1, 100);
+        expect(runGameMock()).not.toHaveBeenCalled();
+        expect(backend.prepareGameStart).not.toHaveBeenCalled();
         expect(toaster.toast).toHaveBeenCalledWith(NOT_RESPONDING);
         expect(launchGate.runLaunchGate).not.toHaveBeenCalled();
         expect(backend.logError).toHaveBeenCalledWith(
@@ -556,7 +567,7 @@ describe("launchInterceptor — full funnel watcher", () => {
         register();
         captureHandler()(77, GAME_ID, "LaunchApp", DEEP_LINK_SOURCE);
         await vi.advanceTimersByTimeAsync(FIRST_CONTACT_DEADLINE_MS);
-        expect(runGameMock()).toHaveBeenCalledTimes(1);
+        expect(toaster.toast).toHaveBeenCalledTimes(1);
 
         answer({
           rom_id: 42,
@@ -565,11 +576,10 @@ describe("launchInterceptor — full funnel watcher", () => {
           system: "snes",
           platform_slug: "snes",
           installed_at: "2026-01-01T00:00:00Z",
-          launchable: true,
         });
         await vi.advanceTimersByTimeAsync(FIRST_CONTACT_DEADLINE_MS);
 
-        expect(runGameMock()).toHaveBeenCalledTimes(1);
+        expect(runGameMock()).not.toHaveBeenCalled();
         expect(launchGate.runLaunchGate).not.toHaveBeenCalled();
         expect(toaster.toast).toHaveBeenCalledTimes(1);
       } finally {
@@ -592,7 +602,11 @@ describe("launchInterceptor — full funnel watcher", () => {
     beforeEach(async () => {
       const actual = await vi.importActual<typeof import("./launchGate")>("./launchGate");
       vi.mocked(launchGate.runLaunchGate).mockImplementation(actual.runLaunchGate);
-      vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({ configured: true, active_slot: "slot1" });
+      vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({
+        configured: true,
+        active_slot: "slot1",
+        setup_needed: false,
+      });
       vi.mocked(backend.checkCoreChange).mockResolvedValue({ changed: false });
       vi.mocked(backend.probeReachability).mockResolvedValue({ online: true });
       vi.mocked(backend.preLaunchSync).mockResolvedValue({ success: true, message: "" });
@@ -651,7 +665,11 @@ describe("launchInterceptor — full funnel watcher", () => {
     beforeEach(async () => {
       const actual = await vi.importActual<typeof import("./launchGate")>("./launchGate");
       vi.mocked(launchGate.runLaunchGate).mockImplementation(actual.runLaunchGate);
-      vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({ configured: true, active_slot: "slot1" });
+      vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({
+        configured: true,
+        active_slot: "slot1",
+        setup_needed: false,
+      });
       vi.mocked(backend.checkCoreChange).mockResolvedValue({ changed: false });
       vi.mocked(backend.probeReachability).mockResolvedValue({ online: true });
       vi.mocked(backend.preLaunchSync).mockResolvedValue({ success: true, message: "" });
@@ -695,18 +713,123 @@ describe("launchInterceptor — full funnel watcher", () => {
     });
   });
 
+  describe("a pre-launch sync that runs past the check's limit", () => {
+    const never = <T>(): Promise<T> => new Promise<T>(() => {});
+
+    beforeEach(async () => {
+      const actual = await vi.importActual<typeof import("./launchGate")>("./launchGate");
+      vi.mocked(launchGate.runLaunchGate).mockImplementation(actual.runLaunchGate);
+      vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({
+        configured: true,
+        active_slot: "slot1",
+        setup_needed: false,
+      });
+      vi.mocked(backend.checkCoreChange).mockResolvedValue({ changed: false });
+      vi.mocked(backend.probeReachability).mockResolvedValue({ online: true });
+      vi.mocked(backend.preLaunchSync).mockReturnValue(never());
+      vi.mocked(backend.preLaunchSyncState).mockResolvedValue({ state: "waiting_for_sync", holder: "sync_all" });
+      vi.mocked(backend.stopPreLaunchSync).mockResolvedValue({ success: true, stopped: true });
+      prompts.askSyncWait.mockReturnValue(never());
+      vi.useFakeTimers();
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    async function startPastTheLimit(): Promise<void> {
+      register();
+      captureHandler()(77, GAME_ID, "LaunchApp", DEEP_LINK_SOURCE);
+      await vi.advanceTimersByTimeAsync(15000);
+    }
+
+    it("asks at 15 s why the start waits, and leaves the start cancelled meanwhile", async () => {
+      register();
+      captureHandler()(77, GAME_ID, "LaunchApp", DEEP_LINK_SOURCE);
+      await vi.advanceTimersByTimeAsync(14999);
+      expect(prompts.askSyncWait).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+
+      expect(prompts.askSyncWait).toHaveBeenCalledWith(
+        { kind: "another_sync", holder: "sync_all" },
+        expect.any(Promise),
+      );
+      expect(prompts.confirmFallbackLaunch).not.toHaveBeenCalled();
+      expect(runGameMock()).not.toHaveBeenCalled();
+    });
+
+    it("Play Anyway stops the sync and relaunches once its start is prepared", async () => {
+      prompts.askSyncWait.mockResolvedValueOnce("play_anyway");
+
+      await startPastTheLimit();
+
+      expect(backend.stopPreLaunchSync).toHaveBeenCalledWith(42);
+      expect(backend.prepareGameStart).toHaveBeenCalledWith(42);
+      expect(runGameMock()).toHaveBeenCalledWith(GAME_ID, "", -1, 100);
+    });
+
+    it("Play Anyway after Tender did not answer still prepares the start, and relaunches once it is", async () => {
+      vi.mocked(backend.preLaunchSyncState).mockReturnValue(never());
+      vi.mocked(backend.stopPreLaunchSync).mockReturnValue(never());
+      prompts.askSyncWait.mockResolvedValueOnce("play_anyway");
+
+      await startPastTheLimit();
+      await vi.advanceTimersByTimeAsync(5000);
+
+      expect(prompts.askSyncWait).toHaveBeenCalledWith({ kind: "not_answering" }, expect.any(Promise));
+      expect(backend.prepareGameStart).toHaveBeenCalledWith(42);
+      expect(runGameMock()).toHaveBeenCalledWith(GAME_ID, "", -1, 100);
+    });
+
+    it("Cancel leaves the start cancelled and the sync running", async () => {
+      prompts.askSyncWait.mockResolvedValueOnce("cancel");
+
+      await startPastTheLimit();
+      await vi.advanceTimersByTimeAsync(60000);
+
+      expect(backend.stopPreLaunchSync).not.toHaveBeenCalled();
+      expect(runGameMock()).not.toHaveBeenCalled();
+    });
+
+    it("a sync that finishes while the question is open relaunches only on Play", async () => {
+      let answer!: (result: { success: boolean; message: string }) => void;
+      vi.mocked(backend.preLaunchSync).mockReturnValue(new Promise((resolve) => (answer = resolve)));
+      let play!: (choice: "answered") => void;
+      let finished: Promise<string> | undefined;
+      prompts.askSyncWait.mockImplementationOnce((_reason, f) => {
+        finished = f;
+        return new Promise((resolve) => (play = resolve));
+      });
+
+      await startPastTheLimit();
+      answer({ success: true, message: "" });
+      expect(await finished).toBe("ready");
+      await vi.advanceTimersByTimeAsync(20000);
+      expect(runGameMock()).not.toHaveBeenCalled();
+
+      play("answered");
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(runGameMock()).toHaveBeenCalledWith(GAME_ID, "", -1, 100);
+    });
+  });
+
   describe("a later wait that gets no answer", () => {
     beforeEach(async () => {
       const actual = await vi.importActual<typeof import("./launchGate")>("./launchGate");
       vi.mocked(launchGate.runLaunchGate).mockImplementation(actual.runLaunchGate);
-      vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({ configured: true, active_slot: "slot1" });
+      vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({
+        configured: true,
+        active_slot: "slot1",
+        setup_needed: false,
+      });
       vi.mocked(backend.checkCoreChange).mockResolvedValue({ changed: false });
       vi.mocked(backend.probeReachability).mockReturnValue(new Promise<never>(() => {}));
-      // The re-confirm would ask the same silent backend.
-      vi.mocked(backend.getRomRelaunchOptions).mockReturnValue(new Promise<never>(() => {}));
+      // Preparing the start asks the same silent backend.
+      vi.mocked(backend.prepareGameStart).mockReturnValue(new Promise<never>(() => {}));
     });
 
-    it("ends in the fallback dialog at the step's limit; Launch Anyway starts the game", async () => {
+    it("ends in the fallback dialog at the step's limit; Launch Anyway asks to prepare the start, which the silent backend refuses", async () => {
       vi.useFakeTimers();
       try {
         prompts.confirmFallbackLaunch.mockResolvedValue(true);
@@ -719,10 +842,14 @@ describe("launchInterceptor — full funnel watcher", () => {
 
         await vi.advanceTimersByTimeAsync(1);
         expect(prompts.confirmFallbackLaunch).toHaveBeenCalledWith("Couldn't check your saves in time");
-        expect(runGameMock()).toHaveBeenCalledTimes(1);
-        expect(runGameMock()).toHaveBeenCalledWith(GAME_ID, "", -1, 100);
-        // Not the first contact's start-without-asking.
-        expect(toaster.toast).not.toHaveBeenCalled();
+        expect(backend.prepareGameStart).toHaveBeenCalledWith(42);
+
+        await vi.advanceTimersByTimeAsync(3000);
+        expect(runGameMock()).not.toHaveBeenCalled();
+        expect(toaster.toast).toHaveBeenCalledWith({
+          title: "Tender",
+          body: "Tender isn't responding — couldn't start the game.",
+        });
       } finally {
         vi.useRealTimers();
       }
@@ -788,7 +915,7 @@ describe("launchInterceptor — full funnel watcher", () => {
       expect(launchGate.runLaunchGate).toHaveBeenCalledWith(APP_ID, 42, expect.anything());
     });
 
-    it("relaunches without gating when the refreshed map still does not hold it", async () => {
+    it("refuses the start when the refreshed map still does not hold it, and says so", async () => {
       mapFilledByRefresh({});
       register();
       captureHandler()(77, GAME_ID, "LaunchApp", DEEP_LINK_SOURCE);
@@ -796,7 +923,11 @@ describe("launchInterceptor — full funnel watcher", () => {
 
       expect(sessionManager.refreshAppIdMap).toHaveBeenCalledTimes(1);
       expect(launchGate.runLaunchGate).not.toHaveBeenCalled();
-      expect(runGameMock()).toHaveBeenCalledWith(GAME_ID, "", -1, 100);
+      expect(runGameMock()).not.toHaveBeenCalled();
+      expect(toaster.toast).toHaveBeenCalledWith({
+        title: "Tender",
+        body: "Couldn't start the game: Tender has no game for this shortcut.",
+      });
     });
 
     it("a refresh that never answers is bounded by the first-contact deadline", async () => {
@@ -808,10 +939,10 @@ describe("launchInterceptor — full funnel watcher", () => {
         captureHandler()(77, GAME_ID, "LaunchApp", DEEP_LINK_SOURCE);
         await vi.advanceTimersByTimeAsync(FIRST_CONTACT_DEADLINE_MS);
 
-        expect(runGameMock()).toHaveBeenCalledWith(GAME_ID, "", -1, 100);
+        expect(runGameMock()).not.toHaveBeenCalled();
         expect(toaster.toast).toHaveBeenCalledWith({
           title: "Tender",
-          body: "Tender isn't responding — started without syncing saves.",
+          body: "Tender isn't responding — couldn't start the game.",
         });
       } finally {
         vi.useRealTimers();
@@ -824,6 +955,40 @@ describe("launchInterceptor — full funnel watcher", () => {
       await flush();
 
       expect(sessionManager.refreshAppIdMap).not.toHaveBeenCalled();
+      expect(launchGate.runLaunchGate).toHaveBeenCalledWith(APP_ID, 42, expect.anything());
+    });
+  });
+
+  describe("an emulator that cannot start the game (#2195 D7)", () => {
+    it("refuses the start with the game page's own words and does NOT relaunch", async () => {
+      vi.mocked(backend.getPlatformCoreInfo).mockResolvedValueOnce(
+        coreInfo({
+          start: emulatorStart({ state: "cannot_start", reason: "not_installed", entry: "Ryubing (Standalone)" }),
+          emulators: [
+            standaloneEmu("Ryubing (Standalone)", true, { reason: "not_installed" }),
+            standaloneEmu("Ryujinx (Standalone)"),
+          ],
+          active_core_label: "Ryubing (Standalone)",
+        }),
+      );
+      register();
+      captureHandler()(77, GAME_ID, "LaunchApp", DEEP_LINK_SOURCE);
+      await flush();
+
+      expect(SteamClient.Apps.CancelGameAction).toHaveBeenCalledWith(77);
+      expect(toaster.toast).toHaveBeenCalledWith({
+        title: "Tender",
+        body: "Ryubing (Standalone) is not installed, so this game cannot start. Choose another emulator in the emulator menu.",
+      });
+      expect(launchGate.runLaunchGate).not.toHaveBeenCalled();
+      expect(runGameMock()).not.toHaveBeenCalled();
+    });
+
+    it("runs the gate where the emulator starts the game", async () => {
+      register();
+      captureHandler()(77, GAME_ID, "LaunchApp", DEEP_LINK_SOURCE);
+      await flush();
+
       expect(launchGate.runLaunchGate).toHaveBeenCalledWith(APP_ID, 42, expect.anything());
     });
   });
@@ -898,7 +1063,7 @@ describe("launchInterceptor — full funnel watcher", () => {
       expect(runGameMock()).not.toHaveBeenCalled();
     });
 
-    it("relaunches without gating when the appId is unknown to the session map", async () => {
+    it("refuses without gating when the appId is unknown to the session map", async () => {
       vi.mocked(sessionManager.getAppIdRomIdMapSnapshot).mockReturnValue({});
       register();
       const handler = captureHandler();
@@ -906,7 +1071,7 @@ describe("launchInterceptor — full funnel watcher", () => {
       await flush();
 
       expect(launchGate.runLaunchGate).not.toHaveBeenCalled();
-      expect(runGameMock()).toHaveBeenCalledWith(GAME_ID, "", -1, 100);
+      expect(runGameMock()).not.toHaveBeenCalled();
     });
 
     it("getInstalledRom throws + cached installed=true → funnel proceeds (not hard-blocked)", async () => {
@@ -940,6 +1105,77 @@ describe("launchInterceptor — full funnel watcher", () => {
       });
       expect(launchGate.runLaunchGate).not.toHaveBeenCalled();
       expect(runGameMock()).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("the prompts a start asks through", () => {
+    const otherPrompts = {
+      confirmCoreChange: vi.fn<LaunchPrompts["confirmCoreChange"]>(),
+      resolveConflicts: vi.fn<LaunchPrompts["resolveConflicts"]>(),
+      askOfflineDrift: vi.fn<LaunchPrompts["askOfflineDrift"]>(),
+      confirmFallbackLaunch: vi.fn<LaunchPrompts["confirmFallbackLaunch"]>(),
+      confirmUncheckedSource: vi.fn<LaunchPrompts["confirmUncheckedSource"]>(),
+      askSyncWait: vi.fn<LaunchPrompts["askSyncWait"]>(),
+    };
+
+    it("are resolved once per start, so a surface change mid-start does not move its questions", async () => {
+      vi.mocked(launchGate.runLaunchGate).mockResolvedValue({ decision: "offline_drift" });
+      prompts.askOfflineDrift.mockResolvedValueOnce("retry").mockResolvedValueOnce("cancel");
+      otherPrompts.askOfflineDrift.mockResolvedValue("start_anyway");
+      const promptsForStart = vi.fn<() => LaunchPrompts>().mockReturnValueOnce(prompts).mockReturnValue(otherPrompts);
+
+      registerLaunchInterceptor(promptsForStart);
+      captureHandler()(77, GAME_ID, "LaunchApp", DEEP_LINK_SOURCE);
+      await flush();
+
+      expect(promptsForStart).toHaveBeenCalledTimes(1);
+      expect(prompts.askOfflineDrift).toHaveBeenCalledTimes(2);
+      expect(otherPrompts.askOfflineDrift).not.toHaveBeenCalled();
+      expect(runGameMock()).not.toHaveBeenCalled();
+    });
+
+    it("are resolved afresh for each start", async () => {
+      vi.mocked(launchGate.runLaunchGate).mockResolvedValue({ decision: "sync_failed", message: "no device" });
+      prompts.confirmFallbackLaunch.mockResolvedValue(false);
+      otherPrompts.confirmFallbackLaunch.mockResolvedValue(false);
+      const promptsForStart = vi.fn<() => LaunchPrompts>().mockReturnValueOnce(prompts).mockReturnValue(otherPrompts);
+
+      registerLaunchInterceptor(promptsForStart);
+      const handler = captureHandler();
+      handler(77, GAME_ID, "LaunchApp", DEEP_LINK_SOURCE);
+      await flush();
+      handler(78, GAME_ID, "LaunchApp", DEEP_LINK_SOURCE);
+      await flush();
+
+      expect(promptsForStart).toHaveBeenCalledTimes(2);
+      expect(prompts.confirmFallbackLaunch).toHaveBeenCalledTimes(1);
+      expect(otherPrompts.confirmFallbackLaunch).toHaveBeenCalledTimes(1);
+    });
+
+    it("are not asked for by a start that never reaches the gate", async () => {
+      vi.mocked(backend.getInstalledRom).mockResolvedValue(null);
+      const promptsForStart = vi.fn<() => LaunchPrompts>(() => prompts);
+
+      registerLaunchInterceptor(promptsForStart);
+      captureHandler()(77, GAME_ID, "LaunchApp", DEEP_LINK_SOURCE);
+      await flush();
+
+      expect(toaster.toast).toHaveBeenCalledWith({
+        title: "Tender",
+        body: "ROM not downloaded. Download it from its game page first.",
+      });
+      expect(promptsForStart).not.toHaveBeenCalled();
+    });
+
+    it("logs the start's launch source beside the decision to run the gate", async () => {
+      vi.mocked(launchGate.runLaunchGate).mockResolvedValue({ decision: "allow" });
+      register();
+      captureHandler()(77, GAME_ID, "LaunchApp", DEEP_LINK_SOURCE);
+      await flush();
+
+      expect(backend.logInfo).toHaveBeenCalledWith(
+        `Launch interceptor: appId=${APP_ID} not running — running the launch gate [decided by none] launchSource=${DEEP_LINK_SOURCE}`,
+      );
     });
   });
 
@@ -1072,7 +1308,7 @@ describe("launchInterceptor — full funnel watcher", () => {
       expect(runGameMock()).not.toHaveBeenCalled();
     });
 
-    it("sync_failed after a step got no answer → Launch Anyway relaunches without the re-confirm", async () => {
+    it("sync_failed after a step got no answer → Launch Anyway still prepares the start before the relaunch", async () => {
       vi.mocked(launchGate.runLaunchGate).mockResolvedValue({
         decision: "sync_failed",
         message: launchGate.NO_ANSWER_MESSAGE,
@@ -1085,11 +1321,11 @@ describe("launchInterceptor — full funnel watcher", () => {
       await flush();
 
       expect(prompts.confirmFallbackLaunch).toHaveBeenCalledWith("Couldn't check your saves in time");
+      expect(backend.prepareGameStart).toHaveBeenCalledWith(42);
       expect(runGameMock()).toHaveBeenCalledWith(GAME_ID, "", -1, 100);
-      expect(backend.getRomRelaunchOptions).not.toHaveBeenCalled();
     });
 
-    it("sync_failed with an answer → Launch Anyway re-confirms the launch options before the relaunch", async () => {
+    it("sync_failed with an answer → Launch Anyway prepares the start before the relaunch", async () => {
       vi.mocked(launchGate.runLaunchGate).mockResolvedValue({ decision: "sync_failed", message: "no device" });
       prompts.confirmFallbackLaunch.mockResolvedValue(true);
 
@@ -1097,7 +1333,7 @@ describe("launchInterceptor — full funnel watcher", () => {
       captureHandler()(77, GAME_ID, "LaunchApp", DEEP_LINK_SOURCE);
       await flush();
 
-      expect(backend.getRomRelaunchOptions).toHaveBeenCalledWith(42);
+      expect(backend.prepareGameStart).toHaveBeenCalledWith(42);
       expect(runGameMock()).toHaveBeenCalledWith(GAME_ID, "", -1, 100);
     });
 
@@ -1112,21 +1348,6 @@ describe("launchInterceptor — full funnel watcher", () => {
       expect(toaster.toast).toHaveBeenCalledWith({
         title: "Tender",
         body: "Pending RetroDECK migration. Open the Tender menu (QAM) to migrate or dismiss.",
-      });
-      expect(runGameMock()).not.toHaveBeenCalled();
-    });
-
-    it("no_launch_target block → explains the download was kept, no relaunch", async () => {
-      vi.mocked(launchGate.runLaunchGate).mockResolvedValue({ decision: "block", reason: "no_launch_target" });
-
-      register();
-      const handler = captureHandler();
-      handler(77, GAME_ID, "LaunchApp", DEEP_LINK_SOURCE);
-      await flush();
-
-      expect(toaster.toast).toHaveBeenCalledWith({
-        title: "Tender",
-        body: "This download has no file the emulator can launch. The files are on disk — see the game page.",
       });
       expect(runGameMock()).not.toHaveBeenCalled();
     });
@@ -1182,134 +1403,118 @@ describe("launchInterceptor — full funnel watcher", () => {
   });
 
   // ---------------------------------------------------------------------------
-  // #1152 — the watcher's relaunch path re-confirms launch_options just before
-  // RunGame, mirroring the Play-button funnel via the shared
-  // `reconfirmLaunchOptions` helper. Null/rejected responses remain best-effort;
-  // a timeout or stale admission aborts the relaunch.
+  // Every relaunch prepares its start first (#2221 D15, D16): the backend hands
+  // the resolver's command to the launcher, the shortcut's launch options are
+  // set back to its appId, then RunGame. A preparation that does not come about
+  // refuses the start with a toast and no RunGame (D19).
   // ---------------------------------------------------------------------------
-  describe("relaunch launch_options re-confirm (#1152)", () => {
-    const RELAUNCH_COMMAND = 'flatpak run net.retrodeck.retrodeck "/roms/snes/g.rom"';
+  describe("the start prepared before the relaunch (#2221 D15)", () => {
+    const LAUNCH_OPTIONS = String(APP_ID);
 
-    it("allow → re-confirms (getRomRelaunchOptions → setLaunchOptionsConfirmed) BEFORE RunGame", async () => {
+    it("allow → prepares the start (prepareGameStart → setLaunchOptionsConfirmed) BEFORE RunGame", async () => {
       vi.mocked(launchGate.runLaunchGate).mockResolvedValue({ decision: "allow" });
-      vi.mocked(backend.getRomRelaunchOptions).mockResolvedValue({
-        success: true,
-        app_id: APP_ID,
-        launch_options: RELAUNCH_COMMAND,
-        prune_lease_token: "launch-lease",
-      });
 
       register();
       const handler = captureHandler();
       handler(77, GAME_ID, "LaunchApp", DEEP_LINK_SOURCE);
       await flush();
 
-      expect(backend.getRomRelaunchOptions).toHaveBeenCalledWith(42);
-      expect(steamShortcuts.setLaunchOptionsConfirmed).toHaveBeenCalledWith(APP_ID, RELAUNCH_COMMAND);
+      expect(backend.prepareGameStart).toHaveBeenCalledWith(42);
+      expect(steamShortcuts.setLaunchOptionsConfirmed).toHaveBeenCalledWith(APP_ID, LAUNCH_OPTIONS);
       expect(runGameMock()).toHaveBeenCalledWith(GAME_ID, "", -1, 100);
-      // Order: getRomRelaunchOptions → setLaunchOptionsConfirmed → RunGame.
-      const getOrder = vi.mocked(backend.getRomRelaunchOptions).mock.invocationCallOrder[0]!;
+      const prepareOrder = vi.mocked(backend.prepareGameStart).mock.invocationCallOrder[0]!;
       const setOrder = vi.mocked(steamShortcuts.setLaunchOptionsConfirmed).mock.invocationCallOrder[0]!;
       const runOrder = vi.mocked(SteamClient.Apps.RunGame).mock.invocationCallOrder[0]!;
-      expect(getOrder).toBeLessThan(setOrder);
+      expect(prepareOrder).toBeLessThan(setOrder);
       expect(setOrder).toBeLessThan(runOrder);
     });
 
-    it("markLaunchSkipped fires immediately before RunGame (re-confirm doesn't disturb the skip→run order)", async () => {
+    it("markLaunchSkipped fires immediately before RunGame (preparing doesn't disturb the skip→run order)", async () => {
       vi.mocked(launchGate.runLaunchGate).mockResolvedValue({ decision: "allow" });
-      vi.mocked(backend.getRomRelaunchOptions).mockResolvedValue({
-        success: true,
-        app_id: APP_ID,
-        launch_options: RELAUNCH_COMMAND,
-        prune_lease_token: "launch-lease",
-      });
 
       register();
       const handler = captureHandler();
       handler(77, GAME_ID, "LaunchApp", DEEP_LINK_SOURCE);
       await flush();
 
-      // markLaunchSkipped(APP_ID) ran before RunGame, so the relaunch is exempt:
-      // consuming the skip now returns true (the real skip-set carries it).
       expect(runGameMock()).toHaveBeenCalledWith(GAME_ID, "", -1, 100);
       expect(launchGate.consumeLaunchSkip(APP_ID)).toBe(true);
     });
 
-    it("a null item skips setLaunchOptionsConfirmed but STILL relaunches", async () => {
+    it("a start the backend refuses is not relaunched, and the toast says why in the game page's words", async () => {
       vi.mocked(launchGate.runLaunchGate).mockResolvedValue({ decision: "allow" });
-      vi.mocked(backend.getRomRelaunchOptions).mockResolvedValue(null);
+      vi.mocked(backend.prepareGameStart).mockResolvedValue({
+        success: false,
+        reason: "cannot_start",
+        message: "ROM 42 cannot start",
+        start: { state: "cannot_start", reason: "not_installed", entry: "Snes9x" },
+      });
 
       register();
-      const handler = captureHandler();
-      handler(77, GAME_ID, "LaunchApp", DEEP_LINK_SOURCE);
+      captureHandler()(77, GAME_ID, "LaunchApp", DEEP_LINK_SOURCE);
       await flush();
 
-      expect(backend.getRomRelaunchOptions).toHaveBeenCalledWith(42);
       expect(steamShortcuts.setLaunchOptionsConfirmed).not.toHaveBeenCalled();
-      expect(runGameMock()).toHaveBeenCalledWith(GAME_ID, "", -1, 100);
+      expect(runGameMock()).not.toHaveBeenCalled();
+      expect(toaster.toast).toHaveBeenCalledWith({
+        title: "Tender",
+        body: "Snes9x is not installed, so this game cannot start.",
+      });
     });
 
-    it("a rejected re-confirm logs with the Watcher context AND still relaunches (non-vacuous)", async () => {
+    it("a preparation that fails refuses the start in the error's own words", async () => {
       vi.mocked(launchGate.runLaunchGate).mockResolvedValue({ decision: "allow" });
-      vi.mocked(backend.getRomRelaunchOptions).mockRejectedValue(new Error("offline"));
+      vi.mocked(backend.prepareGameStart).mockRejectedValue(new Error("offline"));
 
       register();
-      const handler = captureHandler();
-      handler(77, GAME_ID, "LaunchApp", DEEP_LINK_SOURCE);
+      captureHandler()(77, GAME_ID, "LaunchApp", DEEP_LINK_SOURCE);
       await flush();
 
-      // Post-catch: no set, the failure was logged with the helper's Watcher
-      // prefix, and the relaunch still fired (best-effort).
       expect(steamShortcuts.setLaunchOptionsConfirmed).not.toHaveBeenCalled();
-      expect(backend.logError).toHaveBeenCalledWith(
-        expect.stringContaining("Watcher: launch_options re-confirm failed"),
-      );
-      expect(runGameMock()).toHaveBeenCalledWith(GAME_ID, "", -1, 100);
+      expect(backend.logError).toHaveBeenCalledWith(expect.stringContaining("Watcher: preparing the start failed"));
+      expect(runGameMock()).not.toHaveBeenCalled();
+      expect(toaster.toast).toHaveBeenCalledWith({ title: "Tender", body: "Couldn't start the game: offline" });
     });
 
-    it("a timed-out re-confirm keeps the cancelled watcher launch blocked and says so", async () => {
+    it("a preparation with no answer in time keeps the cancelled watcher launch stopped and says so", async () => {
       vi.useFakeTimers();
       try {
-        vi.mocked(backend.getRomRelaunchOptions).mockReturnValue(new Promise<never>(() => {}));
+        vi.mocked(backend.prepareGameStart).mockReturnValue(new Promise<never>(() => {}));
         register();
         captureHandler()(77, GAME_ID, "LaunchApp", DEEP_LINK_SOURCE);
 
         await vi.advanceTimersByTimeAsync(0);
-        expect(backend.getRomRelaunchOptions).toHaveBeenCalledWith(42);
+        expect(backend.prepareGameStart).toHaveBeenCalledWith(42);
         await vi.advanceTimersByTimeAsync(3000);
 
         expect(backend.logError).toHaveBeenCalledWith(
-          expect.stringContaining("Watcher: launch_options re-confirm timed out"),
+          expect.stringContaining("Watcher: preparing the start timed out"),
         );
         expect(steamShortcuts.setLaunchOptionsConfirmed).not.toHaveBeenCalled();
         expect(runGameMock()).not.toHaveBeenCalled();
-        // The watcher owns no UI, so without this toast the press dies silently.
-        expect(toaster.toast).toHaveBeenCalledWith({ title: "Tender", body: "Launch cancelled — try again" });
+        expect(toaster.toast).toHaveBeenCalledWith({
+          title: "Tender",
+          body: "Tender isn't responding — couldn't start the game.",
+        });
       } finally {
         vi.useRealTimers();
       }
     });
 
-    it("conflict resolved → re-confirms then relaunches (shared path covers every relaunch branch)", async () => {
+    it("conflict resolved → prepares then relaunches (shared path covers every relaunch branch)", async () => {
       vi.mocked(launchGate.runLaunchGate).mockResolvedValue({ decision: "conflict", conflicts: [conflict()] });
       prompts.resolveConflicts.mockResolvedValue("resolved");
-      vi.mocked(backend.getRomRelaunchOptions).mockResolvedValue({
-        success: true,
-        app_id: APP_ID,
-        launch_options: RELAUNCH_COMMAND,
-        prune_lease_token: "launch-lease",
-      });
 
       register();
       const handler = captureHandler();
       handler(77, GAME_ID, "LaunchApp", DEEP_LINK_SOURCE);
       await flush();
 
-      expect(steamShortcuts.setLaunchOptionsConfirmed).toHaveBeenCalledWith(APP_ID, RELAUNCH_COMMAND);
+      expect(steamShortcuts.setLaunchOptionsConfirmed).toHaveBeenCalledWith(APP_ID, LAUNCH_OPTIONS);
       expect(runGameMock()).toHaveBeenCalledWith(GAME_ID, "", -1, 100);
     });
 
-    it("unknown appId relaunches WITHOUT a re-confirm (no romId to resolve)", async () => {
+    it("an unknown appId has no start to prepare: nothing starts, and the toast says so", async () => {
       vi.mocked(sessionManager.getAppIdRomIdMapSnapshot).mockReturnValue({});
 
       register();
@@ -1317,14 +1522,18 @@ describe("launchInterceptor — full funnel watcher", () => {
       handler(77, GAME_ID, "LaunchApp", DEEP_LINK_SOURCE);
       await flush();
 
-      expect(backend.getRomRelaunchOptions).not.toHaveBeenCalled();
+      expect(backend.prepareGameStart).not.toHaveBeenCalled();
       expect(steamShortcuts.setLaunchOptionsConfirmed).not.toHaveBeenCalled();
-      expect(runGameMock()).toHaveBeenCalledWith(GAME_ID, "", -1, 100);
+      expect(runGameMock()).not.toHaveBeenCalled();
+      expect(toaster.toast).toHaveBeenCalledWith({
+        title: "Tender",
+        body: "Couldn't start the game: Tender has no game for this shortcut.",
+      });
     });
   });
 
   describe("error fallback", () => {
-    it("relaunches (never traps) when acting on the verdict throws", async () => {
+    it("refuses the start in the error's own words when acting on the verdict throws", async () => {
       vi.mocked(launchGate.runLaunchGate).mockResolvedValue({ decision: "offline_drift" });
       prompts.askOfflineDrift.mockRejectedValue(new Error("boom"));
 
@@ -1334,9 +1543,10 @@ describe("launchInterceptor — full funnel watcher", () => {
       await flush();
 
       // A throw while acting on the verdict propagates out of the gate loop;
-      // the listener's own catch logs it and falls back to a bare relaunch.
+      // the listener's own catch logs it and refuses the start, which nothing prepared.
       expect(backend.logError).toHaveBeenCalledWith("Launch interceptor error: Error: boom");
-      expect(runGameMock()).toHaveBeenCalledWith(GAME_ID, "", -1, 100);
+      expect(runGameMock()).not.toHaveBeenCalled();
+      expect(toaster.toast).toHaveBeenCalledWith({ title: "Tender", body: "Couldn't start the game: boom" });
     });
   });
 
@@ -1350,7 +1560,11 @@ describe("launchInterceptor — full funnel watcher", () => {
           return { decision: "allow" };
         },
       );
-      vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({ configured: false, active_slot: null });
+      vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({
+        configured: false,
+        active_slot: null,
+        setup_needed: true,
+      });
       vi.mocked(backend.getSaveSetupInfo).mockResolvedValue({
         has_local_saves: false,
         local_files: [],
@@ -1564,27 +1778,98 @@ describe("launchInterceptor — full funnel watcher", () => {
     it("ensureTrackingConfigured: already-configured proceeds; a tracking-check throw logs and proceeds", async () => {
       const ops = await captureOps();
 
-      vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValueOnce({ configured: true, active_slot: "slot1" });
+      vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValueOnce({
+        configured: true,
+        active_slot: "slot1",
+        setup_needed: false,
+      });
       expect(await ops.ensureTrackingConfigured()).toBe("proceed");
 
       vi.mocked(backend.isSaveTrackingConfigured).mockRejectedValueOnce(new Error("net"));
       expect(await ops.ensureTrackingConfigured()).toBe("proceed");
-      expect(backend.logError).toHaveBeenCalledWith(expect.stringContaining("tracking check failed"));
+      expect(backend.logError).toHaveBeenCalledWith("Watcher tracking check failed (assuming configured): Error: net");
     });
+
+    // What RomM would answer is set up for each case, so a start that asked would act on it.
+    it.each([
+      ["RomM cannot be reached", "server_unreachable" as const, []],
+      [
+        "RomM holds slots for the game",
+        "show_wizard" as const,
+        [{ slot: "slot1", saves: [], count: 1, latest_updated_at: "2026-01-01T00:00:00Z" }],
+      ],
+      ["RomM holds no slot and a default would be adopted", "auto_confirm_default" as const, []],
+    ])(
+      "ensureTrackingConfigured: with save sync off, proceeds with no setup, no request to RomM and no slot (#2527): %s",
+      async (_, recommended_action, server_slots) => {
+        const ops = await captureOps();
+
+        vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValueOnce({
+          configured: false,
+          active_slot: null,
+          setup_needed: false,
+        });
+        vi.mocked(backend.getSaveSetupInfo).mockResolvedValue({
+          has_local_saves: true,
+          local_files: [],
+          server_slots,
+          default_slot: "slot1",
+          slot_confirmed: false,
+          active_slot: null,
+          recommended_action,
+        });
+        expect(await ops.ensureTrackingConfigured()).toBe("proceed");
+        expect(backend.getSaveSetupInfo).not.toHaveBeenCalled();
+        expect(backend.confirmSlotChoice).not.toHaveBeenCalled();
+      },
+    );
 
     it("ensureTrackingConfigured: a getSaveSetupInfo throw logs and proceeds unconfigured", async () => {
       const ops = await captureOps();
 
-      vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValueOnce({ configured: false, active_slot: null });
+      vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValueOnce({
+        configured: false,
+        active_slot: null,
+        setup_needed: true,
+      });
       vi.mocked(backend.getSaveSetupInfo).mockRejectedValueOnce(new Error("net"));
       expect(await ops.ensureTrackingConfigured()).toBe("proceed");
-      expect(backend.logError).toHaveBeenCalledWith(expect.stringContaining("save-setup fetch failed"));
+      expect(backend.logError).toHaveBeenCalledWith(
+        "Watcher save-setup fetch failed (proceeding unconfigured): Error: net",
+      );
+    });
+
+    it("ensureTrackingConfigured: a game whose saves no sync carries proceeds and confirms nothing (#2153)", async () => {
+      const ops = await captureOps();
+
+      vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValueOnce({
+        configured: false,
+        active_slot: null,
+        setup_needed: true,
+      });
+      vi.mocked(backend.getSaveSetupInfo).mockResolvedValueOnce({
+        has_local_saves: false,
+        local_files: [],
+        server_slots: [],
+        default_slot: "slot1",
+        slot_confirmed: false,
+        active_slot: null,
+        recommended_action: "sync_unavailable",
+        reason: "savefiles_in_content_dir",
+        message: "Save sync is unavailable: saves are written to the game's content directory.",
+      });
+      expect(await ops.ensureTrackingConfigured()).toBe("proceed");
+      expect(backend.confirmSlotChoice).not.toHaveBeenCalled();
     });
 
     it("ensureTrackingConfigured: an auto-adopt confirmSlotChoice throw logs and still proceeds", async () => {
       const ops = await captureOps();
 
-      vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValueOnce({ configured: false, active_slot: null });
+      vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValueOnce({
+        configured: false,
+        active_slot: null,
+        setup_needed: true,
+      });
       vi.mocked(backend.getSaveSetupInfo).mockResolvedValueOnce({
         has_local_saves: false,
         local_files: [],
@@ -1596,7 +1881,7 @@ describe("launchInterceptor — full funnel watcher", () => {
       });
       vi.mocked(backend.confirmSlotChoice).mockRejectedValueOnce(new Error("net"));
       expect(await ops.ensureTrackingConfigured()).toBe("proceed");
-      expect(backend.logError).toHaveBeenCalledWith(expect.stringContaining("auto-adopt slot failed"));
+      expect(backend.logError).toHaveBeenCalledWith("Watcher auto-adopt slot failed (proceeding): Error: net");
     });
 
     describe("a call that never answers rejects the op at its limit, for the gate to answer", () => {
@@ -1613,12 +1898,6 @@ describe("launchInterceptor — full funnel watcher", () => {
 
       it.each([
         {
-          call: "get_installed_rom",
-          limit: 5000,
-          op: "hasLaunchTarget",
-          arrange: () => vi.mocked(backend.getInstalledRom).mockReturnValue(never()),
-        },
-        {
           call: "is_save_tracking_configured",
           limit: 5000,
           op: "ensureTrackingConfigured",
@@ -1629,7 +1908,11 @@ describe("launchInterceptor — full funnel watcher", () => {
           limit: 15000,
           op: "ensureTrackingConfigured",
           arrange: () => {
-            vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({ configured: false, active_slot: null });
+            vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({
+              configured: false,
+              active_slot: null,
+              setup_needed: true,
+            });
             vi.mocked(backend.getSaveSetupInfo).mockReturnValue(never());
           },
         },
@@ -1638,7 +1921,11 @@ describe("launchInterceptor — full funnel watcher", () => {
           limit: 5000,
           op: "ensureTrackingConfigured",
           arrange: () => {
-            vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({ configured: false, active_slot: null });
+            vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({
+              configured: false,
+              active_slot: null,
+              setup_needed: true,
+            });
             vi.mocked(backend.getSaveSetupInfo).mockResolvedValue(AUTO_CONFIRM_SETUP);
             vi.mocked(backend.confirmSlotChoice).mockReturnValue(never());
           },
@@ -1654,12 +1941,6 @@ describe("launchInterceptor — full funnel watcher", () => {
           limit: 5000,
           op: "checkReachability",
           arrange: () => vi.mocked(backend.probeReachability).mockReturnValue(never()),
-        },
-        {
-          call: "pre_launch_sync",
-          limit: 15000,
-          op: "preLaunchSync",
-          arrange: () => vi.mocked(backend.preLaunchSync).mockReturnValue(never()),
         },
         {
           call: "check_local_drift",
