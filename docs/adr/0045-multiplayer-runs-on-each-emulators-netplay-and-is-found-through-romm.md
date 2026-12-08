@@ -34,13 +34,13 @@ through a place both can reach: the RomM server, libretro's public lobby, or Ste
 1. **Multiplayer is each emulator's own netplay**, for RetroArch on a deterministic core and for PPSSPP standalone, and
    for nothing else. A PS1 game whose core refuses netplay is launched on PCSX ReARMed for that session, on both sides;
    the game's chosen core is not changed.
-2. **RomM is where a guest finds a hosted game.** While a session runs, the host's Tender sends RomM activity
-   heartbeats for the ROM (`POST /api/activity/heartbeat`, RomM 5.0.0 and later) and keeps a public note on it that
-   carries what the guest needs: the emulator and core, the host's addresses, the relay session, the password. The note
-   opens with a Tender marker and a format version. A guest reads the activity feed (`GET /api/activity`) and trusts a
-   note only while its host's activity entry is live; an entry expires 90 seconds after the last heartbeat, so a host
-   that crashed stops being offered within that time. The host's Tender deletes the note when the session ends, and a
-   note left by a crash the next time it starts.
+2. **RomM is where a guest finds a hosted game.** While a session runs, the host's Tender sends RomM activity heartbeats
+   for the ROM (`POST /api/activity/heartbeat`, RomM 5.0.0 and later) and keeps a public note on it that carries what
+   the guest needs: the emulator and core, the host's addresses, the relay session, the password. The note opens with a
+   Tender marker and a format version. A guest reads the activity feed (`GET /api/activity`) and trusts a note only
+   while its host's activity entry is live; an entry expires 90 seconds after the last heartbeat, so a host that crashed
+   stops being offered within that time. The host's Tender deletes the note when the session ends, and a note left by a
+   crash the next time it starts.
 3. **The guest joins from a card on Main.** A Steam toast announces a session once, and Main shows a card per hosted
    game that carries **Join** (or **Download** first, for a game not on the device). Join goes through the same launch
    code as the play row. This is a deliberate exception to "One home per action" in
@@ -52,8 +52,8 @@ through a place both can reach: the RomM server, libretro's public lobby, or Ste
 5. **A RetroArch guest never reads or writes its own save file during a session.** On connecting, RetroArch copies the
    host's save RAM over the guest's (`network/netplay/netplay_frontend.c`), and would otherwise write it into the
    guest's save file, which Tender would then upload over the guest's save in RomM. The guest's launch carries
-   `--sram-mode=noload-nosave`. A PPSSPP ad hoc session is different: each player runs their own game on their own
-   save, so both sides save and sync as in any other game.
+   `--sram-mode=noload-nosave`. A PPSSPP ad hoc session is different: each player runs their own game on their own save,
+   so both sides save and sync as in any other game.
 6. **A netplay launch is a launch path of its own.** It writes the one-off command, launches, and puts the normal
    command back when the game exits. The one-off command is never recorded in `applied_launch_options`, so the six
    recorded-state writer sites stay six.
