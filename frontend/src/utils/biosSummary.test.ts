@@ -703,12 +703,8 @@ describe("reading the payload", () => {
  * itself, so a wording change moves the lock with it rather than leaving a second
  * copy of the list here to drift.
  *
- * **The searched set is swept, never listed** (`test-utils/componentSources.ts`),
- * because a hand-kept list is what failed here: it named two components while
- * three rendered these states, and the third went on spelling an older wording
- * of them with the suite green. A surface missing from such a list cannot be
- * told from one that never drifted, so correcting the list's count would have
- * left the failure intact and merely moved it to the next surface added.
+ * **The searched set is swept, never listed** (`test-utils/componentSources.ts`,
+ * which says which set and why).
  *
  * **What this lock sees is a phrase standing in a component as text.** What it
  * does NOT see is a component inventing a NEW wording for one of these seven
@@ -1178,7 +1174,7 @@ describe("no surface words a summary itself", () => {
 
   it("searches the surfaces that render these states, not an empty sweep", () => {
     // The sweep throws when a pattern finds nothing, so this pins the other
-    // half: that it really reaches the three components rendering a BIOS state
+    // half: that it really reaches the four components rendering a BIOS state
     // today. A `bigpicture/` pattern narrowed to one of its subdirectories would
     // still find files and would silently stop covering the rest.
     const paths = componentSources().map((entry) => entry.path);
@@ -1187,12 +1183,14 @@ describe("no surface words a summary itself", () => {
         "bigpicture/BiosTab.tsx",
         "bigpicture/library/PlatformDetail.tsx",
         "bigpicture/library/PlatformsTab.tsx",
+        "desktop/gameview/EmulationSettings.tsx",
       ]),
     );
   });
 
-  it("searches shared/ as well as bigpicture/", () => {
+  it("searches desktop/ and shared/ as well as bigpicture/", () => {
     const paths = componentSources().map((entry) => entry.path);
+    expect(paths.filter((path) => path.startsWith("desktop/"))).not.toEqual([]);
     expect(paths.filter((path) => path.startsWith("shared/"))).not.toEqual([]);
   });
 });

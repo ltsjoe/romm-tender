@@ -13,7 +13,7 @@ from _vendor.atlas.installations import RetroDeck
 
 from domain.platform_sync_state import PlatformSyncState
 from domain.rom import Rom
-from domain.rom_install import RomInstall
+from domain.rom_install import InstallOrigin, RomInstall
 from domain.rom_save_sync_state import FileSyncState, RomSaveSyncState
 from domain.sync_state import SyncState
 from domain.version_metadata import VersionMetadata
@@ -32,6 +32,7 @@ def _seed_bulk_candidate(harness, rom_id: int = 41, *, control: bool = True) -> 
     rom = Rom.synced(
         rom_id=rom_id,
         platform_slug="gba",
+        platform_fs_slug="gba",
         name="Removed Game",
         fs_name="Removed Game.gba",
         shortcut_app_id=None,
@@ -41,6 +42,7 @@ def _seed_bulk_candidate(harness, rom_id: int = 41, *, control: bool = True) -> 
     control_rom = Rom.synced(
         rom_id=CONTROL_ROM_ID,
         platform_slug="snes",
+        platform_fs_slug="snes",
         name="Kept Game",
         fs_name="Kept Game.sfc",
         shortcut_app_id=None,
@@ -51,7 +53,7 @@ def _seed_bulk_candidate(harness, rom_id: int = 41, *, control: bool = True) -> 
         uow.roms.save(rom)
         uow.platform_sync_state.save(
             PlatformSyncState.stamp(
-                platform_slug="gba",
+                platform_folder="gba",
                 at="2026-01-02T00:00:00",
                 rom_count=1,
                 fetch_id="completed-fetch",
@@ -64,7 +66,7 @@ def _seed_bulk_candidate(harness, rom_id: int = 41, *, control: bool = True) -> 
             uow.roms.save(control_rom)
             uow.platform_sync_state.save(
                 PlatformSyncState.stamp(
-                    platform_slug="snes",
+                    platform_folder="snes",
                     at="2026-01-02T00:00:00",
                     rom_count=1,
                     fetch_id="snes-fetch",
@@ -86,6 +88,7 @@ def _seed_installed_bulk_candidate(harness, rom_id: int = 41) -> Path:
                 platform_slug="gba",
                 system="gba",
                 installed_at="2026-01-01T00:00:00",
+                origin=InstallOrigin.DOWNLOADED,
             )
         )
     return rom_path
@@ -123,7 +126,7 @@ async def test_preview_is_local_paged_and_frontend_shaped(harness):
     assert result["items"][0]["rom_id"] == 41
     assert result["items"][0]["installed"] is False
     assert result["recovery_root"] == str(harness.tmp_path / "home" / "Tender" / "recovery")
-    assert harness.romm.call_log == []
+    assert harness.romm.call_log == [("list_hidden_roms", (), {})]
 
 
 async def test_preview_discovers_on_a_platform_whose_skip_was_revoked(harness):
@@ -387,16 +390,21 @@ async def test_detached_writer_lifetime_blocks_prune_start(harness, monkeypatch,
     await running
 
 
-async def test_frontend_core_continuation_lease_blocks_prune_until_ack(harness, monkeypatch):
+async def _switch_with_a_lease(harness, monkeypatch) -> str:
+    """A version switch's answer, whose lease covers the frontend's Steam writes after it."""
+
+    async def move_binding(_app_id, _target_rom_id, _allow_stranded):
+        return {"success": True, "rom_id": 41, "target_installed": False, "app_id": 0x80000041}
+
+    monkeypatch.setattr(harness.app.services.version_switch_service, "_move_binding", move_binding)
+    return (await harness.endpoints.switch_version(0x80000041, 41, False))["prune_lease_token"]
+
+
+async def test_frontend_switch_continuation_lease_blocks_prune_until_ack(harness, monkeypatch):
     _seed_bulk_candidate(harness)
     preview = await harness.endpoints.get_prune_preview(_preview_request())
 
-    def set_game_core_io(_rom_id, _label):
-        return {"success": True, "app_id": 0x80000001, "launch_options": "launch"}
-
-    monkeypatch.setattr(harness.app.services.core_service, "_set_game_core_io", set_game_core_io)
-    result = await harness.endpoints.set_game_core(41, "core")
-    token = result["prune_lease_token"]
+    token = await _switch_with_a_lease(harness, monkeypatch)
 
     blocked = await harness.endpoints.start_prune(
         {
@@ -443,6 +451,7 @@ async def test_a_bound_vanished_version_with_a_live_sibling_keeps_its_shortcut_r
     source = Rom.synced(
         rom_id=41,
         platform_slug="gba",
+        platform_fs_slug="gba",
         name="Removed Game",
         fs_name="Removed Game.gba",
         shortcut_app_id=app_id,
@@ -453,6 +462,7 @@ async def test_a_bound_vanished_version_with_a_live_sibling_keeps_its_shortcut_r
     target = Rom.synced(
         rom_id=42,
         platform_slug="gba",
+        platform_fs_slug="gba",
         name="Live Game",
         fs_name="Live Game.gba",
         shortcut_app_id=None,
@@ -477,6 +487,7 @@ async def test_a_bound_vanished_version_with_a_live_sibling_keeps_its_shortcut_r
                 platform_slug="gba",
                 system="gba",
                 installed_at="2026-01-01T00:00:00",
+                origin=InstallOrigin.DOWNLOADED,
             )
         )
         uow.rom_save_sync_states.save(
@@ -485,7 +496,7 @@ async def test_a_bound_vanished_version_with_a_live_sibling_keeps_its_shortcut_r
         )
         uow.platform_sync_state.save(
             PlatformSyncState.stamp(
-                platform_slug="gba",
+                platform_folder="gba",
                 at="2026-01-02T00:00:00",
                 rom_count=2,
                 fetch_id="completed-fetch",
@@ -610,11 +621,7 @@ async def test_stage_selection_rejects_a_page_after_the_selection_was_finalized(
 async def test_conflict_lease_renewal_extends_a_live_lease_and_denies_a_released_one(harness, monkeypatch):
     _seed_bulk_candidate(harness)
 
-    def set_game_core_io(_rom_id, _label):
-        return {"success": True, "app_id": 0x80000041, "launch_options": "launch"}
-
-    monkeypatch.setattr(harness.app.services.core_service, "_set_game_core_io", set_game_core_io)
-    token = (await harness.endpoints.set_game_core(41, "core"))["prune_lease_token"]
+    token = await _switch_with_a_lease(harness, monkeypatch)
 
     assert await harness.endpoints.renew_prune_conflict_lease(token) == {
         "success": True,
@@ -629,7 +636,8 @@ async def test_conflict_lease_renewal_extends_a_live_lease_and_denies_a_released
     }
 
 
-async def test_full_purge_leaves_save_states_completely_untouched(harness):
+@pytest.mark.parametrize("origin", list(InstallOrigin))
+async def test_full_purge_leaves_save_states_completely_untouched(harness, origin):
     _seed_bulk_candidate(harness)
     rom_path = Path(harness.roms_root) / "gba" / "Removed Game.gba"
     rom_path.parent.mkdir(parents=True)
@@ -649,6 +657,7 @@ async def test_full_purge_leaves_save_states_completely_untouched(harness):
                 platform_slug="gba",
                 system="gba",
                 installed_at="2026-01-01T00:00:00",
+                origin=origin,
             )
         )
         uow.rom_save_sync_states.save(
@@ -776,6 +785,7 @@ def _seed_install_at(harness, rom_id: int, rom_path: Path, system: str) -> None:
                 platform_slug=system,
                 system=system,
                 installed_at="2026-01-01T00:00:00",
+                origin=InstallOrigin.DOWNLOADED,
             )
         )
     harness.romm.get_rom_once_side_effect_by_id[rom_id] = RommNotFoundError("gone")
@@ -832,11 +842,13 @@ _TWO_SYSTEMS_XML = """\
   <system>
     <name>gba</name>
     <path>%ROMPATH%/gba</path>
+    <extension>.gba .GBA .7z .7Z .zip .ZIP</extension>
     <command label="mGBA">%EMULATOR_RETROARCH% -L %CORE_RETROARCH%/mgba_libretro.so %ROM%</command>
   </system>
   <system>
     <name>snes</name>
     <path>%ROMPATH%/snes</path>
+    <extension>.sfc .SFC .smc .SMC .7z .7Z .zip .ZIP</extension>
     <command label="Snes9x">%EMULATOR_RETROARCH% -L %CORE_RETROARCH%/snes9x_libretro.so %ROM%</command>
   </system>
 </systemList>
@@ -856,6 +868,7 @@ async def test_where_asking_for_one_system_s_folder_raises_the_cleanup_keeps_tha
     snes_row = Rom.synced(
         rom_id=43,
         platform_slug="snes",
+        platform_fs_slug="snes",
         name="Removed Snes Game",
         fs_name="Removed Snes Game.sfc",
         shortcut_app_id=None,
@@ -889,3 +902,42 @@ async def test_where_asking_for_one_system_s_folder_raises_the_cleanup_keeps_tha
     with harness.uow_factory() as uow:
         assert uow.rom_installs.get(41) is not None
         assert uow.rom_installs.get(43) is None
+
+
+async def test_a_removed_game_steam_lists_as_running_is_left_as_it_is_over_the_real_wire(harness):
+    """#2620 D5: Steam's reading names the shortcut's app id, and the cleanup keeps the whole game."""
+    app_id = 0x80000041
+    _seed_bulk_candidate(harness)
+    with harness.uow_factory() as uow:
+        row = uow.roms.get(41)
+        assert row is not None
+        row.bind_shortcut(app_id)
+        uow.roms.save(row)
+    harness.steam.listed_app_ids = (app_id,)
+    harness.romm.get_rom_once_side_effect_by_id[41] = RommNotFoundError("gone")
+    preview = await harness.endpoints.get_prune_preview(_preview_request())
+
+    await harness.endpoints.start_prune(
+        {
+            "preview_id": preview["preview_id"],
+            "confirmed": True,
+            "remove_rows": True,
+            "remove_fully_vanished": True,
+            "create_recovery_bundle": False,
+            "include_installed_rom_ids": [],
+        }
+    )
+    task = harness.app.services.prune_service._task
+    assert task is not None
+    await task
+
+    with harness.uow_factory() as uow:
+        kept = uow.roms.get(41)
+    assert kept is not None
+    assert kept.shortcut_app_id == app_id
+    complete_calls = [item for item in harness.emit.await_args_list if item.args[0] == "prune_complete"]
+    payload = complete_calls[-1].args[1]
+    assert payload["removed_rom_ids"] == []
+    assert payload["results"][0]["reason"] == "game_running"
+    assert payload["results"][0]["name"] == "Removed Game"
+    assert not any(item.args[0] == "prune_action_required" for item in harness.emit.await_args_list)

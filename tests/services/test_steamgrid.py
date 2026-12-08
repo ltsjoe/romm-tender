@@ -17,12 +17,13 @@ from _factories import (
     _refused_by_conflict_rule,
 )
 from _vendor import vdf
-from fakes.fake_active_core_resolver import FakeActiveCoreResolver
 from fakes.fake_cover_slot_reader import FakeCoverSlotReader
-from fakes.fake_disc_resolver import FakeDiscResolver
-from fakes.fake_emulator_sources import FakeEmulatorSources
+from fakes.fake_listing_refiler import FakeListingRefiler
+from fakes.fake_listing_replacer import FakeListingReplacer
+from fakes.fake_platform_switches import FakePlatformSwitches
 from fakes.fake_renderer_gc import FakeRendererGc
 from fakes.fake_renderer_rss import FakeRendererRss
+from fakes.fake_running_rom_ids import FakeRunningRomIds
 from fakes.fake_settings_persister import FakeSettingsPersister
 from fakes.fake_sgdb_artwork_cache import FakeSgdbArtworkCache
 from fakes.fake_shortcut_artwork_job import FakeShortcutArtworkJob
@@ -34,6 +35,7 @@ from fakes.system_time import FakeClock, FakeSleeper, FakeUuidGen
 from adapters.debug_logger import SettingsAwareDebugLogger
 from adapters.steam_config import SteamConfigAdapter
 from adapters.steamgriddb import SteamGridDbAdapter
+from bootstrap import LibraryWiring, wire_library
 from domain.artwork_slot import ArtworkSlot
 from domain.artwork_slot_choice import ArtworkSlotChoice
 from domain.artwork_slot_handover import ArtworkSlotHandover
@@ -42,7 +44,7 @@ from domain.rom import Rom
 from lib.errors import Refused, SgdbApiError, SgdbKeyUnsendableError, SgdbRateLimitedError, SteamGridDirMissingError
 from lib.prune_conflicts import PruneConflicts
 from models.shortcut_artwork import SlotAnswer, WrittenIcon
-from services.library import LibraryService, LibraryServiceConfig
+from services.library import LibraryService
 from services.steamgrid import SteamGridService, SteamGridServiceConfig
 
 
@@ -102,8 +104,8 @@ def steamgrid(sgdb_artwork_cache, fake_romm_api, fake_steamgrid_db_api, uow, emi
     clock = FakeClock()
     cover = FakeCoverSlotReader()
 
-    library = LibraryService(
-        config=LibraryServiceConfig(
+    library = wire_library(
+        LibraryWiring(
             romm_api=fake_romm_api,
             steam_config=steam_config,
             settings=settings,
@@ -118,15 +120,16 @@ def steamgrid(sgdb_artwork_cache, fake_romm_api, fake_steamgrid_db_api, uow, emi
             log_debug=debug_logger,
             artwork=FakeArtworkManager(),
             uow_factory=FakeUnitOfWorkFactory(uow=uow),
-            active_core=FakeActiveCoreResolver(default=(None, None)),
-            disc_resolver=FakeDiscResolver(),
-            emulator_sources=FakeEmulatorSources(),
             renderer_rss=FakeRendererRss(),
             renderer_gc=FakeRendererGc(),
             conflict_rules=_make_conflict_rules(prune_conflicts=prune_conflicts),
             artwork_job=FakeShortcutArtworkJob(),
+            running_rom_ids=FakeRunningRomIds(),
+            refiling=FakeListingRefiler(),
+            platform_listing=FakeListingReplacer(),
+            platform_switches=FakePlatformSwitches(),
         ),
-    )
+    ).service
 
     # Bind the fake SGDB transport to the in-memory artwork cache so
     # `download_image` writes land in the cache the service consults.
@@ -142,7 +145,7 @@ def steamgrid(sgdb_artwork_cache, fake_romm_api, fake_steamgrid_db_api, uow, emi
             loop=running_loop(),
             logger=logger,
             settings_persister=FakeSettingsPersister(),
-            get_pending_sync=lambda: library._pending_sync,
+            get_pending_sync=lambda: library._box.pending_sync,
             log_debug=debug_logger,
             uow_factory=FakeUnitOfWorkFactory(uow=uow),
             conflict_rules=_make_conflict_rules(prune_conflicts=prune_conflicts),
@@ -384,7 +387,7 @@ class TestGetSgdbArtworkBase64:
         steamgrid.service._loop = asyncio.get_running_loop()
 
         # Not in registry, but in pending sync with a resolved sgdb_id.
-        steamgrid.library._pending_sync[42] = {
+        steamgrid.library._box.pending_sync[42] = {
             "name": "Zelda",
             "platform_name": "N64",
             "sgdb_id": 9999,
@@ -1061,14 +1064,7 @@ class TestPruneOrphanedArtworkCache:
 
 
 def _forbidden_vdf(*_args, **_kwargs):
-    """Stand-in for shortcuts.vdf I/O that must never run during an icon save.
-
-    Steam owns shortcuts.vdf in memory and clobbers external writes, so the
-    icon-save path only lays down the grid PNG. Wiring this in for
-    ``read_shortcuts`` / ``write_shortcuts`` turns any regression that
-    re-introduces the VDF read-modify-write into a loud failure.
-    """
-    raise AssertionError("shortcuts.vdf must not be read or written during an icon save")
+    raise AssertionError("shortcuts.vdf must not be read here")
 
 
 class TestSaveShortcutIcon:
@@ -1084,8 +1080,6 @@ class TestSaveShortcutIcon:
         self, steamgrid, uow, sgdb_artwork_cache, tmp_path
     ):
         written = _record_icon_writes(steamgrid, tmp_path)
-        steamgrid.steam_config.read_shortcuts = _forbidden_vdf  # type: ignore[method-assign]
-        steamgrid.steam_config.write_shortcuts = _forbidden_vdf  # type: ignore[method-assign]
         steamgrid.service._loop = asyncio.get_running_loop()
         _seed_rom(uow, 42, app_id=12345, sgdb_id=9999)
         _cache_icon(sgdb_artwork_cache, 42, b"real icon png", image_id=31)
@@ -1159,8 +1153,8 @@ class TestDebugLoggerProtocolSeam:
 
         steam_config = SteamConfigAdapter(user_home=str(home), logger=logger)
 
-        library = LibraryService(
-            config=LibraryServiceConfig(
+        library = wire_library(
+            LibraryWiring(
                 romm_api=fake_romm_api,
                 steam_config=steam_config,
                 settings=settings,
@@ -1175,15 +1169,16 @@ class TestDebugLoggerProtocolSeam:
                 log_debug=capture,
                 artwork=FakeArtworkManager(),
                 uow_factory=FakeUnitOfWorkFactory(),
-                active_core=FakeActiveCoreResolver(default=(None, None)),
-                disc_resolver=FakeDiscResolver(),
-                emulator_sources=FakeEmulatorSources(),
                 renderer_rss=FakeRendererRss(),
                 renderer_gc=FakeRendererGc(),
                 conflict_rules=_make_conflict_rules(prune_conflicts=prune_conflicts),
                 artwork_job=FakeShortcutArtworkJob(),
+                running_rom_ids=FakeRunningRomIds(),
+                refiling=FakeListingRefiler(),
+                platform_listing=FakeListingReplacer(),
+                platform_switches=FakePlatformSwitches(),
             ),
-        )
+        ).service
 
         fake_steamgrid_db_api.bind_artwork_cache(sgdb_artwork_cache)
         clock = FakeClock()
@@ -1197,7 +1192,7 @@ class TestDebugLoggerProtocolSeam:
                 loop=running_loop(),
                 logger=logger,
                 settings_persister=FakeSettingsPersister(),
-                get_pending_sync=lambda: library._pending_sync,
+                get_pending_sync=lambda: library._box.pending_sync,
                 log_debug=capture,
                 uow_factory=FakeUnitOfWorkFactory(),
                 conflict_rules=_make_conflict_rules(),
@@ -2339,7 +2334,7 @@ class TestASlotSteamGridDbHasNothingFor:
     @pytest.mark.asyncio
     async def test_a_rom_that_is_not_synced_records_nothing(self, steamgrid, uow, home, fake_steamgrid_db_api):
         steamgrid.settings["steamgriddb_api_key"] = "some-key"
-        steamgrid.library._pending_sync[42] = {"name": "Zelda", "sgdb_id": 9999}
+        steamgrid.library._box.pending_sync[42] = {"name": "Zelda", "sgdb_id": 9999}
         _grid_dir(home)
         fake_steamgrid_db_api.seed_raw_response("/logos/game/9999", {"success": True, "data": []})
 
@@ -4793,7 +4788,7 @@ class TestKeepingArtworkCurrent:
     @pytest.mark.asyncio
     async def test_an_unsynced_rom_is_not_checked(self, steamgrid, uow):
         steamgrid.settings["steamgriddb_api_key"] = "some-key"
-        steamgrid.library._pending_sync[42] = {"sgdb_id": 9999}
+        steamgrid.library._box.pending_sync[42] = {"sgdb_id": 9999}
 
         answer = await steamgrid.service.keep_artwork_current(42)
 

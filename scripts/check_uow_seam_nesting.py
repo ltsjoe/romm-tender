@@ -32,9 +32,8 @@ transactions actually held the lock.
 
 The established fix is the same for both: snapshot the rows a seam needs
 *inside* one short UoW, close it, then call the seam *outside* any open UoW
-(``services/relaunch_options_resolver.py``, ``services/cores.py``,
-``services/disc.py``, ``services/downloads/service.py``,
-``services/library/shortcut_launch_resolver.py`` are the reference shape).
+(``services/cores.py``, ``services/disc.py``, ``services/game_start.py`` and
+``services/downloads/service.py`` are the reference shape).
 Re-read anything the write then depends on: the second transaction runs on its
 own connection, so the snapshot may have gone stale.
 
@@ -78,18 +77,17 @@ seams are closed the cheap way instead: every consumer in ``services/`` binds
 each to one attribute, and that attribute name is what the list carries. A
 leading underscore marks an attribute a service binds rather than a method a
 Protocol names, and the list carries two kinds of them. The call-shaped seams
-are eight today: ``_sandbox_launcher``, ``_system_extensions``,
-``_system_known``, ``_platform_firmware_resolver``, ``_firmware_resolver``,
-``_resolve_path``, ``_renderer_above_ceiling`` and ``_back_up_save``. Three of
-those eight are listed a second time under their implementation's own method
-name, for a peer that holds the object rather than the bound method:
-``EsFindRulesAdapter.resolve_sandbox_launcher`` beside ``_sandbox_launcher``,
+are seven today: ``_system_extensions``, ``_system_known``,
+``_platform_firmware_resolver``, ``_firmware_resolver``, ``_resolve_path``,
+``_renderer_above_ceiling`` and ``_back_up_save``. Two of those seven are
+listed a second time under their implementation's own method name, for a peer
+that holds the object rather than the bound method:
 ``LibraryService.renderer_above_ceiling`` beside ``_renderer_above_ceiling``,
-and ``SaveBackup.back_up_save_file`` beside ``_back_up_save``. The first and
-the last name are plainly not the attribute minus its underscore, which is the
-point: a twin exists when the implementation has a method name a peer could
-write, and it has to be read off the implementation rather than derived from
-the attribute. The other five seams have no such twin.
+and ``SaveBackup.back_up_save_file`` beside ``_back_up_save``. The second name
+is plainly not the attribute minus its underscore, which is the point: a twin
+exists when the implementation has a method name a peer could write, and it has
+to be read off the implementation rather than derived from the attribute. The
+other five seams have no such twin.
 That is a convention, not a guarantee — a
 consumer binding one under a different attribute slips past, and it only works
 while the attribute name means one thing. Doing the same for rule 1 means a
@@ -157,12 +155,9 @@ SEAM_METHODS: frozenset[str] = frozenset(
         "active_core_for_rom",  # ActiveCoreResolver (services/active_core_resolver.py)
         "active_emulator_for_rom",  # ActiveCoreResolver (services/active_core_resolver.py)
         "has_adoption_candidate",  # RomAdoptionService — via an AdoptionCandidateProbeFn
-        "installed_relaunch_items",  # RelaunchOptionsResolver (services/relaunch_options_resolver.py)
-        "launch_path_for_rom",  # RelaunchOptionsResolver (services/relaunch_options_resolver.py)
         # PlatformSystems (services/platform_systems.py), which reads the kept
         # ids in a UoW of its own and then asks the resolver — the disk too.
         "platform_system",
-        "relaunch_item_for_rom",  # RelaunchOptionsResolver (services/relaunch_options_resolver.py)
         "rom_system",  # PlatformSystems (services/platform_systems.py), as platform_system
     }
 )
@@ -182,22 +177,23 @@ IO_SEAM_METHODS: frozenset[str] = frozenset(
         # DiscResolver — the same recursive walk, resolving the persisted disc
         # pin over it.
         "resolve_for_install",
-        # CoreInfoProvider (services/protocols/paths.py) — the three catalogue
+        # CoreInfoProvider (services/protocols/paths.py) — the two catalogue
         # reads. Each is answered by the vendored emu-atlas resolver, which reads
         # ES-DE's own catalogue off the flatpak install: every call from the
         # panel opens it again, and only a run's one reading of the emulator
-        # sources keeps a system's answer for the run.
-        # get_emulator_options also globs each BAKEABLE STANDALONE option's
-        # emulator install through the find rules, on every call — that probe is
-        # not cached, because a component the user installs mid-session has to be
-        # seen. Listing one of the three would be arbitrary: every consumer pairs
-        # two of them. FirmwareStatusReader._enrich_platform calls
-        # get_active_core beside get_emulator_options for one platform, and
-        # ActiveCoreResolver reaches get_emulator_options (active_emulator_for_rom)
-        # and get_default_emulator (_resolve_by_precedence) on one resolution.
+        # sources keeps a system's answer for the run, and the answer carries the
+        # resolver's lookup of each entry's emulator on the machine.
+        # No service calls get_active_core today; it stays listed while the
+        # protocol offers it.
         "get_active_core",
-        "get_default_emulator",
         "get_emulator_options",
+        # StartCommandReader (services/protocols/paths.py) — the resolver's
+        # launch command for one game and one entry: the same catalogue read,
+        # plus the files the command reads in and the distribution's own start.
+        # StartHandover.hand_over, which writes the start's file, is unlisted:
+        # its name is also ArtworkSlotHandover.hand_over, a domain verb called
+        # inside a UoW, which this name-only match would flag.
+        "start_command",
         # SaveLocationReader (services/protocols/paths.py) — asks the vendored
         # resolver where one ROM's save lives and what it consists of. Reads
         # ES-DE's catalogue for the entry, the emulator's own configuration for
@@ -224,15 +220,6 @@ IO_SEAM_METHODS: frozenset[str] = frozenset(
         # would be enforced only where the seam itself is named, and green
         # everywhere the wrapper reaches it from.
         "save_answer",
-        # SandboxLauncherFn (services/protocols/paths.py) — reads ES-DE's
-        # es_find_rules.xml (re-probing the flatpak roots for it and re-statting
-        # it before it may answer from the parse cache) to resolve a standalone
-        # command's launcher inside the RetroDECK sandbox. The Protocol is
-        # call-shaped, so `_sandbox_launcher` — the attribute every consumer in
-        # services/ binds it to — is listed beside `resolve_sandbox_launcher`,
-        # the implementation's own method name.
-        "resolve_sandbox_launcher",
-        "_sandbox_launcher",
         # SteamConfigStore.read_shortcut_exes and .read_shortcut_launch_options
         # (services/protocols/transport.py) — each parses Steam's whole
         # shortcuts.vdf, to answer which shortcuts of ours still name a launcher
@@ -283,10 +270,9 @@ IO_SEAM_METHODS: frozenset[str] = frozenset(
         # (services/protocols/paths.py) — two more questions to ES-DE's
         # catalogue, answered by the same resolver, and kept the same way, as
         # the CoreInfoProvider reads above. Both Protocols are call-shaped, and
-        # unlike SandboxLauncherFn there is no method name a service could write
-        # beside the attribute: the implementations
-        # (AtlasCatalogueAdapter.get_supported_extensions / .is_known_system)
-        # are on no Protocol a service holds. So the attribute is all there is,
+        # there is no method name a service could write beside the attribute:
+        # the implementations (AtlasCatalogueAdapter.get_supported_extensions /
+        # .is_known_system) are on no Protocol a service holds. So the attribute is all there is,
         # and it is matchable because each of these means one thing in the tree.
         "_system_extensions",
         "_system_known",
@@ -341,15 +327,18 @@ IO_SEAM_METHODS: frozenset[str] = frozenset(
         "_renderer_above_ceiling",
         "renderer_above_ceiling",
         # SaveBackup (services/saves/save_backup.py) — moves a save file into the
-        # ``.romm-backup`` folder beside it: a listing of that folder, a rename,
-        # and for the ordinary backup the removal of the copies past its
-        # retention. Its consumers in services/saves/ hold the object, so the
-        # method names are what they write; the adoption renamer holds the
-        # ordinary backup as a call-shaped SaveBackupFn bound to
-        # ``_back_up_save``, listed beside it.
+        # ``.romm-backup`` folder beside it: a creation and a listing of that
+        # folder, a rename, and for the ordinary backup the removal of the
+        # copies past its retention. Its consumers in services/saves/ hold the
+        # object, so the method names are what they write; the adoption renamer
+        # holds the ordinary backup as a call-shaped SaveBackupFn bound to
+        # ``_back_up_save``, listed beside it. ``prepare_save_backup_folder``
+        # makes that folder ready without moving anything: a creation and a
+        # listing of that folder.
         "back_up_save_file",
         "back_up_claimed_save_file",
         "_back_up_save",
+        "prepare_save_backup_folder",
         # SaveTransfer (services/saves/save_transfer.py) — every step moves a save
         # file between this device and RomM or measures one: a download or an
         # upload with RomM, a server copy fetched into a temporary file, the
@@ -526,9 +515,9 @@ def main(argv: list[str]) -> int:
         if any(_DEADLOCK_REMEDY in line for line in findings):
             print()
             print(
-                "ERROR: a UoW-opening seam (ActiveCoreResolver / RelaunchOptionsResolver / "
+                "ERROR: a UoW-opening seam (ActiveCoreResolver / "
                 "PlatformSystems / uow_factory) must not be called while a UoW is open on the same path "
-                "(CLAUDE.md → Invariant register). Snapshot inside the UoW, close it, then "
+                "(docs/architecture/invariants/code-structure.md). Snapshot inside the UoW, close it, then "
                 "resolve outside."
             )
         if any(_WRITE_LOCK_REMEDY in line for line in findings):
@@ -536,8 +525,8 @@ def main(argv: list[str]) -> int:
             print(
                 "ERROR: a file-I/O seam (DiscResolver / CoreInfoProvider / SaveLocationReader) "
                 "must not be called while a UoW is open — a Unit of Work wraps database "
-                "reads and writes only, never file or server I/O (CLAUDE.md → Invariant "
-                "register, GLOSSARY.md → Unit of Work, ADR-0006). Snapshot inside the UoW, "
+                "reads and writes only, never file or server I/O (docs/architecture/invariants/"
+                "code-structure.md, GLOSSARY.md → Unit of Work, ADR-0006). Snapshot inside the UoW, "
                 "close it, then do the I/O outside."
             )
         return 1

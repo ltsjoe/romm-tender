@@ -16,7 +16,7 @@ from tests.services.library._helpers import _seed_rom_row
 
 
 async def _emit_sync_complete(library) -> None:
-    await library.sync._reporter.emit_sync_complete(
+    await library.run_finalizer.emit_sync_complete(
         platform_app_ids={},
         romm_collection_app_ids={},
         total_games=0,
@@ -31,7 +31,7 @@ async def _finalize(library, *, synced_rom_ids: set[int]) -> None:
         synced_rom_ids=synced_rom_ids,
         collection_memberships={},
         platform_rom_ids=synced_rom_ids,
-        processed_platform_slugs=frozenset(),
+        processed_platform_folders=frozenset(),
         cancelled=False,
     )
 

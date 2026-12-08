@@ -11,20 +11,26 @@ export default defineConfig({
       // test gets; both answers are reached by passing the kind explicitly,
       // never by re-aliasing this.
       "virtual:tender-bundle-kind": fileURLToPath(new URL("./src/test-utils/bundleKindUnderTest.ts", import.meta.url)),
+      // The same for the desktop surface's stamp; why its value is `true` is
+      // the module's own.
+      "virtual:tender-desktop-surface": fileURLToPath(
+        new URL("./src/test-utils/desktopSurfaceUnderTest.ts", import.meta.url),
+      ),
     },
   },
   test: {
-    // With more than one worker, every test file still starts in a context of
-    // its own — a new happy-dom Window, in which each module is evaluated anew —
-    // but inside a worker process that outlives it, so the process, happy-dom's
-    // own module and the text of the externalised dependency files the worker
-    // has read are reused rather than paid for again per file (`runVmTests` and
-    // its `FileMap`, vitest's `dist/chunks/vm.*.js`). What a file leaves behind
-    // at process level, `process.env` included, reaches the next file in that
-    // worker. On one worker this pool runs every file in a single context
-    // instead, and `src/test-setup.ts` refuses that run. Every file stays on
-    // happy-dom: a `node` environment beside it under this pool makes the
-    // coverage totals differ from run to run.
+    // Every test file starts in a context of its own — a new happy-dom Window,
+    // in which each module is evaluated anew — on one worker as on many, since
+    // vm pools ignore `isolate` and are never batched into one run
+    // (`resolveTestConfig` and `groupSpecs`, vitest's `dist/chunks/index.*.js`).
+    // It does so inside a worker process that outlives it, so the process,
+    // happy-dom's own module and the text of the externalised dependency files
+    // the worker has read are reused rather than paid for again per file
+    // (`runVmTests` and its `FileMap`, vitest's `dist/chunks/vm.*.js`). What a
+    // file leaves behind at process level, `process.env` included, reaches the
+    // next file in that worker. Every file stays on happy-dom: a `node`
+    // environment beside it under this pool makes the coverage totals differ
+    // from run to run.
     pool: "vmForks",
     environment: "happy-dom",
     globals: true,
@@ -66,6 +72,7 @@ export default defineConfig({
         "src/bigpicture/patches/gameDetailPatch.tsx",
         "src/bigpicture/patches/installGamePagePatch.ts",
         "src/qam/installEntry.tsx",
+        "src/utils/installQamWidthPatch.ts",
         "src/utils/styleInjector.ts",
       ],
     },

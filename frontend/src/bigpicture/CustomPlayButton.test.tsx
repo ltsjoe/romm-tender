@@ -19,15 +19,24 @@ import "@testing-library/jest-dom/vitest";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { cleanup, render, waitFor, act, within } from "@testing-library/react";
 import { recheckStranded, toaster } from "../api/host";
+import { coreInfo as coreInfoFixture } from "../test-utils/coreFixtures";
 import { showContextMenu, showModal, Navigation } from "@decky/ui";
 import * as deckyUi from "@decky/ui";
 import type { ReactElement } from "react";
 import { CustomPlayButton } from "./CustomPlayButton";
 import { emitHostEvent, hostEventListenerCount } from "../test-utils/host-event-bus";
 import { setStrandedAnswer } from "../test-utils/stranded-panel";
+import { getDownloadState, setDownloads, updateDownload } from "../utils/downloadStore";
 import * as backend from "../api/backend";
 import type { CachedGameDetail } from "../api/backend";
-import type { AdoptResult, DownloadCompleteEvent, DownloadFailedEvent, DownloadProgressEvent } from "../types";
+import type {
+  AdoptResult,
+  DownloadCompleteEvent,
+  DownloadFailedEvent,
+  DownloadItem,
+  DownloadProgressEvent,
+  PreLaunchSyncStartedEvent,
+} from "../types";
 
 // Stub the cached-detail store: synchronous Promise.resolve so the initial
 // useEffect settles within a single waitFor tick. The default test-setup
@@ -114,6 +123,9 @@ vi.mock("../shared/UncheckedSourceModal", () => ({
 vi.mock("../shared/SyncConflictModal", () => ({
   handleConflicts: vi.fn(),
 }));
+vi.mock("../shared/SyncWaitModal", () => ({
+  showSyncWaitModal: vi.fn(),
+}));
 vi.mock("../shared/CoreChangeModal", () => ({
   showCoreChangeModal: vi.fn(),
 }));
@@ -153,6 +165,7 @@ import { showFallbackLaunchModal } from "../shared/FallbackLaunchModal";
 import { showUncheckedSourceModal } from "../shared/UncheckedSourceModal";
 import { handleConflicts } from "../shared/SyncConflictModal";
 import { showCoreChangeModal } from "../shared/CoreChangeModal";
+import { showSyncWaitModal } from "../shared/SyncWaitModal";
 import { HostTransportError } from "../api/hostSocket";
 import { showStopGameModal } from "../bigpicture/StopGameModal";
 import { showAdoptExistingModal } from "../bigpicture/AdoptExistingModal";
@@ -162,6 +175,9 @@ import { showAdoptUnusableModal } from "../bigpicture/AdoptUnusableModal";
 import { showAdoptVanishedModal } from "../bigpicture/AdoptVanishedModal";
 import { resetBoundAvailability, setBoundAvailability } from "../utils/vanishedBinding";
 import type { SyncConflict, SaveStatus } from "../types";
+import { executeManualSaveSync } from "../utils/manualSaveSync";
+import { makeConflict } from "../test-utils/saveFixtures";
+import { throbberIn } from "../test-utils/throbber";
 
 function mockCachedDetail(overrides: Partial<CachedGameDetail> = {}): void {
   vi.mocked(getCachedGameDetail).mockResolvedValue({
@@ -210,6 +226,15 @@ beforeEach(() => {
   setRommConnectionState("connected");
   resetBoundAvailability();
   vi.mocked(backend.checkStartSource).mockResolvedValue({ switched_off: null });
+  // Every start is prepared first (#2221 D15): by default the backend hands the
+  // command over and answers the shortcut's appId as its launch options.
+  vi.mocked(backend.prepareGameStart).mockResolvedValue({
+    success: true,
+    app_id: 100,
+    launch_options: "100",
+    prune_lease_token: "launch-lease",
+  });
+  vi.mocked(backend.releasePruneConflictLease).mockResolvedValue({ success: true, message: "released" });
 });
 
 describe("CustomPlayButton — vanished bound ROM (#1570 F20)", () => {
@@ -294,6 +319,59 @@ describe("CustomPlayButton — a ROM RomM holds no file for (#2196)", () => {
     await findByText("Play");
 
     expect(queryByText("No file on RomM")).toBeNull();
+  });
+});
+
+describe("CustomPlayButton — an emulator that cannot start the game (#2195 D7)", () => {
+  beforeEach(() => {
+    vi.mocked(getCachedGameDetail).mockReset();
+  });
+
+  const refusal = "Ryubing (Standalone) is not installed, so this game cannot start.";
+
+  it("disables Play and carries the reason", async () => {
+    mockCachedDetail({ rom_id: 42, installed: true });
+    const { findByText } = render(<CustomPlayButton appId={100} emulatorRefusal={refusal} />);
+    const play = (await findByText("Play")).closest("button")!;
+
+    expect(play.disabled).toBe(true);
+    expect(play.title).toBe(refusal);
+  });
+
+  it("leaves Play enabled where nothing stands in the emulator's way", async () => {
+    mockCachedDetail({ rom_id: 42, installed: true });
+    const { findByText } = render(<CustomPlayButton appId={100} emulatorRefusal={null} />);
+
+    expect((await findByText("Play")).closest("button")!.disabled).toBe(false);
+  });
+});
+
+describe("CustomPlayButton — while the page checks whether the game can start (#2195 D32)", () => {
+  beforeEach(() => {
+    vi.mocked(getCachedGameDetail).mockReset();
+  });
+
+  it("is grey, cannot be pressed and shows the throbber the other checking states show", async () => {
+    mockCachedDetail({ rom_id: 42, installed: true });
+    const { findByText } = render(<CustomPlayButton appId={100} startChecking={true} />);
+    const play = (await findByText("Checking...")).closest("button")!;
+
+    expect(play.disabled).toBe(true);
+    expect(play.className).toContain("romm-start-checking");
+    expect(play.querySelector(".romm-throbber")).not.toBeNull();
+  });
+
+  it("becomes Play once the check answered", async () => {
+    mockCachedDetail({ rom_id: 42, installed: true });
+    const { findByText, rerender, container } = render(<CustomPlayButton appId={100} startChecking={true} />);
+    await findByText("Checking...");
+
+    rerender(<CustomPlayButton appId={100} startChecking={false} />);
+    const play = (await findByText("Play")).closest("button")!;
+
+    expect(play.disabled).toBe(false);
+    expect(play.className).not.toContain("romm-start-checking");
+    expect(container.querySelector(".romm-throbber")).toBeNull();
   });
 });
 
@@ -476,6 +554,35 @@ describe("CustomPlayButton — cancel X on active download (#1049)", () => {
     expect(await findByLabelText("Cancel download")).toBeInTheDocument();
   });
 
+  it("puts the throbber beside Starting... until the first progress frame, and none beside the bytes", async () => {
+    mockCachedDetail({ rom_id: 42, installed: false });
+    const utils = render(<CustomPlayButton appId={100} />);
+    const downloadBtn = await utils.findByText("Download");
+    expect(throbberIn(downloadBtn)).toBeNull();
+
+    await act(async () => {
+      downloadBtn.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(throbberIn(await utils.findByText("Starting..."))).not.toBeNull();
+
+    act(() => {
+      emitHostEvent<DownloadProgressEvent>("download_progress", {
+        rom_id: 42,
+        rom_name: "Test ROM",
+        platform_name: "PSX",
+        file_name: "test.chd",
+        status: "downloading",
+        progress: 0.3,
+        bytes_downloaded: 300,
+        total_bytes: 1000,
+      });
+    });
+    expect(utils.queryByText("Starting...")).toBeNull();
+    expect(utils.queryByTestId("spinner")).toBeNull();
+  });
+
   it("does NOT render the cancel X in the idle Download state", async () => {
     mockCachedDetail({ rom_id: 42, installed: false });
     const { findByText, queryByLabelText } = render(<CustomPlayButton appId={100} />);
@@ -498,21 +605,293 @@ describe("CustomPlayButton — cancel X on active download (#1049)", () => {
     expect(backend.cancelDownload).toHaveBeenCalledWith(42);
   });
 
-  it("swallows a cancelDownload rejection without crashing the button", async () => {
-    vi.mocked(backend.cancelDownload).mockRejectedValue(new Error("nope"));
+  it("logs a cancelDownload refusal or rejection and keeps the button up", async () => {
     const { findByLabelText } = await renderDownloading(42);
     const cancelX = await findByLabelText("Cancel download");
+    const logWarnSpy = vi.spyOn(backend, "logWarn").mockImplementation(() => {});
+    const logErrorSpy = vi.spyOn(backend, "logError").mockImplementation(() => {});
+    try {
+      await act(async () => {
+        cancelX.click();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(logWarnSpy).not.toHaveBeenCalled();
 
+      vi.mocked(backend.cancelDownload).mockResolvedValueOnce({
+        success: false,
+        reason: "server_unreachable",
+        message: "RomM cannot be reached",
+      });
+
+      await act(async () => {
+        cancelX.click();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(logWarnSpy).toHaveBeenCalledExactlyOnceWith(
+        "CustomPlayButton: the backend refused to cancel the download of romId=42: server_unreachable: RomM cannot be reached",
+      );
+
+      vi.mocked(backend.cancelDownload).mockRejectedValueOnce(new Error("nope"));
+      await act(async () => {
+        cancelX.click();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      // Post-catch state: the X is still rendered (button did not crash); the
+      // backend cancellation frame, not this catch, is what tears the row down.
+      expect(logErrorSpy).toHaveBeenCalledExactlyOnceWith(
+        "CustomPlayButton: could not cancel the download of romId=42: Error: nope",
+      );
+      expect(await findByLabelText("Cancel download")).toBeInTheDocument();
+    } finally {
+      logWarnSpy.mockRestore();
+      logErrorSpy.mockRestore();
+    }
+  });
+
+  it("ends the bar and drops the game from the download store when the backend holds no download to cancel", async () => {
+    const { findByLabelText, findByText, queryByLabelText } = await renderDownloading(42);
+    updateDownload({ rom_id: 42, status: "downloading" } as DownloadItem);
+    updateDownload({ rom_id: 7, status: "downloading" } as DownloadItem);
+    const logWarnSpy = vi.spyOn(backend, "logWarn").mockImplementation(() => {});
+    try {
+      vi.mocked(backend.cancelDownload).mockResolvedValueOnce({
+        success: false,
+        reason: "no_active_download",
+        message: "No active download",
+      });
+
+      const cancelX = await findByLabelText("Cancel download");
+      await act(async () => {
+        cancelX.click();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(logWarnSpy).toHaveBeenCalledExactlyOnceWith(
+        "CustomPlayButton: the backend refused to cancel the download of romId=42: no_active_download: No active download",
+      );
+      expect(await findByText("Download")).toBeInTheDocument();
+      expect(queryByLabelText("Cancel download")).toBeNull();
+      expect(getDownloadState().map((d) => d.rom_id)).toEqual([7]);
+    } finally {
+      logWarnSpy.mockRestore();
+      setDownloads([]);
+    }
+  });
+
+  it("leaves Ready! and the finished entry alone when a cancel crosses the download's completion", async () => {
+    const { findByLabelText, findByText, getByText } = await renderDownloading(42);
+    updateDownload({ rom_id: 42, status: "downloading" } as DownloadItem);
+    let answerCancel!: (value: backend.BackendResult) => void;
+    vi.mocked(backend.cancelDownload).mockReturnValueOnce(
+      new Promise((resolve) => {
+        answerCancel = resolve;
+      }),
+    );
+    const logWarnSpy = vi.spyOn(backend, "logWarn").mockImplementation(() => {});
+    try {
+      const cancelX = await findByLabelText("Cancel download");
+      await act(async () => {
+        cancelX.click();
+        await Promise.resolve();
+      });
+      act(() => {
+        emitHostEvent<DownloadCompleteEvent>("download_complete", {
+          rom_id: 42,
+          rom_name: "Test ROM",
+          platform_name: "PSX",
+          file_path: "/roms/psx/test.chd",
+        });
+        // What index.tsx's listener writes for the frame.
+        updateDownload({ rom_id: 42, status: "completed" } as DownloadItem);
+      });
+      expect(getByText("Ready!")).toBeInTheDocument();
+
+      await act(async () => {
+        answerCancel({ success: false, reason: "no_active_download", message: "No active download" });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(getByText("Ready!")).toBeInTheDocument();
+      expect(getDownloadState()).toEqual([{ rom_id: 42, status: "completed" }]);
+      expect(await findByText("Play", undefined, { timeout: 3000 })).toBeInTheDocument();
+    } finally {
+      logWarnSpy.mockRestore();
+      setDownloads([]);
+    }
+  });
+
+  it("leaves a new press's Starting... alone when a cancel answered after the bar ended finds no download", async () => {
+    const utils = await renderDownloading(42);
+    let answerCancel!: (value: backend.BackendResult) => void;
+    vi.mocked(backend.cancelDownload).mockReturnValueOnce(
+      new Promise((resolve) => {
+        answerCancel = resolve;
+      }),
+    );
+    const logWarnSpy = vi.spyOn(backend, "logWarn").mockImplementation(() => {});
+    try {
+      const cancelX = await utils.findByLabelText("Cancel download");
+      await act(async () => {
+        cancelX.click();
+        await Promise.resolve();
+      });
+      act(() => {
+        emitHostEvent<DownloadProgressEvent>("download_progress", {
+          rom_id: 42,
+          rom_name: "Test ROM",
+          platform_name: "PSX",
+          file_name: "test.chd",
+          status: "failed",
+          progress: 0.3,
+          bytes_downloaded: 300,
+          total_bytes: 1000,
+        });
+      });
+      vi.mocked(backend.startDownload).mockReturnValueOnce(new Promise(() => {}));
+      const downloadBtn = await utils.findByText("Download");
+      await act(async () => {
+        downloadBtn.click();
+        await Promise.resolve();
+      });
+      expect(utils.getByText("Starting...")).toBeInTheDocument();
+
+      await act(async () => {
+        answerCancel({ success: false, reason: "no_active_download", message: "No active download" });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(utils.getByText("Starting...")).toBeInTheDocument();
+    } finally {
+      logWarnSpy.mockRestore();
+    }
+  });
+
+  it("leaves the bar of the game the page moved to when a cancel for the previous one finds no download", async () => {
+    vi.mocked(getCachedGameDetail).mockImplementation(async (appId: number) => ({
+      found: true,
+      rom_id: appId === 100 ? 42 : 43,
+      rom_name: appId === 100 ? "Test ROM" : "Other Game",
+      installed: false,
+    }));
+    vi.mocked(backend.getDownloadQueue)
+      .mockResolvedValueOnce({ downloads: [] })
+      .mockResolvedValue({
+        downloads: [
+          {
+            rom_id: 43,
+            rom_name: "Other Game",
+            platform_name: "PSX",
+            file_name: "other.chd",
+            status: "downloading",
+            progress: 0.5,
+            bytes_downloaded: 500,
+            total_bytes: 1000,
+            resumable: false,
+          },
+        ],
+      });
+    updateDownload({ rom_id: 42, status: "downloading" } as DownloadItem);
+    updateDownload({ rom_id: 43, status: "downloading" } as DownloadItem);
+    let answerCancel!: (value: backend.BackendResult) => void;
+    vi.mocked(backend.cancelDownload).mockReturnValueOnce(
+      new Promise((resolve) => {
+        answerCancel = resolve;
+      }),
+    );
+    const logWarnSpy = vi.spyOn(backend, "logWarn").mockImplementation(() => {});
+    try {
+      const utils = render(<CustomPlayButton appId={100} />);
+      const downloadBtn = await utils.findByText("Download");
+      await act(async () => {
+        downloadBtn.click();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      act(() => {
+        emitHostEvent<DownloadProgressEvent>("download_progress", {
+          rom_id: 42,
+          rom_name: "Test ROM",
+          platform_name: "PSX",
+          file_name: "test.chd",
+          status: "downloading",
+          progress: 0.3,
+          bytes_downloaded: 300,
+          total_bytes: 1000,
+        });
+      });
+      const cancelX = await utils.findByLabelText("Cancel download");
+      await act(async () => {
+        cancelX.click();
+        await Promise.resolve();
+      });
+      expect(backend.cancelDownload).toHaveBeenCalledWith(42);
+
+      utils.rerender(<CustomPlayButton appId={200} />);
+      await waitFor(() => expect(utils.getByText("500 / 1000 B")).toBeInTheDocument());
+
+      await act(async () => {
+        answerCancel({ success: false, reason: "no_active_download", message: "No active download" });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(utils.getByLabelText("Cancel download")).toBeInTheDocument();
+      expect(getDownloadState().map((d) => d.rom_id)).toEqual([43]);
+    } finally {
+      logWarnSpy.mockRestore();
+      setDownloads([]);
+    }
+  });
+
+  it("keeps what it found on disk when the backend holds no download to cancel", async () => {
+    mockCachedDetail({ rom_id: 42, installed: false, target_path_occupied: true });
+    const utils = render(<CustomPlayButton appId={100} />);
+    const useExisting = await utils.findByText("Use Existing Files");
     await act(async () => {
-      cancelX.click();
+      useExisting.click();
       await Promise.resolve();
       await Promise.resolve();
     });
+    act(() => {
+      emitHostEvent<DownloadProgressEvent>("download_progress", {
+        rom_id: 42,
+        rom_name: "Test ROM",
+        platform_name: "PSX",
+        file_name: "test.chd",
+        status: "downloading",
+        progress: 0.3,
+        bytes_downloaded: 300,
+        total_bytes: 1000,
+      });
+    });
+    const logWarnSpy = vi.spyOn(backend, "logWarn").mockImplementation(() => {});
+    try {
+      vi.mocked(backend.cancelDownload).mockResolvedValueOnce({
+        success: false,
+        reason: "no_active_download",
+        message: "No active download",
+      });
 
-    // Post-catch state: the X is still rendered (button did not crash); the
-    // backend cancellation frame, not this catch, is what tears the row down.
-    expect(backend.cancelDownload).toHaveBeenCalledWith(42);
-    expect(await findByLabelText("Cancel download")).toBeInTheDocument();
+      const cancelX = await utils.findByLabelText("Cancel download");
+      await act(async () => {
+        cancelX.click();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(await utils.findByText("Use Existing Files")).toBeInTheDocument();
+      expect(utils.queryByLabelText("Cancel download")).toBeNull();
+    } finally {
+      logWarnSpy.mockRestore();
+    }
   });
 });
 
@@ -589,6 +968,52 @@ describe("CustomPlayButton — pause/resume on active download (#1124)", () => {
 
     // Non-vacuous: the exact rom_id was paused.
     expect(backend.pauseDownload).toHaveBeenCalledWith(42);
+  });
+
+  it("logs a pauseDownload refusal or rejection", async () => {
+    const { findByLabelText } = await renderActive(42, { status: "downloading", resumable: true });
+    const dropdownBtn = await findByLabelText("Download actions");
+    const { findByText } = openMenu(dropdownBtn);
+    const pauseItem = await findByText("Pause");
+    const logWarnSpy = vi.spyOn(backend, "logWarn").mockImplementation(() => {});
+    const logErrorSpy = vi.spyOn(backend, "logError").mockImplementation(() => {});
+    try {
+      await act(async () => {
+        pauseItem.click();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(logWarnSpy).not.toHaveBeenCalled();
+
+      vi.mocked(backend.pauseDownload).mockResolvedValueOnce({
+        success: false,
+        reason: "no_active_download",
+        message: "No active download",
+      });
+      await act(async () => {
+        pauseItem.click();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(logWarnSpy).toHaveBeenCalledExactlyOnceWith(
+        "CustomPlayButton: the backend refused to pause the download of romId=42: no_active_download: No active download",
+      );
+
+      vi.mocked(backend.pauseDownload).mockRejectedValueOnce(new Error("socket closed"));
+      await act(async () => {
+        pauseItem.click();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(logErrorSpy).toHaveBeenCalledExactlyOnceWith(
+        "CustomPlayButton: could not pause the download of romId=42: Error: socket closed",
+      );
+    } finally {
+      logWarnSpy.mockRestore();
+      logErrorSpy.mockRestore();
+    }
   });
 
   it("downloading + NOT resumable renders the bare cancel X and no actions dropdown", async () => {
@@ -738,6 +1163,51 @@ describe("CustomPlayButton — pause/resume on active download (#1124)", () => {
     expect(backend.resumeDownload).toHaveBeenCalledWith(42);
   });
 
+  it("drops a queue answer that lands after the page moved to another game", async () => {
+    vi.mocked(getCachedGameDetail).mockImplementation(async (appId: number) => ({
+      found: true,
+      rom_id: appId === 100 ? 42 : 43,
+      rom_name: appId === 100 ? "Test ROM" : "Other Game",
+      installed: false,
+    }));
+    let answerA!: (value: { downloads: DownloadItem[] }) => void;
+    vi.mocked(backend.getDownloadQueue)
+      .mockReturnValueOnce(
+        new Promise((resolve) => {
+          answerA = resolve;
+        }),
+      )
+      .mockResolvedValue({ downloads: [] });
+
+    const { findByText, queryByText, rerender } = render(<CustomPlayButton appId={100} />);
+    await waitFor(() => expect(backend.getDownloadQueue).toHaveBeenCalledTimes(1));
+    rerender(<CustomPlayButton appId={200} />);
+    await waitFor(() => expect(backend.getDownloadQueue).toHaveBeenCalledTimes(2));
+    expect(await findByText("Download")).toBeInTheDocument();
+
+    await act(async () => {
+      answerA({
+        downloads: [
+          {
+            rom_id: 42,
+            rom_name: "Test ROM",
+            platform_name: "PSX",
+            file_name: "test.chd",
+            status: "paused",
+            progress: 0.3,
+            bytes_downloaded: 300,
+            total_bytes: 1000,
+            resumable: true,
+          },
+        ],
+      });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(queryByText("Paused")).toBeNull();
+    expect(queryByText("Download")).toBeInTheDocument();
+  });
+
   it("rehydrates a plain downloading (non-paused) download on mount from the queue (#145 / #1126)", async () => {
     // Sibling of the paused-rehydration case above: a plain "downloading" entry
     // in the queue at mount must rehydrate the button straight into its active
@@ -840,6 +1310,12 @@ describe("CustomPlayButton — extraction phase on a multi-file download", () =>
     expect(await findByText("Extracting… 42%")).toBeInTheDocument();
   });
 
+  it("takes no press on its main part while its download runs", async () => {
+    const { container } = await renderWithFrames([downloadingFrame]);
+
+    expect(container.querySelector<HTMLButtonElement>("button.romm-btn-download")?.disabled).toBe(true);
+  });
+
   it("removes the cancel control during extraction and surfaces a disabled throbber instead", async () => {
     const { findByLabelText, queryByLabelText } = await renderWithFrames([downloadingFrame, extractingFrame]);
 
@@ -914,7 +1390,11 @@ describe("CustomPlayButton — pre-launch savefiles_in_content_dir benign skip (
     vi.mocked(toaster.toast).mockReset();
     // Gate predecessors of runPreLaunchSync: tracking configured + no core change
     // so handlePlay reaches preLaunchSync and then the launch dispatch.
-    vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({ configured: true, active_slot: "default" });
+    vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({
+      configured: true,
+      active_slot: "default",
+      setup_needed: false,
+    });
     vi.mocked(backend.checkCoreChange).mockResolvedValue({ changed: false });
     // Fresh reachability probe is online → the gate runs the online pre-launch
     // sync branch (not the offline drift check).
@@ -1022,7 +1502,11 @@ describe("CustomPlayButton — already-running guard (#1148 round 2)", () => {
     vi.mocked(readGameRunning).mockReturnValue(NOT_RUNNING);
     // Gate predecessors so the NORMAL path can reach preLaunchSync when the guard
     // is inert; the guard tests assert these are never touched.
-    vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({ configured: true, active_slot: "default" });
+    vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({
+      configured: true,
+      active_slot: "default",
+      setup_needed: false,
+    });
     vi.mocked(backend.checkCoreChange).mockResolvedValue({ changed: false });
     vi.mocked(backend.probeReachability).mockResolvedValue({ online: true });
     vi.mocked(backend.preLaunchSync).mockResolvedValue({
@@ -1064,6 +1548,18 @@ describe("CustomPlayButton — already-running guard (#1148 round 2)", () => {
     expect(vi.mocked(backend.debugLog)).toHaveBeenCalledWith(
       expect.stringContaining("already running — skipping pre-launch sync"),
     );
+  });
+
+  it("brings a game that is already running to the front and prepares no start for it (#2221 D19)", async () => {
+    const { findByText } = render(<CustomPlayButton appId={100} />);
+    const playBtn = await findByText("Play");
+    vi.mocked(readGameRunning).mockReturnValue(SESSION_RUNNING);
+    await act(async () => {
+      playBtn.click();
+    });
+    await waitFor(() => expect(vi.mocked(SteamClient.Apps.RunGame)).toHaveBeenCalledWith("gid-1", "", -1, 100));
+
+    expect(vi.mocked(backend.prepareGameStart)).not.toHaveBeenCalled();
   });
 
   it("backstop: skips the gate/sync when a running-app source reports the appId at click", async () => {
@@ -1158,16 +1654,16 @@ describe("CustomPlayButton — uninstall resets launch_options (#1051)", () => {
   // is all these two assert on.
   const clickUninstall = async (container: HTMLElement): Promise<void> => (await openUninstallMenu(container, 3))();
 
-  it("clears the shortcut launch command to the uninstalled placeholder on a successful uninstall", async () => {
+  it("leaves the shortcut's launch options alone on a successful uninstall", async () => {
     mockCachedDetail({ rom_id: 42, installed: true });
     const { container, findByText } = render(<CustomPlayButton appId={100} />);
     await findByText("Play");
 
     await clickUninstall(container);
 
-    // Reset to "" for the shortcut's appId so a raced-past not_installed can't
-    // exec a stale command into the deleted path (#1051).
-    expect(vi.mocked(setLaunchOptionsConfirmed)).toHaveBeenCalledWith(100, "");
+    // The shortcut carries its appId, installed or not; a start of a game that
+    // is not installed is refused before anything runs (#2221 D10).
+    expect(vi.mocked(setLaunchOptionsConfirmed)).not.toHaveBeenCalled();
     expect(vi.mocked(backend.removeRom)).toHaveBeenCalledWith(42);
   });
 
@@ -1205,41 +1701,8 @@ describe("CustomPlayButton — uninstall resets launch_options (#1051)", () => {
     uninstalls.stop();
   });
 
-  it("announces the uninstall even when leaving the page cuts the launch-command reset short", async () => {
-    let finishReset!: (confirmed: boolean) => void;
-    vi.mocked(setLaunchOptionsConfirmed).mockReturnValue(
-      new Promise<boolean>((resolve) => {
-        finishReset = resolve;
-      }),
-    );
-    vi.mocked(backend.removeRom).mockResolvedValue({
-      success: true,
-      message: "",
-      prune_lease_token: "uninstall-lease",
-    });
-    mockCachedDetail({ rom_id: 42, installed: true });
-    const uninstalls = listenForUninstalls();
-    const { container, findByText, unmount } = render(<CustomPlayButton appId={100} />);
-    await findByText("Play");
-
-    await clickUninstall(container);
-    expect(vi.mocked(setLaunchOptionsConfirmed)).toHaveBeenCalledWith(100, "");
-
-    // Leaving the page aborts the removal's continuation while the reset runs;
-    // the uninstall is announced only once the reset has settled.
-    unmount();
-    expect(uninstalls.romIds).toEqual([]);
-    await act(async () => {
-      finishReset(true);
-      for (let index = 0; index < 10; index++) await Promise.resolve();
-    });
-
-    expect(uninstalls.romIds).toEqual([42]);
-    uninstalls.stop();
-  });
-
-  it("says nothing failed when the page is left before the removal's lease is taken", async () => {
-    let finishRemoval!: (result: { success: true; message: string; prune_lease_token: string }) => void;
+  it("says nothing failed when the page is left before the removal answers", async () => {
+    let finishRemoval!: (result: { success: true; message: string }) => void;
     vi.mocked(backend.removeRom).mockReturnValue(
       new Promise((resolve) => {
         finishRemoval = resolve;
@@ -1250,18 +1713,14 @@ describe("CustomPlayButton — uninstall resets launch_options (#1051)", () => {
     await findByText("Play");
 
     await clickUninstall(container);
-    // The backend removes the ROM after the page has gone, so the reset can no
-    // longer be admitted; the removal itself happened.
+    // The backend removes the ROM after the page has gone; the removal happened.
     unmount();
     await act(async () => {
-      finishRemoval({ success: true, message: "", prune_lease_token: "uninstall-lease" });
+      finishRemoval({ success: true, message: "" });
       for (let index = 0; index < 10; index++) await Promise.resolve();
     });
 
     expect(vi.mocked(toaster.toast)).not.toHaveBeenCalledWith(expect.objectContaining({ body: "Uninstall failed" }));
-    expect(vi.mocked(backend.debugLog)).toHaveBeenCalledWith(
-      expect.stringContaining("CustomPlayButton: continuation was cancelled"),
-    );
   });
 });
 
@@ -1325,6 +1784,22 @@ describe("CustomPlayButton — uninstall is visible and single-shot (#1664)", ()
     });
 
     expect(await findByText("Uninstalling 128/331")).toBeTruthy();
+    await finish();
+  });
+
+  it("puts the throbber beside Uninstalling... and beside its count", async () => {
+    const finish = pendingRemoveRom();
+    mockCachedDetail({ rom_id: 42, installed: true });
+    const { container, findByText } = render(<CustomPlayButton appId={100} />);
+    await findByText("Play");
+    const pressUninstall = await openUninstallMenu(container, 1);
+    await pressUninstall();
+
+    expect(throbberIn(await findByText("Uninstalling..."))).not.toBeNull();
+    act(() => {
+      emitHostEvent("uninstall_progress", { rom_id: 42, files_removed: 128, files_total: 331 });
+    });
+    expect(throbberIn(await findByText("Uninstalling 128/331"))).not.toBeNull();
     await finish();
   });
 
@@ -1422,8 +1897,6 @@ describe("CustomPlayButton — completion flashes (#1677)", () => {
     rom_name: "Test ROM",
     platform_name: "PSX",
     file_path: "/roms/psx/game.chd",
-    app_id: 100,
-    launch_options: "run game",
   });
 
   /**
@@ -1765,7 +2238,11 @@ describe("CustomPlayButton — pre-launch failure shapes without an errors array
     vi.mocked(showFallbackLaunchModal).mockReset();
     vi.mocked(backend.preLaunchSync).mockReset();
     // Gate predecessors so handlePlay reaches runPreLaunchSync.
-    vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({ configured: true, active_slot: "default" });
+    vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({
+      configured: true,
+      active_slot: "default",
+      setup_needed: false,
+    });
     vi.mocked(backend.checkCoreChange).mockResolvedValue({ changed: false });
     // Online probe → the online pre-launch sync branch.
     vi.mocked(backend.probeReachability).mockResolvedValue({ online: true });
@@ -2256,6 +2733,62 @@ describe("CustomPlayButton — resolve conflict reads the known conflict (#1276)
   });
 });
 
+describe("CustomPlayButton — the game page's Sync Saves", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(getCachedGameDetail).mockReset();
+  });
+
+  async function syncSaves(conflicts: SyncConflict[], romId = 42): Promise<void> {
+    vi.mocked(backend.syncRomSaves).mockResolvedValue({
+      success: true,
+      message: "",
+      synced: 0,
+      uploaded: 0,
+      downloaded: 0,
+      conflicts,
+    });
+    await act(async () => {
+      await executeManualSaveSync(100, romId);
+    });
+  }
+
+  it("stays on Play when the conflict it finds is another ROM's", async () => {
+    mockCachedDetail();
+    const utils = render(<CustomPlayButton appId={100} />);
+    await utils.findByText("Play");
+
+    await syncSaves([makeConflict({ rom_id: 43 })], 43);
+
+    expect(utils.getByText("Play")).toBeInTheDocument();
+    expect(utils.queryByText("Resolve Conflict")).not.toBeInTheDocument();
+  });
+
+  it("turns Play into Resolve Conflict when it finds a conflict", async () => {
+    mockCachedDetail();
+    const utils = render(<CustomPlayButton appId={100} />);
+    await utils.findByText("Play");
+
+    await syncSaves([makeConflict()]);
+
+    expect(await utils.findByText("Resolve Conflict")).toBeInTheDocument();
+    expect(vi.mocked(handleConflicts)).not.toHaveBeenCalled();
+  });
+
+  it("turns Resolve Conflict back into Play when it finds none", async () => {
+    mockCachedDetail();
+    const utils = render(<CustomPlayButton appId={100} />);
+    await utils.findByText("Play");
+    await syncSaves([makeConflict()]);
+    await utils.findByText("Resolve Conflict");
+
+    await syncSaves([]);
+
+    expect(await utils.findByText("Play")).toBeInTheDocument();
+    expect(utils.queryByText("Resolve Conflict")).not.toBeInTheDocument();
+  });
+});
+
 // ---------------------------------------------------------------------------
 // Shared launch-gate funnel (ADR-0015) driven through the Play button. The
 // gate (runLaunchGate) is REAL; only the leaf backend probes + shared modal
@@ -2286,7 +2819,11 @@ describe("CustomPlayButton — shared launch gate (ADR-0015)", () => {
     // Gate predecessors default to "pass": no migration, tracking configured,
     // no core change. Each test overrides the branch it exercises.
     vi.mocked(getMigrationState).mockReturnValue({ pending: false });
-    vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({ configured: true, active_slot: "default" });
+    vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({
+      configured: true,
+      active_slot: "default",
+      setup_needed: false,
+    });
     vi.mocked(backend.checkCoreChange).mockResolvedValue({ changed: false });
     vi.mocked(backend.preLaunchSync).mockResolvedValue({ success: true, message: "", synced: 0, conflicts: [] });
 
@@ -2314,6 +2851,107 @@ describe("CustomPlayButton — shared launch gate (ADR-0015)", () => {
     return result;
   }
 
+  describe("after the page's check itself went wrong (#2195 D33)", () => {
+    async function pressFailedCheckPlay(): Promise<ReturnType<typeof render>> {
+      mockCachedDetail();
+      const result = render(<CustomPlayButton appId={100} startCheckFailed={true} />);
+      const playBtn = await result.findByText("Play");
+      await act(async () => {
+        playBtn.click();
+        for (let index = 0; index < 8; index++) await Promise.resolve();
+      });
+      return result;
+    }
+
+    it("Play is grey but can be pressed", async () => {
+      mockCachedDetail();
+      const { findByText, container } = render(<CustomPlayButton appId={100} startCheckFailed={true} />);
+      const play = (await findByText("Play")).closest("button")!;
+
+      expect(play.disabled).toBe(false);
+      expect(play.className).toContain("romm-start-check-failed");
+      expect(container.querySelector(".romm-throbber")).toBeNull();
+    });
+
+    it("a press asks again, and says what stands in the way instead of starting", async () => {
+      vi.mocked(backend.getPlatformCoreInfo).mockResolvedValue(
+        coreInfoFixture({
+          start: { state: "starts", reason: null, entry: "RPCS3 Directory (Standalone)" },
+          launch: {
+            state: "needs_installing",
+            entry: "RPCS3 Directory (Standalone)",
+            system: "ps3",
+            platform_name: "PlayStation 3",
+            file: "Puppeteer.pkg",
+            extension: ".pkg",
+            starts_from: [],
+            other_entries: [],
+            install_in: [],
+            reason: null,
+            contents_unread: false,
+            format_unestablished: false,
+          },
+        }),
+      );
+
+      const { findByText } = await pressFailedCheckPlay();
+
+      await waitFor(() =>
+        expect(toaster.toast).toHaveBeenCalledWith({ title: "Tender", body: "This game has to be installed first." }),
+      );
+      expect(vi.mocked(SteamClient.Apps.RunGame)).not.toHaveBeenCalled();
+      expect(await findByText("Play")).toBeInTheDocument();
+    });
+
+    it("a press whose second ask fails too goes ahead, and a start that succeeds is left alone", async () => {
+      vi.mocked(backend.getPlatformCoreInfo).mockRejectedValue(new Error("still down"));
+      vi.mocked(backend.probeReachability).mockResolvedValue({ online: true });
+
+      await pressFailedCheckPlay();
+
+      await waitFor(() => expect(vi.mocked(SteamClient.Apps.RunGame)).toHaveBeenCalledWith("gid-1", "", -1, 100));
+      expect(toaster.toast).not.toHaveBeenCalledWith(
+        expect.objectContaining({ body: expect.stringContaining("could not start") }),
+      );
+    });
+
+    it("a start that throws says what went wrong", async () => {
+      vi.mocked(backend.getPlatformCoreInfo).mockResolvedValue(coreInfoFixture());
+      vi.mocked(backend.probeReachability).mockResolvedValue({ online: true });
+      vi.stubGlobal("SteamClient", {
+        Apps: {
+          RunGame: vi.fn(() => {
+            throw new Error("Steam refused");
+          }),
+        },
+      });
+
+      await pressFailedCheckPlay();
+
+      await waitFor(() =>
+        expect(toaster.toast).toHaveBeenCalledWith({
+          title: "Tender",
+          body: "Tender could not start this game: Steam refused",
+        }),
+      );
+    });
+  });
+
+  it("a start that throws after a check that answered shows no notification of it", async () => {
+    vi.mocked(backend.probeReachability).mockResolvedValue({ online: true });
+    const runGame = vi.fn(() => {
+      throw new Error("Steam refused");
+    });
+    vi.stubGlobal("SteamClient", { Apps: { RunGame: runGame } });
+
+    await clickPlay();
+
+    await waitFor(() => expect(runGame).toHaveBeenCalled());
+    expect(toaster.toast).not.toHaveBeenCalledWith(
+      expect.objectContaining({ body: expect.stringContaining("could not start") }),
+    );
+  });
+
   it("online allow → marks the launch skipped BEFORE RunGame and launches (C1 double-gate fix)", async () => {
     vi.mocked(backend.probeReachability).mockResolvedValue({ online: true });
     // Clean sync → allow.
@@ -2330,49 +2968,6 @@ describe("CustomPlayButton — shared launch gate (ADR-0015)", () => {
     expect(markOrder).toBeLessThan(runOrder);
     // The skip-set actually carries appId 100 (the real markLaunchSkipped ran).
     expect(consumeLaunchSkip(100)).toBe(true);
-  });
-
-  it("no launch target → toast explaining the files were kept, no launch (#1652)", async () => {
-    // A PS3 title downloaded as a .pkg installer: on disk, recorded, but nothing
-    // RPCS3 can boot. The gate blocks before any save work and the press must
-    // say so — a silent bail would read as a dead button.
-    vi.mocked(backend.getInstalledRom).mockResolvedValue({
-      rom_id: 42,
-      file_name: "Puppeteer.pkg",
-      file_path: "/roms/ps3/Puppeteer/Puppeteer.pkg",
-      system: "ps3",
-      platform_slug: "ps3",
-      installed_at: "2026-01-01T00:00:00Z",
-      launchable: false,
-    });
-    vi.mocked(backend.probeReachability).mockResolvedValue({ online: true });
-
-    await clickPlay();
-
-    expect(toaster.toast).toHaveBeenCalledWith({
-      title: "Tender",
-      body: "This download has no file the emulator can launch. The files are on disk — see the game page.",
-    });
-    expect(vi.mocked(SteamClient.Apps.RunGame)).not.toHaveBeenCalled();
-    // Blocked before the save-sync work — no upload for a session that never starts.
-    expect(vi.mocked(backend.preLaunchSync)).not.toHaveBeenCalled();
-  });
-
-  it("a launchable install passes the launch-target step and launches", async () => {
-    vi.mocked(backend.getInstalledRom).mockResolvedValue({
-      rom_id: 42,
-      file_name: "game.chd",
-      file_path: "/roms/psx/game.chd",
-      system: "psx",
-      platform_slug: "psx",
-      installed_at: "2026-01-01T00:00:00Z",
-      launchable: true,
-    });
-    vi.mocked(backend.probeReachability).mockResolvedValue({ online: true });
-
-    await clickPlay();
-
-    await waitFor(() => expect(vi.mocked(SteamClient.Apps.RunGame)).toHaveBeenCalledWith("gid-1", "", -1, 100));
   });
 
   it("RetroDECK switched off → pressing Play starts nothing and says why (#2269)", async () => {
@@ -2595,7 +3190,7 @@ describe("CustomPlayButton — shared launch gate (ADR-0015)", () => {
       await Promise.resolve();
     });
     await waitFor(() => expect(backend.probeReachability).toHaveBeenCalledTimes(2));
-    expect(within(document.body).getByText("Checking saves...")).toBeInTheDocument();
+    expect(within(document.body).getByText("Preparing...")).toBeInTheDocument();
 
     await act(async () => {
       answerReprobe({ online: false });
@@ -2626,7 +3221,7 @@ describe("CustomPlayButton — shared launch gate (ADR-0015)", () => {
 
     await clickPlay();
 
-    await waitFor(() => expect(vi.mocked(handleConflicts)).toHaveBeenCalledWith([conflict()]));
+    await waitFor(() => expect(vi.mocked(handleConflicts)).toHaveBeenCalledWith([conflict()], { beforeStart: true }));
     expect(vi.mocked(SteamClient.Apps.RunGame)).not.toHaveBeenCalled();
   });
 
@@ -2664,7 +3259,7 @@ describe("CustomPlayButton — shared launch gate (ADR-0015)", () => {
 
     // The SHARED handleConflicts (from SyncConflictModal) handled the conflicts,
     // not a Play-button-local duplicate.
-    expect(vi.mocked(handleConflicts)).toHaveBeenCalledWith([conflict()]);
+    expect(vi.mocked(handleConflicts)).toHaveBeenCalledWith([conflict()], { beforeStart: true });
     // Resolved → sibling refresh dispatched, then launch.
     expect(dataChanged).toHaveBeenCalled();
     await waitFor(() => expect(vi.mocked(SteamClient.Apps.RunGame)).toHaveBeenCalledWith("gid-1", "", -1, 100));
@@ -2699,35 +3294,43 @@ describe("CustomPlayButton — shared launch gate (ADR-0015)", () => {
     await findByText("Resolve Conflict");
   });
 
-  it("a verdict modal helper that THROWS → resets to play (never frozen in syncing)", async () => {
-    // onSyncStart flips the button to "syncing", the gate returns a
+  it("a verdict modal helper that THROWS → logs an error and resets to play (never frozen on its throbber)", async () => {
+    // The pre-launch sync answers with a conflict, the gate returns a
     // conflict verdict, then the shared handleConflicts REJECTS at the framework
-    // level. Without the outer try/catch the button would stay stuck in
-    // "syncing"; with it, handlePlay recovers to "play".
-    vi.mocked(backend.probeReachability).mockResolvedValue({ online: true });
-    vi.mocked(backend.preLaunchSync).mockResolvedValue({
-      success: false,
-      message: "conflict",
-      synced: 0,
-      conflicts: [conflict()],
-    });
-    vi.mocked(handleConflicts).mockRejectedValue(new Error("modal blew up"));
+    // level. Without the outer try/catch the button would stay stuck on its
+    // throbber; with it, handlePlay recovers to "play".
+    const logErrorSpy = vi.spyOn(backend, "logError").mockImplementation(() => {});
+    try {
+      vi.mocked(backend.probeReachability).mockResolvedValue({ online: true });
+      vi.mocked(backend.preLaunchSync).mockResolvedValue({
+        success: false,
+        message: "conflict",
+        synced: 0,
+        conflicts: [conflict()],
+      });
+      vi.mocked(handleConflicts).mockRejectedValue(new Error("modal blew up"));
 
-    mockCachedDetail();
-    const { findByText } = render(<CustomPlayButton appId={100} />);
-    const playBtn = await findByText("Play");
-    await act(async () => {
-      playBtn.click();
-      await Promise.resolve();
-      await Promise.resolve();
-      await Promise.resolve();
-      await Promise.resolve();
-    });
+      mockCachedDetail();
+      const { findByText } = render(<CustomPlayButton appId={100} />);
+      const playBtn = await findByText("Play");
+      await act(async () => {
+        playBtn.click();
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
 
-    // Recovered: the Play label is back (NOT stuck on "Syncing saves...") and no
-    // launch happened.
-    expect(await findByText("Play")).toBeInTheDocument();
-    expect(vi.mocked(SteamClient.Apps.RunGame)).not.toHaveBeenCalled();
+      // Recovered: the Play label is back (NOT stuck on the throbber) and no
+      // launch happened.
+      expect(await findByText("Play")).toBeInTheDocument();
+      expect(logErrorSpy).toHaveBeenCalledExactlyOnceWith(
+        "CustomPlayButton: Play's launch check of romId=42 threw — resetting to play: Error: modal blew up",
+      );
+      expect(vi.mocked(SteamClient.Apps.RunGame)).not.toHaveBeenCalled();
+    } finally {
+      logErrorSpy.mockRestore();
+    }
   });
 
   it("migration pending → blocks: no sync, no modal, no launch", async () => {
@@ -2750,7 +3353,11 @@ describe("CustomPlayButton — shared launch gate (ADR-0015)", () => {
     // Unconfigured tracking whose setup needs a user choice (server has saves)
     // → the page-aware ensureTrackingConfigured returns "abort" (routes to the
     // saves tab) → gate `abort`. The funnel never reaches reachability/sync.
-    vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({ configured: false, active_slot: "default" });
+    vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({
+      configured: false,
+      active_slot: "default",
+      setup_needed: true,
+    });
     vi.mocked(backend.getSaveSetupInfo).mockResolvedValue({
       recommended_action: "needs_user_choice",
       default_slot: "default",
@@ -2805,9 +3412,9 @@ describe("CustomPlayButton — shared launch gate (ADR-0015)", () => {
     await waitFor(() => expect(vi.mocked(SteamClient.Apps.RunGame)).toHaveBeenCalledWith("gid-1", "", -1, 100));
   });
 
-  it("unresolved romId → launches straight through with no gating", async () => {
-    // Cached as installed but with no rom_id — the launch isn't ours to gate, so
-    // handlePlay launches straight away (still marking the skip-set).
+  it("unresolved romId → nothing starts, and the toast says why", async () => {
+    // Cached as installed but with no rom_id — Tender places no game for the
+    // shortcut, so no start can be handed over for it (#2221 D19).
     vi.mocked(getCachedGameDetail).mockResolvedValue({
       found: true,
       rom_name: "Test ROM",
@@ -2822,30 +3429,35 @@ describe("CustomPlayButton — shared launch gate (ADR-0015)", () => {
       await Promise.resolve();
     });
 
-    // No gate steps ran — no probe, no sync — just a direct (skip-marked) launch.
     expect(vi.mocked(backend.probeReachability)).not.toHaveBeenCalled();
     expect(vi.mocked(backend.preLaunchSync)).not.toHaveBeenCalled();
-    expect(vi.mocked(markLaunchSkipped)).toHaveBeenCalledWith(100);
-    await waitFor(() => expect(vi.mocked(SteamClient.Apps.RunGame)).toHaveBeenCalledWith("gid-1", "", -1, 100));
+    expect(vi.mocked(backend.prepareGameStart)).not.toHaveBeenCalled();
+    expect(vi.mocked(toaster.toast)).toHaveBeenCalledWith({
+      title: "Tender",
+      body: "Couldn't start the game: Tender has no game for this shortcut.",
+    });
+    expect(vi.mocked(SteamClient.Apps.RunGame)).not.toHaveBeenCalled();
   });
 });
 
 // ---------------------------------------------------------------------------
-// #1150 — the Play-button pre-launch relaunch re-confirm. dispatchLaunch pulls
-// getRomRelaunchOptions and confirm-sets the shortcut's launch_options BEFORE
-// RunGame, healing mid-session drift on the common launch path. Best-effort:
-// a None item skips the set, and a rejection logs + still launches.
+// Every start is prepared before RunGame (#2221 D15, D16): dispatchLaunch asks
+// prepareGameStart, which hands the command to the launcher, and confirm-sets
+// the shortcut's launch options to the appId it answers. A preparation that
+// does not come about refuses the start, with a toast, and Play comes back (D19).
 // ---------------------------------------------------------------------------
-describe("CustomPlayButton — pre-launch relaunch re-confirm (#1150)", () => {
-  const RELAUNCH_COMMAND = 'flatpak run net.retrodeck.retrodeck "/roms/gba/pokemon.gba"';
-
+describe("CustomPlayButton — the start prepared before RunGame (#2221 D15)", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     consumeLaunchSkip(100);
     // Allow-path gate predecessors: online, tracking configured, no core change,
     // clean pre-launch sync → the gate returns "allow" → dispatchLaunch runs.
     vi.mocked(getMigrationState).mockReturnValue({ pending: false });
-    vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({ configured: true, active_slot: "default" });
+    vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({
+      configured: true,
+      active_slot: "default",
+      setup_needed: false,
+    });
     vi.mocked(backend.checkCoreChange).mockResolvedValue({ changed: false });
     vi.mocked(backend.probeReachability).mockResolvedValue({ online: true });
     vi.mocked(backend.preLaunchSync).mockResolvedValue({ success: true, message: "", synced: 0, conflicts: [] });
@@ -2864,7 +3476,7 @@ describe("CustomPlayButton — pre-launch relaunch re-confirm (#1150)", () => {
     const playBtn = await findByText("Play");
     await act(async () => {
       playBtn.click();
-      // Drain the gate chain + the dispatchLaunch re-confirm awaits.
+      // Drain the gate chain + the dispatchLaunch preparation awaits.
       await Promise.resolve();
       await Promise.resolve();
       await Promise.resolve();
@@ -2874,70 +3486,63 @@ describe("CustomPlayButton — pre-launch relaunch re-confirm (#1150)", () => {
     });
   }
 
-  it("re-confirms launch_options (getRomRelaunchOptions → setLaunchOptionsConfirmed) BEFORE RunGame", async () => {
-    vi.mocked(backend.getRomRelaunchOptions).mockResolvedValue({
-      success: true,
-      app_id: 100,
-      launch_options: RELAUNCH_COMMAND,
-      prune_lease_token: "launch-lease",
+  it("prepares the start (prepareGameStart → setLaunchOptionsConfirmed) BEFORE RunGame", async () => {
+    await clickPlay();
+
+    await waitFor(() => expect(vi.mocked(SteamClient.Apps.RunGame)).toHaveBeenCalledWith("gid-1", "", -1, 100));
+    expect(vi.mocked(backend.prepareGameStart)).toHaveBeenCalledWith(42);
+    expect(vi.mocked(setLaunchOptionsConfirmed)).toHaveBeenCalledWith(100, "100");
+    const prepareOrder = vi.mocked(backend.prepareGameStart).mock.invocationCallOrder[0]!;
+    const setOrder = vi.mocked(setLaunchOptionsConfirmed).mock.invocationCallOrder[0]!;
+    const runOrder = vi.mocked(SteamClient.Apps.RunGame).mock.invocationCallOrder[0]!;
+    expect(prepareOrder).toBeLessThan(setOrder);
+    expect(setOrder).toBeLessThan(runOrder);
+  });
+
+  it("a start the backend refuses starts nothing, says why and puts Play back", async () => {
+    vi.mocked(backend.prepareGameStart).mockResolvedValue({
+      success: false,
+      reason: "cannot_start",
+      message: "ROM 42 cannot start",
+      start: { state: "cannot_start", reason: "not_installed", entry: "mGBA" },
     });
 
     await clickPlay();
 
-    await waitFor(() => expect(vi.mocked(SteamClient.Apps.RunGame)).toHaveBeenCalledWith("gid-1", "", -1, 100));
-    // The re-confirm pulled this ROM's resolved command and confirm-set it onto
-    // the shortcut's appId with that exact command.
-    expect(vi.mocked(backend.getRomRelaunchOptions)).toHaveBeenCalledWith(42);
-    expect(vi.mocked(setLaunchOptionsConfirmed)).toHaveBeenCalledWith(100, RELAUNCH_COMMAND);
-    // Order: getRomRelaunchOptions → setLaunchOptionsConfirmed → RunGame.
-    const getOrder = vi.mocked(backend.getRomRelaunchOptions).mock.invocationCallOrder[0]!;
-    const setOrder = vi.mocked(setLaunchOptionsConfirmed).mock.invocationCallOrder[0]!;
-    const runOrder = vi.mocked(SteamClient.Apps.RunGame).mock.invocationCallOrder[0]!;
-    expect(getOrder).toBeLessThan(setOrder);
-    expect(setOrder).toBeLessThan(runOrder);
-  });
-
-  it("a null item skips setLaunchOptionsConfirmed but still launches", async () => {
-    // No install/binding to re-confirm → backend returns null → the set is
-    // skipped, but the launch must still proceed (nothing to heal, no block).
-    vi.mocked(backend.getRomRelaunchOptions).mockResolvedValue(null);
-
-    await clickPlay();
-
-    expect(vi.mocked(backend.getRomRelaunchOptions)).toHaveBeenCalledWith(42);
-    expect(vi.mocked(setLaunchOptionsConfirmed)).not.toHaveBeenCalled();
-    await waitFor(() => expect(vi.mocked(SteamClient.Apps.RunGame)).toHaveBeenCalledWith("gid-1", "", -1, 100));
-  });
-
-  it("a rejected re-confirm logs the pre-launch message AND still launches (non-vacuous catch)", async () => {
-    const logSpy = vi.spyOn(backend, "logError").mockImplementation(() => {});
-    vi.mocked(backend.getRomRelaunchOptions).mockRejectedValue(new Error("offline"));
-
-    await clickPlay();
-
-    // Post-catch state: the failure was logged with the shared-helper message
-    // (carrying the "CustomPlayButton" context) AND the launch still fired
-    // (best-effort — a failed re-confirm is no worse than today).
     await waitFor(() =>
-      expect(logSpy).toHaveBeenCalledWith(
-        expect.stringContaining("CustomPlayButton: launch_options re-confirm failed"),
-      ),
+      expect(vi.mocked(toaster.toast)).toHaveBeenCalledWith({
+        title: "Tender",
+        body: "mGBA is not installed, so this game cannot start.",
+      }),
     );
-    await waitFor(() => expect(vi.mocked(SteamClient.Apps.RunGame)).toHaveBeenCalledWith("gid-1", "", -1, 100));
+    expect(vi.mocked(setLaunchOptionsConfirmed)).not.toHaveBeenCalled();
+    expect(vi.mocked(SteamClient.Apps.RunGame)).not.toHaveBeenCalled();
+  });
+
+  it("a preparation that fails refuses the start in the error's own words", async () => {
+    const logSpy = vi.spyOn(backend, "logError").mockImplementation(() => {});
+    vi.mocked(backend.prepareGameStart).mockRejectedValue(new Error("offline"));
+
+    await clickPlay();
+
+    await waitFor(() =>
+      expect(vi.mocked(toaster.toast)).toHaveBeenCalledWith({
+        title: "Tender",
+        body: "Couldn't start the game: offline",
+      }),
+    );
+    expect(logSpy).toHaveBeenCalledWith(expect.stringContaining("CustomPlayButton: preparing the start failed"));
+    expect(vi.mocked(SteamClient.Apps.RunGame)).not.toHaveBeenCalled();
 
     logSpy.mockRestore();
   });
 
-  it("a hung getRomRelaunchOptions aborts launch after the timeout and restores Play", async () => {
-    // An endpoint call can hang forever on a wedged backend. The fetch
-    // is bounded by a 3s Promise.race; on timeout the launch is aborted and the
-    // button must not stay stuck on "Launching…".
+  it("a preparation with no answer refuses the start after the timeout and restores Play", async () => {
     // RTL's findBy* deadlocks under fake timers, so render + settle to "Play"
     // under REAL timers, then switch to fake timers right before the click so the
-    // 3s re-confirm timeout fires without a real wait (kept fast).
+    // 3s preparation timeout fires without a real wait (kept fast).
     const logSpy = vi.spyOn(backend, "logError").mockImplementation(() => {});
-    // Never resolves — simulates a wedged backend / hung bridge.
-    vi.mocked(backend.getRomRelaunchOptions).mockReturnValue(new Promise<never>(() => {}));
+    vi.mocked(backend.prepareGameStart).mockReturnValue(new Promise<never>(() => {}));
 
     try {
       mockCachedDetail();
@@ -2947,21 +3552,20 @@ describe("CustomPlayButton — pre-launch relaunch re-confirm (#1150)", () => {
       vi.useFakeTimers();
       await act(async () => {
         playBtn.click();
-        // Let the gate chain schedule the re-confirm timeout before advancing it.
         for (let index = 0; index < 12; index++) await Promise.resolve();
       });
-      expect(backend.getRomRelaunchOptions).toHaveBeenCalledWith(42);
+      expect(backend.prepareGameStart).toHaveBeenCalledWith(42);
       await act(async () => {
         await vi.advanceTimersByTimeAsync(3000);
       });
 
-      // The hung fetch timed out → no set and no launch. Returning to Play proves
-      // the current component is not trapped in its optimistic launching state.
       expect(vi.mocked(setLaunchOptionsConfirmed)).not.toHaveBeenCalled();
-      expect(logSpy).toHaveBeenCalledWith(
-        expect.stringContaining("CustomPlayButton: launch_options re-confirm timed out"),
-      );
+      expect(logSpy).toHaveBeenCalledWith(expect.stringContaining("CustomPlayButton: preparing the start timed out"));
       expect(vi.mocked(SteamClient.Apps.RunGame)).not.toHaveBeenCalled();
+      expect(vi.mocked(toaster.toast)).toHaveBeenCalledWith({
+        title: "Tender",
+        body: "Tender isn't responding — couldn't start the game.",
+      });
       expect(getByText("Play")).toBeInTheDocument();
     } finally {
       vi.useRealTimers();
@@ -2969,9 +3573,9 @@ describe("CustomPlayButton — pre-launch relaunch re-confirm (#1150)", () => {
     }
   });
 
-  it("unmount while relaunch options are pending releases the late token and never calls RunGame", async () => {
-    let resolveFetch!: (value: Awaited<ReturnType<typeof backend.getRomRelaunchOptions>>) => void;
-    vi.mocked(backend.getRomRelaunchOptions).mockImplementation(
+  it("unmount while the start is being prepared releases the late token and never calls RunGame", async () => {
+    let resolveFetch!: (value: Awaited<ReturnType<typeof backend.prepareGameStart>>) => void;
+    vi.mocked(backend.prepareGameStart).mockImplementation(
       () =>
         new Promise((resolve) => {
           resolveFetch = resolve;
@@ -2980,12 +3584,12 @@ describe("CustomPlayButton — pre-launch relaunch re-confirm (#1150)", () => {
     vi.mocked(backend.releasePruneConflictLease).mockResolvedValue({ success: true, message: "released" });
 
     await clickPlay();
-    await waitFor(() => expect(backend.getRomRelaunchOptions).toHaveBeenCalledWith(42));
+    await waitFor(() => expect(backend.prepareGameStart).toHaveBeenCalledWith(42));
     cleanup();
     resolveFetch({
       success: true,
       app_id: 100,
-      launch_options: RELAUNCH_COMMAND,
+      launch_options: "100",
       prune_lease_token: "late-unmount-lease",
     });
     await act(async () => {
@@ -3025,7 +3629,11 @@ describe("CustomPlayButton — a launch check that gets no answer", () => {
     consumeLaunchSkip(100);
     vi.mocked(getMigrationState).mockReturnValue({ pending: false });
     vi.mocked(backend.getInstalledRom).mockResolvedValue(null);
-    vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({ configured: true, active_slot: "default" });
+    vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({
+      configured: true,
+      active_slot: "default",
+      setup_needed: false,
+    });
     vi.mocked(backend.checkCoreChange).mockResolvedValue({ changed: false });
     vi.mocked(backend.probeReachability).mockResolvedValue({ online: true });
     vi.mocked(backend.preLaunchSync).mockResolvedValue({ success: true, message: "", synced: 0, conflicts: [] });
@@ -3035,7 +3643,7 @@ describe("CustomPlayButton — a launch check that gets no answer", () => {
       stranding: "none",
       rom_id: 42,
     });
-    vi.mocked(backend.getRomRelaunchOptions).mockResolvedValue({
+    vi.mocked(backend.prepareGameStart).mockResolvedValue({
       success: true,
       app_id: 100,
       launch_options: "flatpak run x",
@@ -3083,28 +3691,40 @@ describe("CustomPlayButton — a launch check that gets no answer", () => {
     vi.mocked(backend.probeReachability).mockReturnValue(never());
     vi.mocked(backend.preLaunchSync).mockReturnValue(never());
     vi.mocked(backend.checkLocalDrift).mockReturnValue(never());
-    vi.mocked(backend.getRomRelaunchOptions).mockReturnValue(never());
+    vi.mocked(backend.prepareGameStart).mockReturnValue(never());
   }
 
-  it("a backend that never answers gets the fallback dialog at 5 s; Launch Anyway starts the game", async () => {
+  it("a backend that never answers gets the fallback dialog at 5 s; Launch Anyway asks to prepare the start, which it refuses", async () => {
     backendNeverAnswers();
     vi.mocked(showFallbackLaunchModal).mockResolvedValue(true);
 
-    await pressPlay();
+    const { getByText } = await pressPlay();
     await advance(4999);
     expect(showFallbackLaunchModal).not.toHaveBeenCalled();
 
     await advance(1);
     expect(showFallbackLaunchModal).toHaveBeenCalledWith(NO_ANSWER);
-    // The re-confirm would ask the same silent backend and its timeout would
-    // stop the start the user just chose, so this start goes without it.
-    expect(SteamClient.Apps.RunGame).toHaveBeenCalledWith("gid-1", "", -1, 100);
-    expect(backend.getRomRelaunchOptions).not.toHaveBeenCalled();
-    expect(markLaunchSkipped).toHaveBeenCalledWith(100);
+    // Nothing starts without its hand-over, so the start the user chose is
+    // still prepared — and the same silent backend refuses it (#2221 D19).
+    expect(backend.prepareGameStart).toHaveBeenCalledWith(42);
+    await advance(3000);
+    expect(SteamClient.Apps.RunGame).not.toHaveBeenCalled();
+    expect(vi.mocked(toaster.toast)).toHaveBeenCalledWith({
+      title: "Tender",
+      body: "Tender isn't responding — couldn't start the game.",
+    });
+    expect(getByText("Play")).toBeInTheDocument();
   });
 
   it("after a no-answer Launch Anyway start, the button shows Resume while the game runs and Play once it exits", async () => {
     backendNeverAnswers();
+    // The preparation answers though the check did not.
+    vi.mocked(backend.prepareGameStart).mockResolvedValue({
+      success: true,
+      app_id: 100,
+      launch_options: "100",
+      prune_lease_token: "launch-lease",
+    });
     vi.mocked(showFallbackLaunchModal).mockResolvedValue(true);
 
     const { getByText, queryByText } = await pressPlay();
@@ -3143,11 +3763,6 @@ describe("CustomPlayButton — a launch check that gets no answer", () => {
 
   it.each([
     {
-      wait: "get_installed_rom",
-      limit: 5000,
-      arrange: () => vi.mocked(backend.getInstalledRom).mockReturnValue(never()),
-    },
-    {
       wait: "is_save_tracking_configured",
       limit: 5000,
       arrange: () => vi.mocked(backend.isSaveTrackingConfigured).mockReturnValue(never()),
@@ -3156,7 +3771,11 @@ describe("CustomPlayButton — a launch check that gets no answer", () => {
       wait: "get_save_setup_info",
       limit: 15000,
       arrange: () => {
-        vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({ configured: false, active_slot: null });
+        vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({
+          configured: false,
+          active_slot: null,
+          setup_needed: true,
+        });
         vi.mocked(backend.getSaveSetupInfo).mockReturnValue(never());
       },
     },
@@ -3164,7 +3783,11 @@ describe("CustomPlayButton — a launch check that gets no answer", () => {
       wait: "confirm_slot_choice",
       limit: 5000,
       arrange: () => {
-        vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({ configured: false, active_slot: null });
+        vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({
+          configured: false,
+          active_slot: null,
+          setup_needed: true,
+        });
         vi.mocked(backend.getSaveSetupInfo).mockResolvedValue(AUTO_CONFIRM_SETUP);
         vi.mocked(backend.confirmSlotChoice).mockReturnValue(never());
       },
@@ -3187,11 +3810,6 @@ describe("CustomPlayButton — a launch check that gets no answer", () => {
         vi.mocked(backend.checkLocalDrift).mockReturnValue(never());
       },
     },
-    {
-      wait: "pre_launch_sync",
-      limit: 15000,
-      arrange: () => vi.mocked(backend.preLaunchSync).mockReturnValue(never()),
-    },
   ])("$wait without an answer ends in the fallback dialog at $limit ms", async ({ limit, arrange }) => {
     arrange();
 
@@ -3207,13 +3825,13 @@ describe("CustomPlayButton — a launch check that gets no answer", () => {
 
   it("a call the dropped connection rejects moves the wait to the next step, which then ends at its limit", async () => {
     // A call already on the wire when the socket closes is rejected; the
-    // launch-target read fails open and the check moves on — to a call that
-    // waits in the outbox for a connection that never comes back.
-    vi.mocked(backend.getInstalledRom).mockRejectedValue(new HostTransportError("connection_lost", "socket closed"));
-    vi.mocked(backend.isSaveTrackingConfigured).mockReturnValue(never());
+    // core-change check assumes the core unchanged and the check moves on — to
+    // a call that waits in the outbox for a connection that never comes back.
+    vi.mocked(backend.checkCoreChange).mockRejectedValue(new HostTransportError("connection_lost", "socket closed"));
+    vi.mocked(backend.probeReachability).mockReturnValue(never());
 
     await pressPlay();
-    expect(backend.isSaveTrackingConfigured).toHaveBeenCalledWith(42);
+    expect(backend.probeReachability).toHaveBeenCalled();
     await advance(4999);
     expect(showFallbackLaunchModal).not.toHaveBeenCalled();
 
@@ -3248,7 +3866,7 @@ describe("CustomPlayButton — a launch check that gets no answer", () => {
     expect(SteamClient.Apps.RunGame).not.toHaveBeenCalled();
   });
 
-  it("a sync that failed WITH an answer still re-confirms the launch options before Launch Anyway starts", async () => {
+  it("a sync that failed WITH an answer still prepares the start before Launch Anyway starts", async () => {
     vi.mocked(backend.preLaunchSync).mockResolvedValue({ success: false, message: "Device not registered", synced: 0 });
     vi.mocked(showFallbackLaunchModal).mockResolvedValue(true);
 
@@ -3256,24 +3874,24 @@ describe("CustomPlayButton — a launch check that gets no answer", () => {
     await advance(0);
 
     expect(showFallbackLaunchModal).toHaveBeenCalledWith("Device not registered");
-    expect(backend.getRomRelaunchOptions).toHaveBeenCalledWith(42);
+    expect(backend.prepareGameStart).toHaveBeenCalledWith(42);
     expect(SteamClient.Apps.RunGame).toHaveBeenCalledWith("gid-1", "", -1, 100);
   });
 
-  it("a press shows Checking saves... at once, before the backend has answered anything", async () => {
-    vi.mocked(backend.getInstalledRom).mockReturnValue(never());
+  it("a press shows Preparing... at once, before the backend has answered anything", async () => {
+    vi.mocked(backend.isSaveTrackingConfigured).mockReturnValue(never());
 
     const { getByText, queryByText } = await pressPlay();
 
-    expect(getByText("Checking saves...").closest("button")).toBeDisabled();
+    expect(getByText("Preparing...").closest("button")).toBeDisabled();
     expect(queryByText("Play")).not.toBeInTheDocument();
   });
 
   it("a second press during the check starts nothing", async () => {
-    vi.mocked(backend.getInstalledRom).mockReturnValue(never());
+    vi.mocked(backend.isSaveTrackingConfigured).mockReturnValue(never());
 
     const { container } = await pressPlay();
-    expect(backend.getInstalledRom).toHaveBeenCalledTimes(1);
+    expect(backend.isSaveTrackingConfigured).toHaveBeenCalledTimes(1);
     // Whatever the button shows now is pressed again: the disabled throbber
     // and the press guard in the handler each stop a second check on their own.
     await act(async () => {
@@ -3281,17 +3899,17 @@ describe("CustomPlayButton — a launch check that gets no answer", () => {
       for (let index = 0; index < 12; index++) await Promise.resolve();
     });
 
-    expect(backend.getInstalledRom).toHaveBeenCalledTimes(1);
+    expect(backend.isSaveTrackingConfigured).toHaveBeenCalledTimes(1);
   });
 
   it("a press on a stale Resume during the check starts no second check", async () => {
     // The one route into the handler the disabled throbber does not close: a
     // session start puts Resume over the check, and a press on it, with nothing
     // actually running, falls through to the press handler of that same render.
-    vi.mocked(backend.getInstalledRom).mockReturnValue(never());
+    vi.mocked(backend.isSaveTrackingConfigured).mockReturnValue(never());
 
     const { getByText } = await pressPlay();
-    expect(backend.getInstalledRom).toHaveBeenCalledTimes(1);
+    expect(backend.isSaveTrackingConfigured).toHaveBeenCalledTimes(1);
     act(() => {
       globalThis.dispatchEvent(
         new CustomEvent("romm_session_changed", { detail: { running: true, appId: 100, romId: 42 } }),
@@ -3304,11 +3922,11 @@ describe("CustomPlayButton — a launch check that gets no answer", () => {
     });
 
     expect(readGameRunning).toHaveBeenCalled();
-    expect(backend.getInstalledRom).toHaveBeenCalledTimes(1);
+    expect(backend.isSaveTrackingConfigured).toHaveBeenCalledTimes(1);
   });
 
   it("a save-status announcement during the check does not put Play back under it", async () => {
-    vi.mocked(backend.getInstalledRom).mockReturnValue(never());
+    vi.mocked(backend.isSaveTrackingConfigured).mockReturnValue(never());
 
     const { getByText, queryByText } = await pressPlay();
     act(() => {
@@ -3317,44 +3935,114 @@ describe("CustomPlayButton — a launch check that gets no answer", () => {
       );
     });
 
-    expect(getByText("Checking saves...")).toBeInTheDocument();
+    expect(getByText("Preparing...")).toBeInTheDocument();
     expect(queryByText("Play")).not.toBeInTheDocument();
   });
 
   it("a start whose admission went stale during the check puts the button back on Play", async () => {
-    let answer!: (rom: null) => void;
-    vi.mocked(backend.getInstalledRom).mockReturnValue(new Promise((resolve) => (answer = resolve)));
+    let answer!: (tracking: { configured: boolean; active_slot: string | null; setup_needed: boolean }) => void;
+    vi.mocked(backend.isSaveTrackingConfigured).mockReturnValue(new Promise((resolve) => (answer = resolve)));
 
     const { getByText, queryByText, rerender } = await pressPlay();
-    expect(getByText("Checking saves...")).toBeInTheDocument();
+    expect(getByText("Preparing...")).toBeInTheDocument();
     // The button rendered again for another game releases the owner the press
     // was admitted under. The new game's detail read never answers, so only the
     // stale start can put the button back on Play.
     vi.mocked(getCachedGameDetail).mockReturnValue(never());
     rerender(<CustomPlayButton appId={101} />);
     await act(async () => {
-      answer(null);
+      answer({ configured: true, active_slot: "default", setup_needed: false });
     });
     await advance(0);
 
     expect(getByText("Play")).toBeInTheDocument();
-    expect(queryByText("Checking saves...")).not.toBeInTheDocument();
+    expect(queryByText("Preparing...")).not.toBeInTheDocument();
     expect(SteamClient.Apps.RunGame).not.toHaveBeenCalled();
   });
 
-  it("the check's state changes to Syncing saves... when the pre-launch sync starts", async () => {
+  it("the check's state changes to Syncing saves... when the backend reports the pre-launch sync began", async () => {
     let answer!: (online: { online: boolean }) => void;
     vi.mocked(backend.probeReachability).mockReturnValue(new Promise((resolve) => (answer = resolve)));
     vi.mocked(backend.preLaunchSync).mockReturnValue(never());
 
     const { getByText, queryByText } = await pressPlay();
-    expect(getByText("Checking saves...")).toBeInTheDocument();
+    expect(getByText("Preparing...")).toBeInTheDocument();
 
     await act(async () => {
       answer({ online: true });
     });
+    expect(backend.preLaunchSync).toHaveBeenCalledWith(42);
+    act(() => emitHostEvent<PreLaunchSyncStartedEvent>("pre_launch_sync_started", { rom_id: 42 }));
     expect(getByText("Syncing saves...")).toBeInTheDocument();
-    expect(queryByText("Checking saves...")).not.toBeInTheDocument();
+    expect(queryByText("Preparing...")).not.toBeInTheDocument();
+  });
+
+  it("without the backend's report the button stays on Preparing... while the pre-launch sync runs", async () => {
+    vi.mocked(backend.preLaunchSync).mockReturnValue(never());
+
+    const { getByText, queryByText } = await pressPlay();
+    await advance(0);
+
+    expect(backend.preLaunchSync).toHaveBeenCalledWith(42);
+    expect(getByText("Preparing...")).toBeInTheDocument();
+    expect(queryByText("Syncing saves...")).not.toBeInTheDocument();
+  });
+
+  it("a pre-launch sync that answers without reporting a start goes from Preparing... to Launching...", async () => {
+    let finish!: () => void;
+    vi.mocked(backend.preLaunchSync).mockReturnValue(
+      new Promise((resolve) => {
+        finish = () => resolve({ success: true, message: "Pre-launch sync disabled", synced: 0 });
+      }),
+    );
+
+    const { getByText, queryByText } = await pressPlay();
+    await advance(0);
+    expect(getByText("Preparing...")).toBeInTheDocument();
+
+    await act(async () => {
+      finish();
+    });
+    await advance(0);
+
+    expect(getByText("Launching...")).toBeInTheDocument();
+    expect(queryByText("Syncing saves...")).not.toBeInTheDocument();
+    expect(SteamClient.Apps.RunGame).toHaveBeenCalledWith("gid-1", "", -1, 100);
+  });
+
+  it("a report of another game's pre-launch sync leaves the button on Preparing...", async () => {
+    vi.mocked(backend.preLaunchSync).mockReturnValue(never());
+
+    const { getByText, queryByText } = await pressPlay();
+    await advance(0);
+    expect(hostEventListenerCount("pre_launch_sync_started")).toBe(1);
+    act(() => emitHostEvent<PreLaunchSyncStartedEvent>("pre_launch_sync_started", { rom_id: 43 }));
+
+    expect(getByText("Preparing...")).toBeInTheDocument();
+    expect(queryByText("Syncing saves...")).not.toBeInTheDocument();
+  });
+
+  it("a report that arrives after the pre-launch step answered changes nothing, and nothing listens for it", async () => {
+    let finish!: () => void;
+    vi.mocked(backend.preLaunchSync).mockReturnValue(
+      new Promise((resolve) => {
+        finish = () => resolve({ success: true, message: "", synced: 0 });
+      }),
+    );
+
+    const { getByText, queryByText } = await pressPlay();
+    await advance(0);
+    expect(hostEventListenerCount("pre_launch_sync_started")).toBe(1);
+    await act(async () => {
+      finish();
+    });
+    await advance(0);
+    expect(getByText("Launching...")).toBeInTheDocument();
+
+    expect(hostEventListenerCount("pre_launch_sync_started")).toBe(0);
+    act(() => emitHostEvent<PreLaunchSyncStartedEvent>("pre_launch_sync_started", { rom_id: 42 }));
+    expect(getByText("Launching...")).toBeInTheDocument();
+    expect(queryByText("Syncing saves...")).not.toBeInTheDocument();
   });
 
   describe("a dialog left open past every limit still acts on its answer", () => {
@@ -3448,6 +4136,191 @@ describe("CustomPlayButton — a launch check that gets no answer", () => {
       expect(showFallbackLaunchModal).toHaveBeenCalledTimes(1);
     });
   });
+  describe("a pre-launch sync that runs past the check's limit", () => {
+    /** A promise the test settles when it says so. */
+    function held<T>(): { promise: Promise<T>; settle: (value: T) => void } {
+      let settle!: (value: T) => void;
+      const promise = new Promise<T>((resolve) => (settle = resolve));
+      return { promise, settle };
+    }
+
+    const SYNCED = { success: true, message: "", synced: 0, conflicts: [] };
+
+    beforeEach(() => {
+      vi.mocked(backend.preLaunchSync).mockReturnValue(never());
+      vi.mocked(backend.preLaunchSyncState).mockResolvedValue({ state: "waiting_for_sync", holder: "sync_all" });
+      vi.mocked(backend.stopPreLaunchSync).mockResolvedValue({ success: true, stopped: true });
+      vi.mocked(showSyncWaitModal).mockReturnValue(never());
+    });
+
+    it("asks at 15 s why the start waits, and starts nothing", async () => {
+      await pressPlay();
+      await advance(14999);
+      expect(showSyncWaitModal).not.toHaveBeenCalled();
+
+      await advance(1);
+
+      expect(backend.preLaunchSyncState).toHaveBeenCalledWith(42);
+      expect(showSyncWaitModal).toHaveBeenCalledWith({ kind: "another_sync", holder: "sync_all" }, expect.any(Promise));
+      expect(showFallbackLaunchModal).not.toHaveBeenCalled();
+      expect(SteamClient.Apps.RunGame).not.toHaveBeenCalled();
+    });
+
+    it("Wait waits 15 s more, then asks again with the reason read again", async () => {
+      vi.mocked(showSyncWaitModal).mockResolvedValueOnce("wait");
+      vi.mocked(backend.preLaunchSyncState)
+        .mockResolvedValueOnce({ state: "waiting_for_sync", holder: "sync_all" })
+        .mockResolvedValueOnce({ state: "syncing" });
+
+      await pressPlay();
+      await advance(15000);
+      expect(showSyncWaitModal).toHaveBeenCalledTimes(1);
+      await advance(14999);
+      expect(showSyncWaitModal).toHaveBeenCalledTimes(1);
+
+      await advance(1);
+
+      expect(showSyncWaitModal).toHaveBeenCalledTimes(2);
+      expect(showSyncWaitModal).toHaveBeenLastCalledWith({ kind: "syncing" }, expect.any(Promise));
+      expect(SteamClient.Apps.RunGame).not.toHaveBeenCalled();
+    });
+
+    it("a sync that answers during Wait starts the game as any answer would", async () => {
+      const sync = held<typeof SYNCED>();
+      vi.mocked(backend.preLaunchSync).mockReturnValue(sync.promise);
+      vi.mocked(showSyncWaitModal).mockResolvedValueOnce("wait");
+
+      await pressPlay();
+      await advance(15000);
+      await advance(10000);
+      expect(SteamClient.Apps.RunGame).not.toHaveBeenCalled();
+      await act(async () => {
+        sync.settle(SYNCED);
+      });
+      await advance(0);
+
+      expect(backend.prepareGameStart).toHaveBeenCalledWith(42);
+      expect(SteamClient.Apps.RunGame).toHaveBeenCalledWith("gid-1", "", -1, 100);
+    });
+
+    it("Play Anyway stops this game's sync, then prepares the start and starts", async () => {
+      vi.mocked(showSyncWaitModal).mockResolvedValueOnce("play_anyway");
+      const order: string[] = [];
+      vi.mocked(backend.stopPreLaunchSync).mockImplementation(async () => {
+        order.push("stop");
+        return { success: true, stopped: true };
+      });
+      vi.mocked(SteamClient.Apps.RunGame).mockImplementation(() => order.push("start"));
+
+      await pressPlay();
+      await advance(15000);
+
+      expect(backend.stopPreLaunchSync).toHaveBeenCalledWith(42);
+      expect(backend.prepareGameStart).toHaveBeenCalledWith(42);
+      expect(order).toEqual(["stop", "start"]);
+    });
+
+    it("Play Anyway after Tender did not answer starts without waiting for the stop, its start still prepared", async () => {
+      vi.mocked(backend.preLaunchSyncState).mockReturnValue(never());
+      vi.mocked(backend.stopPreLaunchSync).mockReturnValue(never());
+      vi.mocked(showSyncWaitModal).mockResolvedValueOnce("play_anyway");
+
+      await pressPlay();
+      await advance(15000 + 4999);
+      expect(showSyncWaitModal).not.toHaveBeenCalled();
+      await advance(1);
+
+      expect(showSyncWaitModal).toHaveBeenCalledWith({ kind: "not_answering" }, expect.any(Promise));
+      expect(backend.stopPreLaunchSync).toHaveBeenCalledWith(42);
+      expect(backend.prepareGameStart).toHaveBeenCalledWith(42);
+      expect(SteamClient.Apps.RunGame).toHaveBeenCalledWith("gid-1", "", -1, 100);
+    });
+
+    it("a sync that finishes while the question is open is ready, and the game starts only on Play", async () => {
+      const sync = held<typeof SYNCED>();
+      vi.mocked(backend.preLaunchSync).mockReturnValue(sync.promise);
+      const question = held<"answered">();
+      let finished: Promise<string> | undefined;
+      vi.mocked(showSyncWaitModal).mockImplementation((_reason, f) => {
+        finished = f;
+        return question.promise;
+      });
+
+      await pressPlay();
+      await advance(15000);
+      await act(async () => {
+        sync.settle(SYNCED);
+      });
+      expect(await finished).toBe("ready");
+      await advance(20000);
+      expect(SteamClient.Apps.RunGame).not.toHaveBeenCalled();
+
+      await act(async () => {
+        question.settle("answered");
+      });
+      await advance(0);
+
+      expect(SteamClient.Apps.RunGame).toHaveBeenCalledWith("gid-1", "", -1, 100);
+    });
+
+    it("a sync that answers a conflict while the question is open closes it and asks about the conflict", async () => {
+      const sync = held<Awaited<ReturnType<typeof backend.preLaunchSync>>>();
+      vi.mocked(backend.preLaunchSync).mockReturnValue(sync.promise);
+      vi.mocked(showSyncWaitModal).mockImplementation(async (_reason, finished) => {
+        expect(await finished).toBe("answered");
+        return "answered";
+      });
+      vi.mocked(handleConflicts).mockReturnValue(never());
+      const conflict = {
+        type: "sync_conflict",
+        rom_id: 42,
+        filename: "pokemon.srm",
+        server_save_id: 7,
+        server_updated_at: "2026-01-01T00:00:00Z",
+        server_size: 1024,
+        local_path: "/saves/pokemon.srm",
+        local_hash: "abc",
+        local_mtime: "2026-01-01T00:00:00Z",
+        local_size: 1024,
+        created_at: "2026-01-01T00:00:00Z",
+      } as const;
+
+      await pressPlay();
+      await advance(15000);
+      await act(async () => {
+        sync.settle({ success: true, message: "", synced: 0, conflicts: [conflict] });
+      });
+      await advance(0);
+
+      expect(handleConflicts).toHaveBeenCalledWith([conflict], { beforeStart: true });
+      expect(SteamClient.Apps.RunGame).not.toHaveBeenCalled();
+    });
+
+    it("Cancel starts nothing, stops nothing, and the late answer tells the page to re-read its saves", async () => {
+      const sync = held<typeof SYNCED>();
+      vi.mocked(backend.preLaunchSync).mockReturnValue(sync.promise);
+      vi.mocked(showSyncWaitModal).mockResolvedValueOnce("cancel");
+      const announced = vi.fn();
+      globalThis.addEventListener("romm_data_changed", announced);
+
+      try {
+        const { getByText } = await pressPlay();
+        await advance(15000);
+        expect(getByText("Play")).toBeInTheDocument();
+
+        await act(async () => {
+          sync.settle(SYNCED);
+        });
+        await advance(0);
+
+        expect(backend.stopPreLaunchSync).not.toHaveBeenCalled();
+        expect(SteamClient.Apps.RunGame).not.toHaveBeenCalled();
+        expect(announced).toHaveBeenCalledWith(expect.objectContaining({ detail: { type: "save_sync", rom_id: 42 } }));
+      } finally {
+        globalThis.removeEventListener("romm_data_changed", announced);
+      }
+    });
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -3471,7 +4344,11 @@ describe("CustomPlayButton — state-aware Resume (#1313)", () => {
     // Detection defaults: not running (overridden per test).
     vi.mocked(readGameRunning).mockReturnValue(NOT_RUNNING);
     // Gate predecessors so the self-heal fall-through can reach the full funnel.
-    vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({ configured: true, active_slot: "default" });
+    vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({
+      configured: true,
+      active_slot: "default",
+      setup_needed: false,
+    });
     vi.mocked(backend.checkCoreChange).mockResolvedValue({ changed: false });
     vi.mocked(backend.probeReachability).mockResolvedValue({ online: true });
     vi.mocked(backend.preLaunchSync).mockResolvedValue({
@@ -3481,9 +4358,14 @@ describe("CustomPlayButton — state-aware Resume (#1313)", () => {
       errors: [],
       conflicts: [],
     });
-    // dispatchLaunch re-confirms launch_options first; keep that fetch fast (a
+    // dispatchLaunch prepares the start first; keep that call fast (a
     // later describe leaves it hanging and clearAllMocks doesn't reset the impl).
-    vi.mocked(backend.getRomRelaunchOptions).mockResolvedValue(null);
+    vi.mocked(backend.prepareGameStart).mockResolvedValue({
+      success: true,
+      app_id: 100,
+      launch_options: "100",
+      prune_lease_token: "launch-lease",
+    });
     // SteamUIStore is the foreground path: SetRunningApp + NavigateToRunningApp.
     // Fresh spies each test so call assertions are clean; RunGame is the
     // launch/self-heal sink, appStore resolves a stable gameId.
@@ -3935,8 +4817,8 @@ describe("CustomPlayButton — Stop Game", () => {
   });
 
   it("passes the rom id so the backend stops THIS game's instance", async () => {
-    // RetroDECK can have several live instances at once; without the rom id the
-    // backend cannot tell them apart and ends all of them (#1619).
+    // Several games can run at once; the rom id is what names the shortcut whose
+    // process tree the backend stops.
     const { menu } = await renderRunningWithMenu();
     const stopItem = await menu.findByText("Stop Game");
 
@@ -3972,36 +4854,6 @@ describe("CustomPlayButton — Stop Game", () => {
     });
     // Nothing was stopped, so Resume must stay reachable.
     expect(await utils.findByText("Resume")).toBeInTheDocument();
-  });
-
-  it("keeps the overlay up when the backend matched no instance to this game", async () => {
-    // `game_not_running`: RetroDECK is alive but nothing of it is running this
-    // ROM, so the backend signalled nothing. The game may well still be running
-    // (a sandbox path the match could not tie back), so — unlike `not_running` —
-    // the overlay must NOT come down: Resume has to stay reachable.
-    vi.mocked(backend.stopRunningGame).mockResolvedValue({
-      success: false,
-      reason: "game_not_running",
-      message: "RetroDECK is running, but not this game — nothing was stopped.",
-    });
-    const { utils, menu } = await renderRunningWithMenu();
-    const stopItem = await menu.findByText("Stop Game");
-
-    await act(async () => {
-      stopItem.click();
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-
-    expect(vi.mocked(toaster.toast)).toHaveBeenCalledWith({
-      title: "Tender",
-      body: "RetroDECK is running, but not this game — nothing was stopped.",
-    });
-    expect(vi.mocked(backend.debugLog)).toHaveBeenCalledWith(
-      expect.stringContaining("stop_running_game refused for appId=100 — reason=game_not_running"),
-    );
-    expect(await utils.findByText("Resume")).toBeInTheDocument();
-    expect(utils.queryByText("Play")).toBeNull();
   });
 
   it("does NOT call the backend when the confirm is cancelled, and leaves the overlay up", async () => {
@@ -4252,6 +5104,38 @@ describe("CustomPlayButton — Stop Game", () => {
     expect(await utils.findByText("Play")).toBeInTheDocument();
   });
 
+  it("puts the throbber in the chevron's place and beside Stopping... while the stop runs", async () => {
+    let release: (v: { success: boolean; stopped: number; force_killed: number }) => void = () => {};
+    vi.mocked(backend.stopRunningGame).mockReturnValue(
+      new Promise((resolve) => {
+        release = resolve;
+      }),
+    );
+    const { utils, menu } = await renderRunningWithMenu();
+    const stopItem = await menu.findByText("Stop Game");
+    expect(throbberIn(await utils.findByLabelText("Game actions"))).toBeNull();
+    expect(throbberIn(stopItem)).toBeNull();
+
+    await act(async () => {
+      stopItem.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const chevron = await utils.findByLabelText("Game actions");
+    expect(throbberIn(chevron)).not.toBeNull();
+    expect(chevron.querySelector("svg")).toBeNull();
+    const pendingMenu = openRunningMenu(chevron);
+    expect(throbberIn(await pendingMenu.findByText("Stopping..."))).not.toBeNull();
+
+    await act(async () => {
+      release({ success: true, stopped: 1, force_killed: 0 });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(await utils.findByText("Play")).toBeInTheDocument();
+  });
+
   it("does not fire a second backend stop while one is in flight", async () => {
     // A second stop request to a flushing emulator destroys the save it is
     // writing, so the in-flight press must not reach the backend at all.
@@ -4276,7 +5160,7 @@ describe("CustomPlayButton — Stop Game", () => {
       await Promise.resolve();
     });
 
-    // Exactly one backend call, and the second press never re-confirmed either.
+    // Exactly one backend call, and the second press never prepared a start either.
     expect(backend.stopRunningGame).toHaveBeenCalledTimes(1);
     expect(showStopGameModal).toHaveBeenCalledTimes(1);
     expect(vi.mocked(backend.debugLog)).toHaveBeenCalledWith(expect.stringContaining("a stop is already in flight"));
@@ -4331,7 +5215,11 @@ describe("CustomPlayButton — Stop Game", () => {
     // The session-start path sets isRunning but leaves state === "launching";
     // clearing only the overlay would expose a stale "Launching..." label.
     vi.mocked(readGameRunning).mockReturnValue(NOT_RUNNING);
-    vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({ configured: true, active_slot: "default" });
+    vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({
+      configured: true,
+      active_slot: "default",
+      setup_needed: false,
+    });
     vi.mocked(backend.checkCoreChange).mockResolvedValue({ changed: false });
     vi.mocked(backend.probeReachability).mockResolvedValue({ online: true });
     vi.mocked(backend.preLaunchSync).mockResolvedValue({
@@ -4341,7 +5229,12 @@ describe("CustomPlayButton — Stop Game", () => {
       errors: [],
       conflicts: [],
     });
-    vi.mocked(backend.getRomRelaunchOptions).mockResolvedValue(null);
+    vi.mocked(backend.prepareGameStart).mockResolvedValue({
+      success: true,
+      app_id: 100,
+      launch_options: "100",
+      prune_lease_token: "launch-lease",
+    });
     vi.stubGlobal("SteamClient", { Apps: { RunGame: vi.fn() } });
 
     const utils = render(<CustomPlayButton appId={100} />);
@@ -4799,6 +5692,28 @@ describe("CustomPlayButton — content already on disk (#260)", () => {
     expect(await utils.findByText("Use Existing Files")).toBeTruthy();
   });
 
+  it("a version switch takes the incoming ROM's answer on whether RomM holds a file", async () => {
+    mockCachedDetail({ rom_id: 42, installed: false, has_file_on_disk: true });
+    const utils = render(<CustomPlayButton appId={100} />);
+    expect(await utils.findByText("Download")).toBeTruthy();
+
+    vi.mocked(getCachedGameDetail).mockResolvedValue({
+      found: true,
+      rom_id: 43,
+      rom_name: "Other version",
+      installed: false,
+      has_file_on_disk: false,
+    });
+    await act(async () => {
+      globalThis.dispatchEvent(
+        new CustomEvent("romm_data_changed", { detail: { type: "version_switched", app_id: 100, rom_id: 43 } }),
+      );
+      await Promise.resolve();
+    });
+
+    expect(await utils.findByText("No file on RomM")).toBeTruthy();
+  });
+
   it("opens the dialog on a target_occupied refusal instead of toasting a failure", async () => {
     mockCachedDetail({ rom_id: 42, installed: false });
     vi.mocked(backend.startDownload).mockResolvedValue(OCCUPIED);
@@ -4813,6 +5728,31 @@ describe("CustomPlayButton — content already on disk (#260)", () => {
     expect(vi.mocked(showAdoptExistingModal)).toHaveBeenCalledWith(42, OCCUPIED);
     expect(vi.mocked(toaster.toast)).not.toHaveBeenCalled();
     await utils.findByText("Use Existing Files");
+  });
+
+  it("logs a download press whose dialog rejects as an error, not as a failed start", async () => {
+    mockCachedDetail({ rom_id: 42, installed: false });
+    vi.mocked(backend.startDownload).mockResolvedValue(OCCUPIED);
+    vi.mocked(showAdoptExistingModal).mockRejectedValue(new Error("modal broke"));
+    vi.mocked(backend.getDownloadQueue).mockResolvedValue({ downloads: [] });
+    const logErrorSpy = vi.spyOn(backend, "logError").mockImplementation(() => {});
+    try {
+      const utils = render(<CustomPlayButton appId={100} />);
+      const btn = await utils.findByText("Download");
+
+      await act(async () => {
+        btn.click();
+      });
+
+      await waitFor(() =>
+        expect(logErrorSpy).toHaveBeenCalledExactlyOnceWith(
+          "CustomPlayButton: could not run the download press for romId=42: Error: modal broke",
+        ),
+      );
+      expect(vi.mocked(toaster.toast)).not.toHaveBeenCalled();
+    } finally {
+      logErrorSpy.mockRestore();
+    }
   });
 
   it("replace re-runs the download with the replace flag set", async () => {
@@ -4849,7 +5789,7 @@ describe("CustomPlayButton — content already on disk (#260)", () => {
     expect(vi.mocked(backend.adoptExistingRom)).not.toHaveBeenCalled();
   });
 
-  it("adopt records the install and writes the launch command onto the shortcut", async () => {
+  it("adopt records the install and writes nothing to the shortcut", async () => {
     mockCachedDetail({ rom_id: 42, installed: false });
     vi.mocked(backend.startDownload).mockResolvedValue(OCCUPIED);
     vi.mocked(showAdoptExistingModal).mockResolvedValue("adopt");
@@ -4858,9 +5798,6 @@ describe("CustomPlayButton — content already on disk (#260)", () => {
       message: "Using the files already on this device",
       file_path: "/roms/n64/game.z64",
       rom_dir: null,
-      app_id: 100,
-      launch_options: 'flatpak run … "/roms/n64/game.z64"',
-      prune_lease_token: "adopt-token",
     });
     const utils = render(<CustomPlayButton appId={100} />);
     const btn = await utils.findByText("Download");
@@ -4872,10 +5809,8 @@ describe("CustomPlayButton — content already on disk (#260)", () => {
     // The shown path as the candidate and a null collision answer: content at the
     // game's own location, with no rename and so nothing to collide.
     expect(vi.mocked(backend.adoptExistingRom)).toHaveBeenCalledWith(42, "/roms/n64/game.z64", null);
-    expect(vi.mocked(setLaunchOptionsConfirmed)).toHaveBeenCalledWith(100, 'flatpak run … "/roms/n64/game.z64"');
-    // The lease the backend issued for this Steam write is given back, not held
-    // to its TTL — the bound branch is the only one that ever receives one.
-    expect(vi.mocked(backend.releasePruneConflictLease)).toHaveBeenCalledWith("adopt-token");
+    // The shortcut carries its appId; the next start asks with the adopted install.
+    expect(vi.mocked(setLaunchOptionsConfirmed)).not.toHaveBeenCalled();
     await utils.findByText("Play");
   });
 
@@ -4892,9 +5827,6 @@ describe("CustomPlayButton — content already on disk (#260)", () => {
       message: "ok",
       file_path: "/roms/n64/game.z64",
       rom_dir: null,
-      app_id: null,
-      launch_options: "",
-      prune_lease_token: "stray-token",
     });
     const utils = render(<CustomPlayButton appId={100} />);
     const btn = await utils.findByText("Download");
@@ -4974,8 +5906,6 @@ describe("CustomPlayButton — the same game under another name (#260)", () => {
     message: "Using the files already on this device",
     file_path: "/roms/n64/game (USA).z64",
     rom_dir: null,
-    app_id: 100,
-    launch_options: 'flatpak run … "/roms/n64/game (USA).z64"',
   };
 
   beforeEach(() => {
@@ -5059,11 +5989,11 @@ describe("CustomPlayButton — the same game under another name (#260)", () => {
     ]);
   });
 
-  it("adopting a candidate sends its path, and writes the launch command afterwards", async () => {
+  it("adopting a candidate sends its path and writes nothing to the shortcut", async () => {
     mockCachedDetail({ rom_id: 42, installed: false });
     vi.mocked(backend.startDownload).mockResolvedValue(FOUND);
     vi.mocked(showAdoptExistingModal).mockResolvedValue("adopt");
-    vi.mocked(backend.adoptExistingRom).mockResolvedValue({ ...ADOPTED, prune_lease_token: "adopt-token" });
+    vi.mocked(backend.adoptExistingRom).mockResolvedValue(ADOPTED);
     const utils = render(<CustomPlayButton appId={100} />);
     const btn = await utils.findByText("Download");
 
@@ -5072,7 +6002,7 @@ describe("CustomPlayButton — the same game under another name (#260)", () => {
     });
 
     expect(vi.mocked(backend.adoptExistingRom)).toHaveBeenCalledWith(42, CANDIDATE.path, null);
-    expect(vi.mocked(setLaunchOptionsConfirmed)).toHaveBeenCalledWith(100, ADOPTED.launch_options);
+    expect(vi.mocked(setLaunchOptionsConfirmed)).not.toHaveBeenCalled();
   });
 
   it("a collision opens the second dialog and re-sends the same candidate with the answer", async () => {
@@ -5522,7 +6452,11 @@ describe("CustomPlayButton — the disabled state buttons' markup", () => {
     vi.mocked(setLaunchOptionsConfirmed).mockResolvedValue(true);
     vi.mocked(backend.removeRom).mockReset();
     vi.mocked(backend.removeRom).mockResolvedValue({ success: true, message: "" });
-    vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({ configured: true, active_slot: "default" });
+    vi.mocked(backend.isSaveTrackingConfigured).mockResolvedValue({
+      configured: true,
+      active_slot: "default",
+      setup_needed: false,
+    });
     vi.mocked(backend.checkCoreChange).mockResolvedValue({ changed: false });
     vi.mocked(backend.probeReachability).mockResolvedValue({ online: true });
     vi.stubGlobal("SteamClient", { Apps: { RunGame: vi.fn() } });
@@ -5550,8 +6484,6 @@ describe("CustomPlayButton — the disabled state buttons' markup", () => {
           rom_name: "Test ROM",
           platform_name: "PSX",
           file_path: "/roms/psx/game.chd",
-          app_id: 100,
-          launch_options: "run game",
         });
       });
       expect(getByText("Ready!")).toBeInTheDocument();
@@ -5595,8 +6527,8 @@ describe("CustomPlayButton — the disabled state buttons' markup", () => {
     }
   });
 
-  it("renders Checking saves... as the same throbber button, online and offline", async () => {
-    vi.mocked(backend.getInstalledRom).mockReturnValueOnce(new Promise<never>(() => {}));
+  it("renders Preparing... as the same throbber button, online and offline", async () => {
+    vi.mocked(backend.isSaveTrackingConfigured).mockReturnValueOnce(new Promise<never>(() => {}));
     mockCachedDetail({ rom_id: 42, installed: true });
     const { container, findByText } = render(<CustomPlayButton appId={100} />);
     const playBtn = await findByText("Play");
@@ -5604,10 +6536,10 @@ describe("CustomPlayButton — the disabled state buttons' markup", () => {
     await act(async () => {
       playBtn.click();
     });
-    expect(container.innerHTML).toBe(throbberMarkup("Checking saves...", false));
+    expect(container.innerHTML).toBe(throbberMarkup("Preparing...", false));
     expect(buttonStyle()).toEqual(THROBBER_BUTTON_STYLE);
     act(() => setRommConnectionState("offline"));
-    expect(container.innerHTML).toBe(throbberMarkup("Checking saves...", true));
+    expect(container.innerHTML).toBe(throbberMarkup("Preparing...", true));
   });
 
   it("renders Syncing saves... and then Launching... as the same throbber button, online and offline", async () => {
@@ -5624,6 +6556,8 @@ describe("CustomPlayButton — the disabled state buttons' markup", () => {
     await act(async () => {
       playBtn.click();
     });
+    await waitFor(() => expect(backend.preLaunchSync).toHaveBeenCalledWith(42));
+    act(() => emitHostEvent<PreLaunchSyncStartedEvent>("pre_launch_sync_started", { rom_id: 42 }));
     await findByText("Syncing saves...");
     expect(container.innerHTML).toBe(throbberMarkup("Syncing saves...", false));
     expect(buttonStyle()).toEqual(THROBBER_BUTTON_STYLE);
@@ -6006,7 +6940,7 @@ describe("CustomPlayButton — a download whose file is missing (#2188 D23)", ()
     expect(vi.mocked(backend.forgetDownload)).toHaveBeenCalledWith(42);
   });
 
-  it("forgets the download once confirmed, clears the shortcut's launch command and offers Download", async () => {
+  it("forgets the download once confirmed, leaves the shortcut alone and offers Download", async () => {
     mockCachedDetail({ rom_id: 42, installed: true, file_missing_at: MISSING });
     const { container, findByText, queryByText } = render(<CustomPlayButton appId={100} />);
     await findByText("Download again");
@@ -6014,7 +6948,7 @@ describe("CustomPlayButton — a download whose file is missing (#2188 D23)", ()
     await confirm(await chooseForget(container));
 
     expect(vi.mocked(backend.forgetDownload)).toHaveBeenCalledWith(42);
-    expect(vi.mocked(setLaunchOptionsConfirmed)).toHaveBeenCalledWith(100, "");
+    expect(vi.mocked(setLaunchOptionsConfirmed)).not.toHaveBeenCalled();
     expect(await findByText("Download")).toBeInTheDocument();
     expect(queryByText(/File missing/)).toBeNull();
     expect(vi.mocked(toaster.toast)).toHaveBeenCalledWith(
@@ -6152,6 +7086,17 @@ describe("CustomPlayButton — a download whose file is missing (#2188 D23)", ()
     await confirm(await chooseForget(container));
 
     expect((await findByText("Forgetting...")).closest("button")).toBeDisabled();
+  });
+
+  it("puts the throbber beside Forgetting... while the forget runs", async () => {
+    vi.mocked(backend.forgetDownload).mockReturnValue(new Promise(() => {}));
+    mockCachedDetail({ rom_id: 42, installed: true, file_missing_at: MISSING });
+    const { container, findByText } = render(<CustomPlayButton appId={100} />);
+    expect(throbberIn(await findByText("Download again"))).toBeNull();
+
+    await confirm(await chooseForget(container));
+
+    expect(throbberIn(await findByText("Forgetting..."))).not.toBeNull();
   });
 
   it("does not bring the note back once the download completed", async () => {

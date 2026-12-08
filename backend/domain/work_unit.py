@@ -29,13 +29,20 @@ class WorkUnit:
     id: int | str
     name: str
     slug: str
-    rom_count: int
+    # RomM's count of the unit's ROMs; ``None`` for a platform whose listing
+    # entry gave no usable count (#2761 D5), which :meth:`planned_count` weighs
+    # at 0 and the plan sends as ``None``, so no surface shows a count for it.
+    rom_count: int | None
+    # Platform-only: the platform's ``fs_slug``, by
+    # which the sync knows the platform (#2452 D1); the slug stays the console.
+    # ``""`` for a collection.
+    platform_folder: str = ""
     # Collection-only: dispatches the correct list-roms endpoint at fetch time.
     # ``None`` is only valid when ``type == "platform"``.
     collection_kind: CollectionKind | None = None
     # Virtual-collection-only: which virtual type this unit is (``"franchise"``
     # or ``"collection"``), stamped from the query type at fetch time. Threaded
-    # so the reporter can build the type label for the ``by_label`` naming mode
+    # so the run finalizer can build the type label for the ``by_label`` naming mode
     # (a ``kind == "virtual"`` unit needs the sub-type to distinguish Franchise
     # from IGDB Collection). ``None`` for a platform or a standard/smart
     # collection (their kind alone names them).
@@ -55,39 +62,46 @@ class WorkUnit:
     # this run (a skipped platform has one). They are the ``platform_ids`` a
     # collection's narrowed walk asks for.
     unwalked_platform_ids: tuple[int, ...] = ()
+    # Collection-only, off the wire: the ``fs_slug`` values of those platforms, whose rows
+    # a collection's convergence and its skip gate read (#2661).
+    unwalked_platform_folders: tuple[str, ...] = ()
     # Collection-only: whether the collection is the signed-in user's own
     # (:func:`is_own_collection`). A foreign smart collection's listing is its
     # owner's view, so its ``member_rom_ids`` do not stand for the caller's walk.
     is_own: bool = True
-    # Plan-time estimate riders (#1382 / #1511 / #1517). ``predicted_skip`` is
-    # the plan's local-conditions guess at the fetch-time wholesale-skip gate's
-    # outcome, ``collapsed_count`` the persisted post-collapse shortcut count
-    # and ``new_shortcut_count`` how many of those shortcuts do not exist yet —
-    # all three platform-only. ``bound_count`` carries on BOTH unit types:
-    # how many of the unit's known ROMs already hold a Steam shortcut, which is
-    # what lets the frontend price them at the cheap UPDATE rate instead of the
-    # create rate (a platform reads its persisted rows; a collection reads its
-    # stamped member set).
+    # Plan-time estimate riders (#1382 / #1511 / #1517 / #2623).
+    # ``collapsed_count`` is the persisted post-collapse shortcut count and
+    # ``new_shortcut_count`` how many of those shortcuts do not exist yet —
+    # both platform-only. Two carry on BOTH unit types: ``predicted_skip``, the
+    # plan's local-conditions guess at the fetch-time wholesale-skip gate's
+    # outcome, and ``bound_count``, how many of the unit's known ROMs already
+    # hold a Steam shortcut, which is what lets the frontend price them at the
+    # cheap UPDATE rate instead of the create rate (a platform reads its
+    # persisted rows; a collection reads its stamped member set).
     # Estimate-ONLY: they price the ``sync_plan`` payload and must never feed
-    # the actual skip decision — ``_try_unit_incremental_skip`` remains the
-    # sole skip authority (ADR-0023). ``None`` means unknown and is omitted
-    # from the event payload.
+    # the actual skip decision — ``_try_unit_incremental_skip`` and
+    # ``_try_collection_incremental_skip`` remain the sole skip authority
+    # (ADR-0023). ``None`` means unknown and is omitted from the event payload.
     predicted_skip: bool | None = None
     collapsed_count: int | None = None
     bound_count: int | None = None
     new_shortcut_count: int | None = None
 
+    def planned_count(self) -> int:
+        """The ROMs the run's progress weighs this unit at: :attr:`rom_count`, and 0 where it is unknown."""
+        return 0 if self.rom_count is None else self.rom_count
+
     def estimated_items(self) -> int:
         """This unit's weight in the plan's skip-aware estimate total.
 
         ``0`` when the plan predicts the wholesale skip, else the persisted
-        post-collapse shortcut count, falling back to the raw ``rom_count``
+        post-collapse shortcut count, falling back to :meth:`planned_count`
         when no collapsed count is known. Estimate-only — prices the
         ``sync_plan`` payload, never the actual skip decision (ADR-0023).
         """
         if self.predicted_skip:
             return 0
-        return self.collapsed_count if self.collapsed_count is not None else self.rom_count
+        return self.collapsed_count if self.collapsed_count is not None else self.planned_count()
 
     def to_event_payload(self) -> dict[str, Any]:
         """Serialise to the shape emitted in ``sync_plan`` / ``sync_apply_unit``."""

@@ -27,7 +27,7 @@
  * plan carried, and a frame moves nothing unless it names that same run. Nothing
  * weaker will do: `sync_preview` emits no plan but does emit a FETCHING frame per
  * unit, over the same work queue, carrying a running flag, a 1-based `step`, the
- * unit count and the unit's name (`services/library/sync_orchestrator.py`), so a
+ * unit count and the unit's name (`services/library/sync_preview.py`), so a
  * preview started after a completed run would otherwise walk that run's rows
  * forward a second time. Its own run id — minted per run and claimed through
  * `try_begin_run`, like every run's — is what tells the two apart. `totalSteps` is still checked against the
@@ -38,7 +38,7 @@
  * **Only a running frame moves a row**, which is what leaves a stopped run
  * readable: the `sync_complete` frame `index.tsx` merges into the store keeps
  * the step the run stopped on, so without that guard it would mark the
- * interrupted unit `done`. (The reporter's own CANCELLED frame that follows
+ * interrupted unit `done`. (The run finalizer's own CANCELLED frame that follows
  * carries step 0 and would move nothing either way.) The rows instead
  * stand as the last running frame left them. A clean run passes through the
  * FINALIZING frame at the plan's last step first, so its rows all read `done`
@@ -46,7 +46,7 @@
  *
  * **There is no `skipped` state**, because no frame carries one. A wholesale
  * incremental skip emits nothing at all between the unit's own fetch anchor and
- * the next unit's (`services/library/sync_orchestrator.py` logs the skip and
+ * the next unit's (`services/library/unit_apply.py` logs the skip and
  * returns), so a skipped unit reads `done` the moment the run moves past it. The
  * plan's own `predictedSkip` rides the row and is what a reader can say
  * something about — it is a plan-time prediction, never the run's verdict
@@ -81,7 +81,8 @@ export interface RunUnit {
   readonly id: number | string;
   readonly type: "platform" | "collection";
   readonly name: string;
-  readonly romCount: number;
+  /** RomM's count, or `null` where its listing gave none for the platform. */
+  readonly romCount: number | null;
   /** The plan's prediction that this unit will skip wholesale — an estimate, not
    *  the fetch-time skip decision. `false` where the plan carried none. */
   readonly predictedSkip: boolean;
@@ -90,7 +91,7 @@ export interface RunUnit {
    *  backends). `0` is knowledge; `null` is its absence. */
   readonly boundCount: number | null;
   /** Shortcuts this unit's apply was expected to create, or `null` where the
-   *  plan carried no count (collections, older backends). */
+   *  plan carried no count (`SyncPlanUnit.new_shortcut_count` says when). */
   readonly newShortcutCount: number | null;
   readonly state: RunUnitState;
   /** Shortcuts this unit's apply brought under management — a fresh create or an

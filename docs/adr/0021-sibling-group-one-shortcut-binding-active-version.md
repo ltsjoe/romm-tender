@@ -257,3 +257,77 @@ See also: [ADR-0007](0007-rom-retention-identity-anchor.md) (the `roms` identity
 [ADR-0011](0011-per-game-core-override-in-db-applied-via-e-flag.md) /
 [ADR-0014](0014-per-game-disc-selection-in-db-applied-as-bake-time-launch-path-override.md) (the per-game deviation
 template the switch UI reuses), [Database Design](../architecture/database-design.md) (the roms table this extends).
+
+## Amendment — a group only collections deliver is gathered over every collection first
+
+The sentence in the amendment "1G1R ranking + canonical naming" that a partial (collection) view names among its fetched
+members only, since the group's real representative rides its own platform unit in the same run, holds only where the
+group's platform is synced. Where it is not, only collections deliver the group, and each collection unit fetched and
+collapsed alone would mint it over its own members: the first collection in queue order would decide the version and the
+name, while the preview, collapsing every unit's members at once, would name another
+([#2543](https://github.com/danielcopper/romm-tender/issues/2543)). The apply therefore fetches every collection unit of
+the run when it reaches the first one, and every member of a group no bound row holds moves into the first collection
+unit delivering one of its members, which mints it over all of them; the resolution chain and the canonical name then
+pick over every member the run delivers, as the preview does. A group that already holds a binding is still
+grandfathered untouched, so a shortcut minted before keeps its version and its name.
+
+## Amendment — a group holding more than one bound shortcut converges to one
+
+§5 expected a game with more than one shortcut to converge by the normal stale path, as the user uninstalled the extra
+versions. That path never removed one: the collapse emitted every surviving bound sibling whether it was installed or
+not, uninstalling a version keeps its shortcut, and the stale removal keeps a row whose game the run synced. A game
+therefore kept every shortcut it ever held, and a later fault could add one
+([#2617](https://github.com/danielcopper/romm-tender/issues/2617)). Tender now mirrors RomM's sibling relation, one
+shortcut per game in both directions ([#2625](https://github.com/danielcopper/romm-tender/issues/2625)), and a group
+holding more than one bound shortcut converges on the next sync
+([#2645](https://github.com/danielcopper/romm-tender/issues/2645)):
+
+- **Which shortcut stays.** The one bound to, in order: an installed version RomM lists, the chain of §3 ranking
+  several; else an installed version RomM no longer lists; else a listed version, by the chain, so one RomM holds a file
+  for comes first; else the unlisted version with the lowest `rom_id`. A version RomM no longer lists takes part, since
+  the listing cannot tell a version hidden in RomM from one deleted there, and so does a game RomM lists no version of
+  at all.
+- **Where.** On a complete view only: the listing of a platform unit the run fetches in full, and in the preview the
+  same listings. A platform whose rows still hold such a group is never skipped, so it is fetched in full once,
+  converges and skips again. A group one of whose shortcuts Steam lists as running, when its platform unit converges or
+  when the finalize is about to remove a shortcut, is left out of that run (#2645 D5, D6) and its platform fetched in
+  full again on the next.
+- **How.** The other shortcuts are removals the preview counts and the finalize of a run that was not stopped makes,
+  beside the stale ones; their rows are unbound, and every row's saves, playtime and install records stay. Before a
+  shortcut goes, the panel carries over to the kept one the user's Steam collections, Favorites and Hidden (neither of
+  the last two measured on a device when this amendment was written), and each image but the icon set in Steam where the
+  kept one has none set in Steam; the removal then resets the removed appId's Steam Input setting and deletes its grid
+  images. An icon set in Steam stays behind — Steam keeps it as a path in `shortcuts.vdf`, which only the backend reads
+  — with Steam's own playtime, screenshots and a controller layout stored under the removed shortcut's name.
+
+The rejection of a force-collapse under Alternatives stands for a migration; this convergence is a sync step the preview
+shows, and before it removes a shortcut it moves to the one that stays what Steam lets a session move.
+
+## Amendment — a game a collection brings in converges too
+
+The amendment above converges a group on a complete view only, so a game only collections reached, its platform turned
+off, kept every shortcut it held: a collection unit is a partial view, and an unchanged collection was skipped without
+asking ([#2661](https://github.com/danielcopper/romm-tender/issues/2661)). A collection holding any version of a game
+now brings in the whole game, as RomM's own game page lists every version whichever one a collection holds:
+
+- **Over what.** Every bound version RomM lists as a sibling of a version the run's collections fetched, in this run's
+  answer, whether or not a collection holds it, and keyed into the same group, so the agreement gate of
+  [#2625](https://github.com/danielcopper/romm-tender/issues/2625) D2 still keeps two games apart. A bound version RomM
+  no longer lists as such a sibling — deleted, hidden or regrouped there — is not converged, so a stored key alone never
+  converges one away; it keeps its shortcut unless the delivered version is the one regrouped, which leaves it a game no
+  collection holds that goes the stale way. A bound version RomM joined to the game after Tender last read it still
+  carries its old game's key and is not brought in: on a platform the sync leaves off it goes the stale way, without the
+  keeper order and without carry-over (#2661 D5). A game on a platform RomM no longer lists stays outside, since no
+  collection walk asks for it.
+- **Which shortcut stays.** By the order above, every version brought in counting as listed: with none installed, the
+  chain's pick, a version no collection fetched ranked by RomM's default as the sibling list states it and by the
+  regions, revision and tags its last fetch stored. Which version a collection holds decides neither whether the game
+  converges nor which shortcut stays.
+- **When.** Once for the run, after every collection unit is fetched, so a game two collections hold is decided once;
+  the preview decides over the same fetched versions, never a skipped collection's rebuilt rows. An unchanged collection
+  holding a game that still has more than one bound shortcut by its stored key is fetched rather than skipped, and skips
+  again once the game has converged — or, while the version no collection delivers is the one RomM no longer lists as a
+  sibling, is fetched on every sync; where the delivered version is the one regrouped, its fresh key is committed, the
+  version left behind goes the stale way in that run, and the collection skips again after one fetch
+  ([Backend Architecture](../architecture/backend-architecture.md), "Convergence"). The removal, its carry-over and its
+  safeguards are the ones above.

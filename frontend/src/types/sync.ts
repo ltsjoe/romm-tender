@@ -10,7 +10,10 @@ export interface PlatformSyncSetting {
   id: number;
   name: string;
   slug: string;
-  rom_count: number;
+  /** The folder RomM keeps the platform in. */
+  fs_slug: string;
+  /** `null` where RomM's listing sent no number for it. */
+  rom_count: number | null;
   sync_enabled: boolean;
 }
 
@@ -34,7 +37,7 @@ export type CollectionOwnerScope = "own" | "all";
 /**
  * Steam-collection naming mode, described in
  * docs/architecture/steam-non-steam-shortcuts.md § Collection naming mode. The
- * label is computed backend-side at the reporter key — the wire payload is
+ * label is computed backend-side at the run finalizer's key — the wire payload is
  * name→appIds only.
  */
 export type CollectionNamingMode = "merge" | "by_label";
@@ -209,14 +212,13 @@ export interface SyncStats {
   roms: number;
   total_shortcuts: number;
   /**
-   * Bound ROMs carrying a recorded launch command — the games the next run can
+   * Bound ROMs whose shortcut is recorded as applied — the games the next run can
    * pass over at apply time, and the number the resume line states.
    *
-   * Bound AND recorded, never recorded alone: an unbound row is classified NEW
-   * before its recorded value is read, so a recorded command with no shortcut is
-   * not skip authority. That is what makes this fall to zero after a
-   * remove-all, where the rows (and their recorded commands) deliberately
-   * survive.
+   * Bound AND applied, never applied alone: an unbound row is classified NEW
+   * before its record is read, so an applied row with no shortcut is not skip
+   * authority. That is what makes this fall to zero after a remove-all, where
+   * the rows (and their records) deliberately survive.
    */
   resumable_games: number;
   /**
@@ -226,9 +228,9 @@ export interface SyncStats {
    *
    * A separate fact rather than an optimisation of {@link resumable_games},
    * because neither implies the other. A run cancelled inside its first platform
-   * unit has recorded games and no stamp; a row predating migration 015 carries a
-   * NULL recorded value while its platform's stamp survives, so an upgraded
-   * install can hold stamps and no recorded games. Both are genuine resumes.
+   * unit has applied games and no stamp; a row the sync has not applied carries
+   * no record while its platform's stamp may survive, so an install can hold
+   * stamps and no applied games. Both are genuine resumes.
    */
   has_completion_stamp: boolean;
 }
@@ -269,6 +271,8 @@ export interface SyncRunsAnswer {
 export interface RegistryPlatform {
   name: string;
   slug: string;
+  /** The platform's fs_slug, which the Platforms tab knows it by (#2452 D1). */
+  fs_slug: string;
   /** Bound ROMs — how many Steam shortcuts this platform has. What the Remove
    *  group acts on, and never what the header line states. */
   count: number;
@@ -287,7 +291,6 @@ export interface SyncAddItem {
   name: string;
   exe: string;
   start_dir: string;
-  launch_options: string;
   platform_name: string;
 }
 
@@ -304,13 +307,14 @@ export interface SyncAddItem {
  *
  * `name` is the name the apply gives the platform's Steam collection: RomM's
  * listed name for every platform the run's listing names, synced or not, else
- * the name the last sync cached for it, else the bare slug.
+ * the name the last sync cached for it, else its `fs_slug`.
  *
  * Collections are NOT a row here — `collection_diff` on the same summary already
  * carries the added and removed collection names.
  */
 export interface PlatformBreakdownRow {
-  slug: string;
+  /** The platform's `fs_slug`, which names one platform where a slug may name two. */
+  fs_slug: string;
   name: string;
   synced: boolean;
   new_count: number;
@@ -437,14 +441,18 @@ export interface SyncPlanUnit {
   id: number | string;
   name: string;
   slug: string;
-  rom_count: number;
+  /** `null` for a platform whose count RomM's listing did not give; the
+   *  estimates weigh it at its `collapsed_count` where one is sent, else at 0,
+   *  and the plan row shows no count for it. */
+  rom_count: number | null;
   /** Only present when ``type === "collection"``. Discriminates standard/smart/virtual. */
   collection_kind?: CollectionKind;
   /**
-   * Plan-time prediction of the wholesale incremental skip (#1382) —
+   * Plan-time prediction of the wholesale incremental skip (#1382, #2623) —
    * estimate-only, the fetch-time gate stays the sole skip authority
-   * (ADR-0023). Present on platform units from current backends; absent on
-   * collections and older backends (treat absent as "will not skip").
+   * (ADR-0023). Present on platform and collection units from current
+   * backends; absent where the backend could not read its estimate and on
+   * older backends (treat absent as "will not skip").
    */
   predicted_skip?: boolean;
   /**
@@ -460,7 +468,7 @@ export interface SyncPlanUnit {
    * items take the cheap UPDATE path in the apply loop, so the seed prices them
    * at `UPDATED_ITEM_SEC` and only the remainder at the create rate — without it
    * a re-sync (and every Force Full Sync, which unbinds nothing) is priced as a
-   * fresh import. Unlike its sibling riders this rides BOTH unit kinds. Absent
+   * fresh import. Like `predicted_skip` this rides BOTH unit kinds. Absent
    * on older backends and on unstamped collections (a collection's count is
    * read from its stamp's stored member set only); the seed then prices every
    * item as a create, as before.
@@ -482,8 +490,9 @@ export interface SyncPlanUnit {
    * Force Full Sync, which drops `collapsed_count` (stamp-gated) while leaving
    * the bindings intact.
    *
-   * Platform units only; absent on collections and older backends, where the
-   * seed falls back to the subtraction. `0` is real knowledge, not absence — a
+   * Platform units only; absent on collections, on a platform whose count RomM
+   * did not give, and on older backends, where the seed falls back to the
+   * subtraction. `0` is real knowledge, not absence — a
    * fully-mirrored platform genuinely creates nothing.
    */
   new_shortcut_count?: number;
@@ -564,15 +573,22 @@ export interface ShortcutIconRecord {
   sha256: string;
 }
 
+/** A shortcut a sync removes, by the row bound to it and its appId. */
+export interface SyncRemoval {
+  rom_id: number;
+  app_id: number;
+}
+
 export interface SyncStaleData {
   /**
-   * Bound stale ROMs to remove from Steam. Each entry carries the `app_id`
-   * read on the backend BEFORE the row was unbound, so the handler removes
-   * the shortcut directly without re-resolving rom_id→app_id (which races
-   * the backend unbind). Unbound stale ROMs are excluded — they have no
-   * Steam shortcut to remove.
+   * Bound stale ROMs to remove from Steam, each with the `app_id` its row is
+   * bound to. Unbound stale ROMs are excluded —
+   * they have no Steam shortcut to remove. An entry the convergence made
+   * (#2645) also names the shortcut its game keeps (`kept_rom_id`,
+   * `kept_app_id`), which the panel carries the removed one's state over to
+   * first.
    */
-  remove: { rom_id: number; app_id: number }[];
+  remove: (SyncRemoval & { kept_rom_id?: number; kept_app_id?: number })[];
   prune_lease_token?: string;
 }
 

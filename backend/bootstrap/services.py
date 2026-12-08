@@ -11,11 +11,11 @@ threaded through a ``*ServiceConfig`` here, or deferred through a
 from __future__ import annotations
 
 import os
+import threading
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from domain.identity import VERSION
-from domain.shortcut_data import RETRODECK_APP_ID
 from lib.background_tasks import BackgroundTasks
 from lib.conflict_rules import ConflictRuleSet
 from lib.late_binding import LateBinding
@@ -24,29 +24,43 @@ from services.achievements import AchievementsService, AchievementsServiceConfig
 from services.active_core_resolver import ActiveCoreResolver, ActiveCoreResolverConfig
 from services.artwork import ArtworkService, ArtworkServiceConfig
 from services.connection import ConnectionService, ConnectionServiceConfig
+from services.controller_focus import ControllerFocusSeams, ControllerFocusService, ControllerFocusServiceConfig
 from services.cores import CoreService, CoreServiceConfig
 from services.data_inventory import DataInventoryService, DataInventoryServiceConfig
 from services.disc import DiscService, DiscServiceConfig
 from services.disc_launch_resolver import DiscLaunchResolver, DiscLaunchResolverConfig
-from services.downloads import DownloadService, DownloadServiceConfig
+from services.downloads import (
+    DownloadQueue,
+    DownloadQueueConfig,
+    DownloadService,
+    DownloadServiceConfig,
+    DownloadsStateBox,
+    DownloadTransfer,
+    DownloadTransferConfig,
+    DownloadUnpacker,
+    DownloadUnpackerConfig,
+)
 from services.emulator_sources import EmulatorSourcesService, EmulatorSourcesServiceConfig
 from services.firmware import FirmwareService, FirmwareServiceConfig
 from services.firmware.store import FirmwareStore, FirmwareStoreConfig
 from services.game_detail import GameDetailService, GameDetailServiceConfig
 from services.game_process import GameProcessService, GameProcessServiceConfig
+from services.game_start import START_FOLDER, GameStartService, GameStartServiceConfig
 from services.leftover_tmp_cleanup import LeftoverTmpCleanupService, LeftoverTmpCleanupServiceConfig
-from services.library import LibraryService, LibraryServiceConfig
 from services.metadata import MetadataService, MetadataServiceConfig
 from services.migration import MigrationService, MigrationServiceConfig
+from services.platform_picks import PlatformPicks, PlatformPicksConfig
+from services.platform_refiling import PlatformRefiling, PlatformRefilingConfig
+from services.platform_switches import PlatformSwitches, PlatformSwitchesConfig
 from services.platform_systems import PlatformSystemService, PlatformSystemServiceConfig
 from services.playtime import PlaytimeService, PlaytimeServiceConfig
 from services.prune import PruneService, PruneServiceConfig
 from services.prune_leases import PruneLeaseService, PruneLeaseServiceConfig
-from services.relaunch_options_resolver import RelaunchOptionsResolver, RelaunchOptionsResolverConfig
+from services.ps3_folder_naming import Ps3FolderNamingService, Ps3FolderNamingServiceConfig
 from services.rom_adoption import RomAdoptionService, RomAdoptionServiceConfig
 from services.rom_install_recorder import RomInstallRecorder, RomInstallRecorderConfig
 from services.rom_removal import RomRemovalService, RomRemovalServiceConfig
-from services.saves import SaveService, SaveServiceConfig
+from services.running_games import RunningGames, RunningGamesConfig
 from services.session_lifecycle import SessionLifecycleService, SessionLifecycleServiceConfig
 from services.settings import SettingsService, SettingsServiceConfig
 from services.shortcut_artwork import ShortcutArtworkService, ShortcutArtworkServiceConfig
@@ -62,6 +76,9 @@ from services.update_outcome import UpdateOutcomeService, UpdateOutcomeServiceCo
 from services.update_output import UpdateOutputService, UpdateOutputServiceConfig
 from services.version_switch import VersionSwitchService, VersionSwitchServiceConfig
 
+from .library import LibraryWiring, wire_library
+from .saves import SaveWiring, wire_saves
+
 if TYPE_CHECKING:
     from typing import Any
 
@@ -69,12 +86,15 @@ if TYPE_CHECKING:
     from domain.update_release import UpdateSource
     from lib.errors import Refused
     from models.shortcut_launcher import ShortcutLauncher
+    from services.library import LibraryService
     from services.protocols import (
         InstalledRomRemoverFn,
+        ListingKeeper,
         RendererAboveCeilingFn,
         SaveDirectoriesRecorderFn,
         SiblingSupersedeFn,
     )
+    from services.saves import SaveService
 
     from .adapters import AdapterBundle, CallbackBundle, RuntimeBundle, StateBundle
 
@@ -90,18 +110,18 @@ class WiringConfig:
     program's directories are, resolved from the environment by the entry
     point rather than derived. It is the same value ``bootstrap()`` was
     handed, carried on so that a service's wiring reads a directory rather
-    than composing one — the entry point is the only caller of
-    ``resolve_directories``, and nothing downstream of it builds a root out
-    of a home. ``launcher`` sits beside it for the same reason: it says
-    where the launcher a Steam shortcut runs through lives, and whether this
-    start got it there. Its path is the data directory's only where this
-    start actually put the launcher under it — otherwise it is the copy the
-    release ships. ``update_source`` is the entry point's other environment
+    than composing one (GLOSSARY.md, "The program's directories").
+    ``launcher`` sits beside it for the same reason
+    (:class:`~models.shortcut_launcher.ShortcutLauncher`).
+    ``update_source`` is the entry point's other environment
     answer — where releases are asked for, and whether this process is the
     installed program — handed to ``bootstrap()`` too. ``installer_environment``
     is the third: the variables an installer started from the panel runs with,
     resolved by the entry point from this process's environment and
-    directories.
+    directories. ``focus_watcher`` is the focus watcher's seams where the
+    entry point switched it on, the host's way of handing Steam a URL among
+    them; ``None`` — and left out — it is off: a build with no host attached to
+    Steam, as the pre-install check's, has nothing to send through.
     """
 
     adapters: AdapterBundle
@@ -113,6 +133,7 @@ class WiringConfig:
     launcher: ShortcutLauncher
     update_source: UpdateSource
     installer_environment: tuple[tuple[str, str], ...]
+    focus_watcher: ControllerFocusSeams | None = None
 
 
 @dataclass(frozen=True)
@@ -146,6 +167,7 @@ class ServicesBundle:
     version_switch_service: VersionSwitchService
     connection_service: ConnectionService
     startup_healing_service: StartupHealingService
+    ps3_folder_naming_service: Ps3FolderNamingService
     shortcut_relocation_service: ShortcutRelocationService
     shortcut_file_service: ShortcutFileService
     update_check_service: UpdateCheckService
@@ -154,8 +176,9 @@ class ServicesBundle:
     update_output_service: UpdateOutputService
     session_lifecycle_service: SessionLifecycleService
     game_process_service: GameProcessService
-    relaunch_options_resolver: RelaunchOptionsResolver
+    game_start_service: GameStartService
     leftover_tmp_cleanup_service: LeftoverTmpCleanupService
+    controller_focus_service: ControllerFocusService
 
 
 def wire_services(cfg: WiringConfig) -> ServicesBundle:
@@ -212,6 +235,40 @@ def wire_services(cfg: WiringConfig) -> ServicesBundle:
         sync_in_flight=sync_in_flight_binding.get,
     )
 
+    # The one writer of the per-platform picks, which the refiling and the core
+    # service both write through from executor threads of their own: its lock,
+    # not a conflict rule, keeps a refile and a stored pick apart.
+    platform_picks = PlatformPicks(
+        config=PlatformPicksConfig(
+            settings=cfg.stores.settings,
+            settings_persister=cfg.callbacks.settings_persister,
+            lock=threading.Lock(),
+        )
+    )
+
+    platform_switches = PlatformSwitches(
+        config=PlatformSwitchesConfig(
+            settings=cfg.stores.settings,
+            settings_persister=cfg.callbacks.settings_persister,
+            lock=threading.Lock(),
+        )
+    )
+
+    # Every reader that keeps or uses RomM's platform listing hands what it read here (#2452 D6, D7, D8),
+    # and the refiling hands it on to the platform system to keep, which itself hands its reads here.
+    listing_keeper_binding: LateBinding[ListingKeeper] = LateBinding("listing_keeper")
+    platform_refiling = PlatformRefiling(
+        config=PlatformRefilingConfig(
+            uow_factory=cfg.callbacks.uow_factory,
+            platform_picks=platform_picks,
+            platform_switches=platform_switches,
+            refile_lock=threading.Lock(),
+            listing_keeper=listing_keeper_binding.get,
+            logger=cfg.runtime.logger,
+            log_debug=cfg.callbacks.log_debug,
+        )
+    )
+
     # The system a RomM platform is in an emulator source, which every reader of
     # a platform's system asks — the download, the emulator choice, the BIOS
     # answers and the saves — so they all ask the same question.
@@ -219,11 +276,13 @@ def wire_services(cfg: WiringConfig) -> ServicesBundle:
         config=PlatformSystemServiceConfig(
             uow_factory=cfg.callbacks.uow_factory,
             romm_api=cfg.adapters.romm_api,
+            refiling=platform_refiling,
             source_platform_systems=cfg.adapters.source_platform_systems,
             logger=cfg.runtime.logger,
             log_debug=cfg.callbacks.log_debug,
         ),
     )
+    listing_keeper_binding.set(lambda: platform_systems)
 
     # The firmware store records files under Tender's folder, which asks it
     # what is recorded there, while every write into the store goes through
@@ -293,7 +352,6 @@ def wire_services(cfg: WiringConfig) -> ServicesBundle:
         config=ActiveCoreResolverConfig(
             uow_factory=cfg.callbacks.uow_factory,
             core_info=cfg.adapters.core_info_provider,
-            sandbox_launcher=cfg.callbacks.sandbox_launcher,
             platform_core_reader=cfg.callbacks.platform_core_reader,
             platform_systems=platform_systems,
             logger=cfg.runtime.logger,
@@ -303,28 +361,13 @@ def wire_services(cfg: WiringConfig) -> ServicesBundle:
     # The single read-path disc resolver (#865): folds the per-game
     # selected_disc pick over the live disc-image enumeration of an installed
     # ROM's directory. Built alongside active_core_resolver (no service deps) so
-    # every launch-bake site and the picker use cases draw the bake path from the
-    # SAME seam and the baked launch_options never diverge from the selection.
+    # the start and the picker use cases draw the disc from the SAME seam and the
+    # disc a start opens never diverges from the selection.
     disc_launch_resolver = DiscLaunchResolver(
         config=DiscLaunchResolverConfig(
             list_files=cfg.callbacks.list_rom_dir_files,
             system_extensions=cfg.callbacks.system_extensions,
             logger=cfg.runtime.logger,
-        ),
-    )
-
-    # The single installed+bound relaunch-items resolver (#1154): snapshots the
-    # rows in one short read UoW it closes before resolving core + disc, so the
-    # nested resolver UoW never deadlocks. Both the RetroDECK-home migration and
-    # the startup launch-options reconcile draw their relaunch items from this
-    # SAME seam, so the two never carry a divergent build of the list.
-    relaunch_options_resolver = RelaunchOptionsResolver(
-        config=RelaunchOptionsResolverConfig(
-            uow_factory=cfg.callbacks.uow_factory,
-            active_core=active_core_resolver,
-            disc_resolver=disc_launch_resolver,
-            loop=cfg.runtime.loop,
-            conflict_rules=conflict_rules,
         ),
     )
 
@@ -341,7 +384,6 @@ def wire_services(cfg: WiringConfig) -> ServicesBundle:
             emit=cfg.runtime.emit,
             firmware_resolver=cfg.adapters.firmware_resolver,
             retrodeck_folders=cfg.callbacks.retrodeck_folders,
-            relaunch_options=relaunch_options_resolver,
             save_directories=save_directories_binding.get,
             uow_factory=cfg.callbacks.uow_factory,
             conflict_rules=conflict_rules,
@@ -349,31 +391,43 @@ def wire_services(cfg: WiringConfig) -> ServicesBundle:
     )
     migration_pending_binding.set(migration_service.is_retrodeck_migration_pending)
 
-    save_service_config = SaveServiceConfig(
-        romm_api=cfg.adapters.romm_api,
-        retry=cfg.adapters.http_adapter,
-        resolve_upload_conflict=cfg.adapters.resolve_upload_conflict,
-        compute_sync_action=cfg.adapters.compute_sync_action,
-        settings=cfg.stores.settings,
-        settings_persister=cfg.callbacks.settings_persister,
-        save_file_store=cfg.adapters.save_file_store,
-        loop=cfg.runtime.loop,
-        logger=cfg.runtime.logger,
-        clock=cfg.runtime.clock,
-        retrodeck_folders=cfg.callbacks.retrodeck_folders,
-        active_core=active_core_resolver,
-        save_locations=cfg.adapters.save_locations,
-        platform_systems=platform_systems,
-        hostname_provider=cfg.runtime.hostname_provider,
-        machine_id_provider=cfg.runtime.machine_id_provider,
-        log_debug=cfg.callbacks.log_debug,
-        emit=cfg.runtime.emit,
-        is_update_in_progress=update_in_progress_binding.get,
-        is_retrodeck_migration_pending=migration_service.is_retrodeck_migration_pending,
-        conflict_rules=conflict_rules,
-        uow_factory=cfg.callbacks.uow_factory,
+    running_games = RunningGames(
+        config=RunningGamesConfig(
+            steam=cfg.runtime.steam,
+            uow_factory=cfg.callbacks.uow_factory,
+            loop=cfg.runtime.loop,
+            log_debug=cfg.callbacks.log_debug,
+        ),
     )
-    save_sync_service = SaveService(config=save_service_config)
+
+    save_parts = wire_saves(
+        SaveWiring(
+            romm_api=cfg.adapters.romm_api,
+            retry=cfg.adapters.http_adapter,
+            resolve_upload_conflict=cfg.adapters.resolve_upload_conflict,
+            compute_sync_action=cfg.adapters.compute_sync_action,
+            settings=cfg.stores.settings,
+            settings_persister=cfg.callbacks.settings_persister,
+            save_file_store=cfg.adapters.save_file_store,
+            loop=cfg.runtime.loop,
+            logger=cfg.runtime.logger,
+            clock=cfg.runtime.clock,
+            retrodeck_folders=cfg.callbacks.retrodeck_folders,
+            active_core=active_core_resolver,
+            save_locations=cfg.adapters.save_locations,
+            platform_systems=platform_systems,
+            hostname_provider=cfg.runtime.hostname_provider,
+            machine_id_provider=cfg.runtime.machine_id_provider,
+            log_debug=cfg.callbacks.log_debug,
+            emit=cfg.runtime.emit,
+            is_update_in_progress=update_in_progress_binding.get,
+            is_retrodeck_migration_pending=migration_service.is_retrodeck_migration_pending,
+            conflict_rules=conflict_rules,
+            running_rom_ids=running_games.running_rom_ids,
+            uow_factory=cfg.callbacks.uow_factory,
+        )
+    )
+    save_sync_service = save_parts.service
     save_directories_binding.set(lambda: save_sync_service.rerecord_save_directories)
 
     playtime_service = PlaytimeService(
@@ -469,8 +523,8 @@ def wire_services(cfg: WiringConfig) -> ServicesBundle:
     )
     removal_in_flight_binding.set(shortcut_removal_service.is_removal_in_flight)
 
-    sync_service = LibraryService(
-        config=LibraryServiceConfig(
+    sync_service = wire_library(
+        LibraryWiring(
             romm_api=cfg.adapters.romm_api,
             steam_config=cfg.adapters.steam_config,
             settings=cfg.stores.settings,
@@ -485,27 +539,24 @@ def wire_services(cfg: WiringConfig) -> ServicesBundle:
             log_debug=cfg.callbacks.log_debug,
             artwork=artwork_service,
             uow_factory=cfg.callbacks.uow_factory,
-            active_core=active_core_resolver,
-            disc_resolver=disc_launch_resolver,
-            emulator_sources=cfg.adapters.emulator_sources,
             renderer_rss=cfg.adapters.renderer_rss,
             renderer_gc=cfg.adapters.renderer_gc,
             conflict_rules=conflict_rules,
             artwork_job=shortcut_artwork_service,
+            running_rom_ids=running_games.running_rom_ids,
+            refiling=platform_refiling,
+            platform_listing=platform_systems,
+            platform_switches=platform_switches,
         ),
-    )
+    ).service
     pending_sync_binding.set(lambda: sync_service.pending_sync)
     sync_in_flight_binding.set(sync_service.is_sync_in_flight)
     renderer_above_ceiling_binding.set(lambda: sync_service.renderer_above_ceiling)
 
     rom_install_recorder = RomInstallRecorder(
         config=RomInstallRecorderConfig(
-            logger=cfg.runtime.logger,
             clock=cfg.runtime.clock,
             uow_factory=cfg.callbacks.uow_factory,
-            system_extensions=cfg.callbacks.system_extensions,
-            active_core=active_core_resolver,
-            disc_resolver=disc_launch_resolver,
         ),
     )
 
@@ -514,7 +565,7 @@ def wire_services(cfg: WiringConfig) -> ServicesBundle:
             romm_api=cfg.adapters.romm_api,
             download_file_store=cfg.adapters.download_file_store,
             adoption_move=cfg.adapters.adoption_move,
-            back_up_save=save_sync_service.save_backup.back_up_save_file,
+            back_up_save=save_parts.save_backup.back_up_save_file,
             platform_systems=platform_systems,
             retrodeck_folders=cfg.callbacks.retrodeck_folders,
             install_recorder=rom_install_recorder,
@@ -534,20 +585,49 @@ def wire_services(cfg: WiringConfig) -> ServicesBundle:
         ),
     )
 
+    downloads_state = DownloadsStateBox()
+    download_queue = DownloadQueue(
+        config=DownloadQueueConfig(
+            loop=cfg.runtime.loop,
+            emit=cfg.runtime.emit,
+            clock=cfg.runtime.clock,
+            logger=cfg.runtime.logger,
+        ),
+    )
+    download_unpacker = DownloadUnpacker(
+        config=DownloadUnpackerConfig(
+            download_file_store=cfg.adapters.download_file_store,
+            retrodeck_folders=cfg.callbacks.retrodeck_folders,
+            install_recorder=rom_install_recorder,
+            m3u_support=cfg.callbacks.m3u_support,
+            system_extensions=cfg.callbacks.system_extensions,
+            logger=cfg.runtime.logger,
+        ),
+    )
+    download_transfer = DownloadTransfer(
+        config=DownloadTransferConfig(
+            state=downloads_state,
+            queue=download_queue,
+            unpacker=download_unpacker,
+            romm_api=cfg.adapters.romm_api,
+            loop=cfg.runtime.loop,
+            emit=cfg.runtime.emit,
+            logger=cfg.runtime.logger,
+        ),
+    )
     download_service = DownloadService(
         config=DownloadServiceConfig(
+            state=downloads_state,
+            queue=download_queue,
+            transfer=download_transfer,
+            unpacker=download_unpacker,
             romm_api=cfg.adapters.romm_api,
             download_file_store=cfg.adapters.download_file_store,
             platform_systems=platform_systems,
             loop=cfg.runtime.loop,
             logger=cfg.runtime.logger,
-            emit=cfg.runtime.emit,
-            clock=cfg.runtime.clock,
-            sleeper=cfg.runtime.sleeper,
             retrodeck_folders=cfg.callbacks.retrodeck_folders,
-            install_recorder=rom_install_recorder,
             target_gate=rom_adoption_service.check_download_target,
-            m3u_support=cfg.callbacks.m3u_support,
             uow_factory=cfg.callbacks.uow_factory,
             rom_remover=rom_remover_binding.get,
             conflict_rules=conflict_rules,
@@ -586,6 +666,7 @@ def wire_services(cfg: WiringConfig) -> ServicesBundle:
             romm_api=cfg.adapters.romm_api,
             loop=cfg.runtime.loop,
             logger=cfg.runtime.logger,
+            log_debug=cfg.callbacks.log_debug,
             clock=cfg.runtime.clock,
             firmware_file_store=cfg.adapters.firmware_file_store,
             platform_firmware_resolver=cfg.adapters.platform_firmware_resolver,
@@ -598,8 +679,7 @@ def wire_services(cfg: WiringConfig) -> ServicesBundle:
             active_core=active_core_resolver,
             uow_factory=cfg.callbacks.uow_factory,
             conflict_rules=conflict_rules,
-            settings=cfg.stores.settings,
-            settings_persister=cfg.callbacks.settings_persister,
+            refiling=platform_refiling,
         ),
     )
 
@@ -648,11 +728,12 @@ def wire_services(cfg: WiringConfig) -> ServicesBundle:
             logger=cfg.runtime.logger,
             core_info=cfg.adapters.core_info_provider,
             platform_systems=platform_systems,
-            settings=cfg.stores.settings,
-            settings_persister=cfg.callbacks.settings_persister,
+            platform_picks=platform_picks,
+            platform_core_reader=cfg.callbacks.platform_core_reader,
             uow_factory=cfg.callbacks.uow_factory,
             active_core=active_core_resolver,
             disc_resolver=disc_launch_resolver,
+            start_commands=cfg.adapters.start_commands,
             conflict_rules=conflict_rules,
         ),
     )
@@ -672,7 +753,6 @@ def wire_services(cfg: WiringConfig) -> ServicesBundle:
             logger=cfg.runtime.logger,
             uow_factory=cfg.callbacks.uow_factory,
             disc_resolver=disc_launch_resolver,
-            active_core=active_core_resolver,
             conflict_rules=conflict_rules,
         ),
     )
@@ -699,9 +779,18 @@ def wire_services(cfg: WiringConfig) -> ServicesBundle:
             path_probe=cfg.adapters.path_probe,
             resolve_path=cfg.adapters.resolve_path,
             uow_factory=cfg.callbacks.uow_factory,
-            relaunch_options=relaunch_options_resolver,
+            steam_config=cfg.adapters.steam_config,
             loop=cfg.runtime.loop,
             conflict_rules=conflict_rules,
+        ),
+    )
+
+    ps3_folder_naming_service = Ps3FolderNamingService(
+        config=Ps3FolderNamingServiceConfig(
+            uow_factory=cfg.callbacks.uow_factory,
+            file_store=cfg.adapters.download_file_store,
+            system_extensions=cfg.callbacks.system_extensions,
+            logger=cfg.runtime.logger,
         ),
     )
 
@@ -726,8 +815,7 @@ def wire_services(cfg: WiringConfig) -> ServicesBundle:
     # Built after SaveService + ConnectionService: the version-switch
     # save-stranding gate reads the stranding verdict of
     # SaveService.check_local_drift and reachability from
-    # ConnectionService.probe_reachability, and re-bakes a switched-onto install
-    # via the relaunch resolver. The active-download guard reads
+    # ConnectionService.probe_reachability. The active-download guard reads
     # DownloadService's in-progress set (built earlier — no LateBinding).
     version_switch_service = VersionSwitchService(
         config=VersionSwitchServiceConfig(
@@ -736,29 +824,38 @@ def wire_services(cfg: WiringConfig) -> ServicesBundle:
             clock=cfg.runtime.clock,
             uow_factory=cfg.callbacks.uow_factory,
             romm_api=cfg.adapters.romm_api,
-            settings=cfg.stores.settings,
             drift_probe=save_sync_service.check_local_drift,
             reachability_probe=connection_service.probe_reachability,
-            relaunch_resolver=relaunch_options_resolver,
             active_downloads=download_service.active_download_rom_ids,
             conflict_rules=conflict_rules,
         ),
     )
 
-    # Stop Game (the running-overlay chevron action). The kill is backend-side;
-    # the service owns the escalation policy and takes the RetroDECK app id from
-    # the single domain constant the launch command is built from. The instance the
-    # ladder signals is matched against the launch path from the SAME resolver
-    # that bakes the shortcut's launch command, so the path it compares a live
-    # process against is the path that was launched.
+    # Every start of a game: the resolver's command, handed to the launcher for that start only (#2221 D7, D15).
+    game_start_service = GameStartService(
+        config=GameStartServiceConfig(
+            uow_factory=cfg.callbacks.uow_factory,
+            active_core=active_core_resolver,
+            disc_resolver=disc_launch_resolver,
+            core_info=cfg.adapters.core_info_provider,
+            start_commands=cfg.adapters.start_commands,
+            handover=cfg.adapters.start_handover,
+            tender_folder=cfg.adapters.tender_folder,
+            start_folder=os.path.join(cfg.directories.data_dir, START_FOLDER),
+            loop=cfg.runtime.loop,
+            conflict_rules=conflict_rules,
+            log_debug=cfg.callbacks.log_debug,
+        ),
+    )
+
+    # Stop Game (the running-overlay chevron action). The kill is backend-side.
     game_process_service = GameProcessService(
         config=GameProcessServiceConfig(
             game_process=cfg.adapters.game_process,
-            launch_path=relaunch_options_resolver,
+            uow_factory=cfg.callbacks.uow_factory,
             sleeper=cfg.runtime.sleeper,
             logger=cfg.runtime.logger,
             log_debug=cfg.callbacks.log_debug,
-            flatpak_app_id=RETRODECK_APP_ID,
         ),
     )
 
@@ -796,9 +893,10 @@ def wire_services(cfg: WiringConfig) -> ServicesBundle:
             prune_artifacts=cfg.adapters.prune_artifacts,
             steam_recovery=cfg.adapters.steam_recovery,
             retrodeck_folders=cfg.callbacks.retrodeck_folders,
-            save_coordinator=save_sync_service.prune_support,
+            save_coordinator=save_parts.prune_support,
             active_downloads=download_service.active_download_rom_ids,
             drift_probe=save_sync_service.check_local_drift,
+            running_rom_ids=running_games.running_rom_ids,
             remove_installed_files=rom_removal_service.delete_rom_files,
             settings=cfg.stores.settings,
             run_claim=prune_conflicts,
@@ -883,6 +981,16 @@ def wire_services(cfg: WiringConfig) -> ServicesBundle:
         ),
     )
 
+    controller_focus_service = ControllerFocusService(
+        config=ControllerFocusServiceConfig(
+            seams=cfg.focus_watcher,
+            loop=cfg.runtime.loop,
+            sleeper=cfg.runtime.sleeper,
+            logger=cfg.runtime.logger,
+            log_debug=cfg.callbacks.log_debug,
+        ),
+    )
+
     return ServicesBundle(
         prune_conflicts=prune_conflicts,
         save_sync_service=save_sync_service,
@@ -911,6 +1019,7 @@ def wire_services(cfg: WiringConfig) -> ServicesBundle:
         version_switch_service=version_switch_service,
         connection_service=connection_service,
         startup_healing_service=startup_healing_service,
+        ps3_folder_naming_service=ps3_folder_naming_service,
         shortcut_relocation_service=shortcut_relocation_service,
         shortcut_file_service=shortcut_file_service,
         update_check_service=update_check_service,
@@ -919,6 +1028,7 @@ def wire_services(cfg: WiringConfig) -> ServicesBundle:
         update_output_service=update_output_service,
         session_lifecycle_service=session_lifecycle_service,
         game_process_service=game_process_service,
-        relaunch_options_resolver=relaunch_options_resolver,
+        game_start_service=game_start_service,
         leftover_tmp_cleanup_service=leftover_tmp_cleanup_service,
+        controller_focus_service=controller_focus_service,
     )

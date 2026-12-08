@@ -53,10 +53,15 @@ The **Connections** section manages your RomM server connection.
 
 - **RomM URL** — the full URL of your RomM server, including port if needed (e.g. `http://192.168.1.100:8080`). Tap
   **Edit** to change it and **OK** (or Enter, or R2) to save it. A URL Tender does not take stays in the window with the
-  reason below it in amber. Leave any user name and password out of it (`https://user:password@host`): Tender cannot
-  sign in through the address, and the window says "Tender cannot sign in through a user name and password in the RomM
-  URL — leave them out. Sign in to RomM under RomM Account; a login for a proxy in front of RomM goes into Custom
-  headers." A login your proxy asks for goes into [Custom headers](#custom-headers-for-an-authenticating-proxy) instead.
+  reason below it in amber. A URL typed with no scheme at all (no `http://` or `https://` in front, e.g.
+  `romm.example.com` or `192.168.1.100:8080`) is not saved yet: the field then holds it with `https://` in front, and
+  the line under it reads "Added https:// — press OK to save it, or change it to http:// if your RomM answers only on
+  http." Press **OK** again to save it. Tender does not fall back to http by itself: https is the default because
+  signing in sends your RomM password to this address, and a wrong https only fails where a wrong http would send it
+  unencrypted. Leave any user name and password out of it (`https://user:password@host`): Tender cannot sign in through
+  the address, and the window says "Tender cannot sign in through a user name and password in the RomM URL — leave them
+  out. Sign in to RomM under RomM Account; a login for a proxy in front of RomM goes into Custom headers." A login your
+  proxy asks for goes into [Custom headers](#custom-headers-for-an-authenticating-proxy) instead.
 - **RomM Account** — shows **Signed in** once a token is stored, or **Not signed in** otherwise. Signing in registers
   this device with RomM — it appears in RomM's device list — whether or not save sync is on, because the play sessions
   Tender sends to RomM name the device as well. Tap **Sign in** to open a one-time prompt. The prompt offers three
@@ -254,8 +259,8 @@ Controls how Steam handles controller input for ROM shortcuts. Found in **Settin
 | **Force Off**             | Raw HID passthrough. Only for advanced users — may break RetroArch menu navigation.                                        |
 
 After changing the mode, tap **Apply to All Shortcuts** to update all existing ROM shortcuts. The button reads
-**Applying to all shortcuts…** and stops responding while the run is going — a second tap is refused rather than
-starting a second pass over the same shortcuts.
+**Applying to all shortcuts…** beside a spinner and stops responding while the run is going — a second tap is refused
+rather than starting a second pass over the same shortcuts.
 
 The mode lives in Steam's own `localconfig.vdf`, and the line under the button says when it could not be written there.
 Nothing is changed for any shortcut in that case:
@@ -288,11 +293,11 @@ actually present in the games you have already synced (read from the local datab
 request). If your synced library has no other regions, only the anchors are shown.
 
 **When you change it, a short modal explains the effect** and asks you to confirm. The choice is saved immediately, but
-it takes effect on the **next sync** and only affects games synced from then on. It **never** switches the version or
-renames an existing shortcut — shortcut names are fixed when the shortcut is first created, to protect its artwork,
-collections and playtime. Already-synced games keep their bound version and name; run a sync to apply the new preference
-to new games. See [Multiple versions of a game](syncing-your-library.md#multiple-versions-of-a-game) for the full
-picture.
+it takes effect on the **next sync** and only affects games synced from then on: a sync already running keeps the region
+it started with, and applying a preview uses the region the preview showed. It **never** switches the version or renames
+an existing shortcut — shortcut names are fixed when the shortcut is first created, to protect its artwork, collections
+and playtime. Already-synced games keep their bound version and name; run a sync to apply the new preference to new
+games. See [Multiple versions of a game](syncing-your-library.md#multiple-versions-of-a-game) for the full picture.
 
 ## Emulator sources
 
@@ -313,9 +318,9 @@ while the source is switched on, an empty grey ring and a grey name while it is 
 - where it could not, **_Source_'s emulator list is not established.**, with a warning sign, unless a line already says
   why — a problem with ES-DE's systems file, a source not set up yet, or one of the two lines below;
 - **EmuDeck's emulator list cannot be read yet.**, with a warning sign, for EmuDeck, whose list Tender cannot read yet;
-- **Tender cannot start games through _source_ yet.**, with an information sign, for every source but RetroDECK — every
-  game still starts through RetroDECK. A RetroArch without a frontend has no emulator list at all, so for it this line
-  stands in place of the "not established" one;
+- **Tender cannot start games through _source_ yet.**, with an information sign, for every source but RetroDECK — Tender
+  starts games through RetroDECK only, and a game such a source answers for does not start. A RetroArch without a
+  frontend has no emulator list at all, so for it this line stands in place of the "not established" one;
 - **Use this source**, under a thin line at the bottom of the card: a source switched off offers no emulators and is
   never asked about a game. It stays listed, so you can switch it on again.
 
@@ -325,8 +330,8 @@ link, starts nothing and says **RetroDECK is switched off in Settings › Emulat
 games through RetroDECK yet.** Switch it on again and games start as before. Where Tender cannot check the switch — it
 gets no answer in time, or cannot find out which emulator sources are installed — a dialog titled **Emulator Source
 Unchecked** asks **Tender could not check whether the emulator source is switched on. Start anyway?**: **Start** starts
-the game, **Cancel** starts nothing. While Tender itself is not running, nothing checks the switch, and a game started
-from Steam's library starts through RetroDECK.
+the game, **Cancel** starts nothing. While Tender itself is not running, no game starts from Steam's library at all
+([Starting a game](managing-games.md#launching-games)).
 
 A game page that is open while you switch or move a source shows the change at once: its emulators and its BIOS state
 are read again, and its saves too while save sync is on.
@@ -340,7 +345,7 @@ found for the first time joins the end of the order, switched on.
 sources, but Tender cannot start games through it yet.** for every switched-on source but RetroDECK, whether or not it
 is the one that answers, in a smaller card without a warning sign, since nothing is wrong; a source you switched off
 says it only on its card. Where such a source answers, the platform page and the emulator menu keep saying why there is
-no emulator list.
+no emulator list, and a game it answers does not start: its page, its emulator menu and Play say the same sentence.
 
 **Problems.** Every problem a switched-on source reports also shows as a card on the main panel, named after the source
 — a RetroDECK that is installed but has not been set up yet (**RetroDECK is installed but has not been set up yet. Start

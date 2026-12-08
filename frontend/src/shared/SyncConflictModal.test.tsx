@@ -6,9 +6,9 @@
 // SyncConflictModal.handleResolve's inline `.catch(() => {})` is the
 // documented truly-ignored boundary catch (see the source comment "onResolve
 // owns its own error handling; swallow rejections at the event-handler
-// boundary so React doesn't see an unhandled promise"). Per the
-// CATCH-REJECTION rule in CLAUDE.md, truly-ignored catches with no
-// observable side effect can stay assertion-free. We still cover both legs
+// boundary so React doesn't see an unhandled promise"). A truly-ignored
+// catch has no observable side effect, so there is no post-catch state to
+// assert and it stays assertion-free. We still cover both legs
 // (onResolve resolves vs. rejects) to keep the call site exercised.
 
 import { describe, it, expect, beforeEach, vi } from "vitest";
@@ -162,6 +162,48 @@ describe("SyncConflictModal", () => {
   // ---------------------------------------------------------------------------
   // Layer C — SyncConflictModalHost stateful wrapper.
   // ---------------------------------------------------------------------------
+  describe("SyncConflictModalHost — where the conflict is resolved", () => {
+    it("hands handleConflicts' place on to each conflict's dialog", async () => {
+      vi.mocked(backend.resolveSyncConflict).mockResolvedValue({ success: true });
+      const conflict = makeConflict();
+      detach(handleConflicts([conflict], { beforeStart: true }));
+      const { container } = render(lastShownElement());
+
+      await act(async () => {
+        fireEvent.click(buttonByText(container, "Keep Local"));
+      });
+      await flushAsync();
+
+      expect(backend.resolveSyncConflict).toHaveBeenCalledWith(
+        conflict.rom_id,
+        conflict.filename,
+        conflict.server_save_id,
+        "keep_local",
+        true,
+      );
+    });
+
+    it("tells the backend a conflict resolved from the launch check is resolved before the start", async () => {
+      vi.mocked(backend.resolveSyncConflict).mockResolvedValue({ success: true });
+      const conflict = makeConflict();
+      detach(showSyncConflictModal(conflict, { beforeStart: true }));
+      const { container } = render(lastShownElement());
+
+      await act(async () => {
+        fireEvent.click(buttonByText(container, "Use Server"));
+      });
+      await flushAsync();
+
+      expect(backend.resolveSyncConflict).toHaveBeenCalledWith(
+        conflict.rom_id,
+        conflict.filename,
+        conflict.server_save_id,
+        "use_server",
+        true,
+      );
+    });
+  });
+
   describe("SyncConflictModalHost — handleResolve success branch", () => {
     it("Keep Local: success → resolves promise with 'keep_local'", async () => {
       vi.mocked(backend.resolveSyncConflict).mockResolvedValue({ success: true });
@@ -179,6 +221,7 @@ describe("SyncConflictModal", () => {
         conflict.filename,
         conflict.server_save_id,
         "keep_local",
+        false,
       );
       await expect(promise).resolves.toBe("keep_local");
     });
@@ -199,9 +242,39 @@ describe("SyncConflictModal", () => {
         conflict.filename,
         conflict.server_save_id,
         "use_server",
+        false,
       );
       await expect(promise).resolves.toBe("use_server");
     });
+  });
+
+  describe("SyncConflictModalHost — the throbber on the pressed button", () => {
+    it.each(["Keep Local", "Use Server"])(
+      "stands on %s while it resolves, on no other button, and leaves with a refusal",
+      async (pressed) => {
+        let answer: (v: { success: boolean; message?: string }) => void = () => {};
+        vi.mocked(backend.resolveSyncConflict).mockReturnValue(
+          new Promise((resolve) => {
+            answer = resolve;
+          }),
+        );
+        detach(showSyncConflictModal(makeConflict()));
+        const { container } = render(lastShownElement());
+        expect(container.querySelector('[data-testid="spinner"]')).toBeNull();
+
+        await act(async () => {
+          fireEvent.click(buttonByText(container, pressed));
+        });
+        expect(container.querySelectorAll('[data-testid="spinner"]')).toHaveLength(1);
+        expect(buttonByText(container, pressed).querySelector('[data-testid="spinner"]')).not.toBeNull();
+
+        await act(async () => {
+          answer({ success: false, message: "RomM refused" });
+        });
+        await flushAsync();
+        expect(container.querySelector('[data-testid="spinner"]')).toBeNull();
+      },
+    );
   });
 
   describe("SyncConflictModalHost — success confirmation toast", () => {
@@ -217,7 +290,7 @@ describe("SyncConflictModal", () => {
 
       expect(vi.mocked(toaster.toast)).toHaveBeenCalledWith({
         title: "Tender",
-        body: "Conflict resolved — kept your local save (uploaded to server).",
+        body: "Conflict resolved — kept your local save.",
       });
     });
 

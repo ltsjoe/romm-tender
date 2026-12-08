@@ -15,10 +15,10 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 if TYPE_CHECKING:
     import asyncio
-    from collections.abc import Awaitable, Callable, Sequence
+    from collections.abc import Awaitable, Callable, Mapping, Sequence
     from contextlib import AbstractAsyncContextManager
 
-    from domain.game_instance import GameInstance
+    from domain.controller_focus import FocusedWindow, RunningSteam, XDisplay
     from domain.sync_action import SyncAction
     from domain.update_output import JournalEntry
 
@@ -179,11 +179,12 @@ class RendererGcFn(Protocol):
 
 
 class ListedRunningApp(Protocol):
-    """One app Steam lists that holds a wait: its name, and whether its display status was read.
+    """One app Steam lists that holds a wait: its name, its app id, and whether its display status was read.
 
     ``status_read`` is false for an app that counts only because its status
     could not be read, which is never the same as one whose status was read
-    and holds the wait.
+    and holds the wait. ``app_id`` is the id Steam lists the app under, and
+    ``None`` where Steam's entry carried none.
     """
 
     @property
@@ -191,6 +192,9 @@ class ListedRunningApp(Protocol):
 
     @property
     def status_read(self) -> bool: ...
+
+    @property
+    def app_id(self) -> int | None: ...
 
 
 class SteamInterfaceReader(Protocol):
@@ -247,30 +251,27 @@ class JournalEntriesFn(Protocol):
 
 
 class GameProcessControl(Protocol):
-    """Discovery and signalled termination of a flatpak app's host processes.
+    """Discovery and signalled termination of the processes a Steam shortcut started.
 
-    The seam the stop-game ladder acts through: locate the live instances a
-    flatpak app is running, ask one process to exit, ask whether it has, and
-    force it when it has not. POSIX signal numbers and ``/proc`` stay behind this
-    Protocol — a service reasons in instances, ``request_stop`` / ``force_kill``
-    / ``is_alive``, never in ``SIGTERM`` / ``SIGKILL`` — so the escalation policy
+    The seam the stop-game ladder acts through: locate the processes running
+    one shortcut, ask one process to exit, ask whether it has, and force it
+    when it has not. POSIX signal numbers and ``/proc`` stay behind this
+    Protocol — a service reasons in pids, ``request_stop`` / ``force_kill`` /
+    ``is_alive``, never in ``SIGTERM`` / ``SIGKILL`` — so the escalation policy
     stays expressible without raw syscalls in ``services/``.
     """
 
-    def find_game_instances(self, flatpak_app_id: str) -> list[GameInstance]:
-        """Return one entry per live instance of *flatpak_app_id*.
+    def find_game_processes(self, app_id: int) -> list[int]:
+        """Return the processes Steam started for shortcut *app_id*, deepest first.
 
-        An app can be running several instances at once (a second game, ES-DE
-        opened on its own), each an independent process tree — so they are
-        reported separately rather than pooled, and the caller signals only the
-        tree it has identified. Within an instance the pids are ordered
-        **deepest-first**, so the emulator is reached before the shell wrappers
-        that would otherwise tear it down mid-write, and sandbox scaffolding is
-        excluded: every reported pid is a legitimate signal target. Each instance
-        also carries the command-line tokens of those pids, which is what
-        identifies the game it is running. An empty list means the app is not
-        running (or its process table is unreadable, which is indistinguishable
-        from here; both mean "nothing to stop").
+        Only that shortcut's own process tree: another game running at the
+        same time, in the same emulator or another, is a tree of its own and
+        never reported here. The emulator is reached before the shell wrappers
+        that would otherwise tear it down mid-write, and the sandbox's own
+        processes are excluded: every reported pid is a legitimate signal
+        target. An empty list means the shortcut is not running (or the process
+        table is unreadable, which is indistinguishable from here; both mean
+        "nothing to stop").
         """
         ...
 
@@ -303,11 +304,67 @@ class GameProcessControl(Protocol):
         ...
 
 
+class SteamLaunchReader(Protocol):
+    """Which Steam launch a process runs under.
+
+    ``launched_app_id`` walks from *pid* up its parents to the ``reaper`` Steam
+    started a launch under, and answers that launch's app id — any game's, not
+    only a shortcut's — or ``None`` where the process runs under none.
+    """
+
+    def launched_app_id(self, pid: int) -> int | None: ...
+
+
+class RunningSteamReader(Protocol):
+    """One reading of the Steam this user runs; ``None`` where none runs or it could not be read."""
+
+    def read(self) -> RunningSteam | None: ...
+
+
+class FocusedWindowReader(Protocol):
+    """One connection to the desktop session's X server, as the focus watcher uses it.
+
+    ``connect`` opens it — closing any connection open before — and answers
+    ``None``, or why it could not. ``fileno`` is the socket that becomes
+    readable when the server has sent something, -1 while not connected.
+    ``take_focus_changes`` reads what the server sent and answers whether the
+    focused window changed since the last call; ``focused_window`` answers the
+    focused window, ``None`` where none is focused or it is gone. ``lost`` is
+    whether the connection has failed. Every method answers rather than
+    raises, and every one but ``fileno`` may block on the server, so a service
+    calls them off the loop.
+    """
+
+    def connect(self, display: XDisplay) -> str | None: ...
+
+    def fileno(self) -> int: ...
+
+    def take_focus_changes(self) -> bool: ...
+
+    def focused_window(self) -> FocusedWindow | None: ...
+
+    def lost(self) -> bool: ...
+
+    def close(self) -> None: ...
+
+
+class SteamUrlControl(Protocol):
+    """Hands Steam a ``steam://`` URL to execute; answers whether it went out.
+
+    ``False`` where it could not — nothing attached to Steam yet, the
+    connection lost — and never raises.
+    """
+
+    async def execute_steam_url(self, url: str, /) -> bool: ...
+
+
 class PendingSyncReader(Protocol):
     """Read seam for the LibraryService pending-sync map.
 
-    SteamGridService consults the pending-sync map when resolving SGDB
-    IDs for ROMs that are mid-sync (not yet in the registry). Exposing
+    SteamGridService (a ROM's SGDB id, where its row holds none) and
+    ArtworkService (the cover path the sync staged, the first place its
+    cover lookup asks) consult the pending-sync map for ROMs that are
+    mid-sync. Exposing
     this as a Protocol avoids a service-to-service concrete import and
     keeps the typed seam narrow to "give me the current mapping".
     """
@@ -343,10 +400,11 @@ class PruneRunClaim(Protocol):
 class ConflictRules(Protocol):
     """The conflict rules a use case checks at its entry, in their pinned order.
 
-    ``hold(label, update=…, folder=…, migration=…, sync=…, prune=…)`` raises the
-    ``Refused`` of the first named rule that holds, so the block does not run;
-    with ``prune`` the block runs under an operation named *label*. *label* is
-    the endpoint's name. ``hold_until_done`` holds an operation named *label*
+    ``hold(label, update=…, folder=…, migration=…, sync=…, prune=…,
+    refusal_details=…)`` raises the ``Refused`` of the first named rule that
+    holds, carrying the caller's ``refusal_details``, so the block does not run;
+    with ``prune`` the block runs under an operation named *label*. *label* is the
+    endpoint's name. ``hold_until_done`` holds an operation named *label*
     for detached work until *task* ends, and does not hold *task* itself; it
     checks no rule, so it is called inside the ``hold(..., prune=True)`` block
     that started *task*.
@@ -373,6 +431,7 @@ class ConflictRules(Protocol):
         migration: bool = False,
         sync: bool = False,
         prune: bool = False,
+        refusal_details: Mapping[str, Any] | None = None,
     ) -> AbstractAsyncContextManager[None]: ...
 
     def hold_start(

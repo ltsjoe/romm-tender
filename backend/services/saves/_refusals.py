@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 from domain.save_answer import save_finding_details, save_shape_message
 from lib.errors import NamedRefused
+from services.saves._messages import ROM_GONE_FROM_ROMM
 
 if TYPE_CHECKING:
     from domain.save_answer import SaveAnswer
@@ -20,9 +21,10 @@ if TYPE_CHECKING:
 class SaveShapeUnsupported(NamedRefused):
     """The emulator's save is not a per-game file set this program can carry.
 
-    Every save write outside the sync (slot switch, rollback, slot-choice
-    migration) raises it for a missing saves root too, with that answer's own
-    message; a sync refuses that one with ``saves_root_missing`` instead.
+    Every save write outside the sync (slot switch, rollback) raises it for a
+    missing saves root too, with that answer's own message; a sync, and the
+    slot choice that would set one up, refuse that one with
+    ``saves_root_missing`` instead.
     """
 
     reason = "save_shape_unsupported"
@@ -37,3 +39,25 @@ class SavefilesInContentDir(NamedRefused):
     """The emulator writes this game's save beside the game's content, where the sync does not reach."""
 
     reason = "savefiles_in_content_dir"
+
+
+class GameRunning(NamedRefused):
+    """The game is running, so nothing may change its saves until it is quit."""
+
+    reason = "game_running"
+
+
+def game_running(name: str, **details: Any) -> GameRunning:
+    """The refusal of a press that would change the saves of *name*, which is running."""
+    return GameRunning(f"{name} is running. Quit it first.", **details)
+
+
+class GoneFromRomm(NamedRefused):
+    """RomM no longer has the game, so its saves cannot be synced."""
+
+    reason = "gone_from_romm"
+
+
+def gone_from_romm() -> GoneFromRomm:
+    """The refusal of a sync of a game RomM no longer has; it moved nothing."""
+    return GoneFromRomm(ROM_GONE_FROM_ROMM, synced=0)

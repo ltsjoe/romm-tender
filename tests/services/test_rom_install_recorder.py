@@ -1,4 +1,4 @@
-"""RomInstallRecorder — the launchable verdict, the row, and the size write-back.
+"""RomInstallRecorder — the row, the path a launch verdict is asked with, and the size it records.
 
 The recorder is the one path both a completed download and an adoption reach an
 install through, so these cases hold for both.
@@ -7,12 +7,11 @@ install through, so these cases hold for both.
 import logging
 
 import pytest
-from fakes.fake_active_core_resolver import FakeActiveCoreResolver
-from fakes.fake_disc_resolver import FakeDiscResolver
 from fakes.fake_unit_of_work import FakeUnitOfWork, FakeUnitOfWorkFactory
 from fakes.system_time import FakeClock
 
 from domain.rom import Rom
+from domain.rom_install import InstallOrigin
 from services.rom_install_recorder import RomInstallRecorder, RomInstallRecorderConfig
 
 
@@ -35,20 +34,10 @@ class _Harness:
 
     def __init__(self) -> None:
         self._uow = FakeUnitOfWork()
-        # Empty by default ("ES-DE could not answer"), which the launch-target
-        # check treats as launchable; a test that exercises the check seeds a
-        # real per-system accept-list here.
-        self._system_extensions: dict[str, frozenset[str]] = {}
         self._install_recorder = RomInstallRecorder(
             config=RomInstallRecorderConfig(
-                logger=logging.getLogger("test_rom_install_recorder"),
                 clock=FakeClock(),
                 uow_factory=FakeUnitOfWorkFactory(self._uow),
-                system_extensions=lambda system_name, reading=None: self._system_extensions.get(
-                    system_name, frozenset()
-                ),
-                active_core=FakeActiveCoreResolver(default=(None, None)),
-                disc_resolver=FakeDiscResolver(),
             ),
         )
 
@@ -58,15 +47,11 @@ def harness():
     return _Harness()
 
 
-class TestRecordInstallLaunchTarget:
-    """The launch-target verdict recorded at install time (#1652).
+class TestEveryInstallIsRecordedAndBaked:
+    """Whether a file starts is asked when the game's page reads it, never here (#2195 D26, D28).
 
-    The accept-lists seeded here are ES-DE's real per-system ``<extension>``
-    sets, so a passing case is not a tautology over a made-up list.
+    So every install is recorded with its files, whatever its format.
     """
-
-    _PS3 = frozenset({".desktop", ".iso", ".ps3", ".ps3dir"})
-    _DREAMCAST = frozenset({".cdi", ".chd", ".cue", ".dat", ".elf", ".gdi", ".iso", ".lst", ".m3u", ".7z", ".zip"})
 
     def _record(self, harness, *, file_path, rom_dir, system, cleanup=lambda: None):
         _seed_rom(harness._uow, 42)
@@ -76,14 +61,11 @@ class TestRecordInstallLaunchTarget:
             file_path=file_path,
             rom_dir=rom_dir,
             system=system,
+            origin=InstallOrigin.DOWNLOADED,
             cleanup=cleanup,
         )
 
-    def test_ps3_pkg_records_an_unlaunchable_install_and_keeps_the_files(self, harness):
-        # The reported case (#1582). The row is written, the install is NOT
-        # refused, and cleanup is NEVER called — the package stays on disk so the
-        # user can install it by hand in RPCS3.
-        harness._system_extensions = {"ps3": self._PS3}
+    def test_a_ps3_pkg_is_recorded_with_its_files(self, harness):
         cleanup_calls = []
 
         file_path, error = self._record(
@@ -99,194 +81,86 @@ class TestRecordInstallLaunchTarget:
         assert cleanup_calls == []
         install = harness._uow.rom_installs.get(42)
         assert install is not None
-        assert install.launchable is False
-        assert install.file_path == "/roms/ps3/Puppeteer/Puppeteer.pkg"
         assert install.rom_dir == "/roms/ps3/Puppeteer"
 
-    def test_dreamcast_track_bin_records_an_unlaunchable_install(self, harness):
-        # A multi-file GDI rip with no .cue: the fallback picks the largest track
-        # file, and dreamcast's accept-list carries no .bin.
-        harness._system_extensions = {"dreamcast": self._DREAMCAST}
-
-        _, error = self._record(
-            harness, file_path="/roms/dc/Game/track03.bin", rom_dir="/roms/dc/Game", system="dreamcast"
-        )
-
-        assert error is None
-        install = harness._uow.rom_installs.get(42)
-        assert install is not None
-        assert install.launchable is False
-
-    def test_ps3_folder_boot_dump_stays_launchable(self, harness):
-        # The carve-out that protects every working PS3 dump: file_path records
-        # the nested EBOOT (a .bin, absent from ps3's list) but the bake target
-        # is the game directory, which ES-DE spells .ps3dir (ADR-0019).
-        harness._system_extensions = {"ps3": self._PS3}
-
-        _, error = self._record(
-            harness,
-            file_path="/roms/ps3/MyGame/PS3_GAME/USRDIR/EBOOT.BIN",
-            rom_dir="/roms/ps3/MyGame",
-            system="ps3",
-        )
-
-        assert error is None
-        install = harness._uow.rom_installs.get(42)
-        assert install is not None
-        assert install.launchable is True
-
-    def test_ps3_folder_boot_dump_still_bakes_the_game_directory_end_to_end(self, harness):
-        # The one shape that can silently break a working install, walked end to
-        # end: record the install through the real check, then resolve the
-        # persisted row through the REAL DiscLaunchResolver the bake sites use.
-        # A False verdict anywhere in that chain collapses the bake path to ""
-        # and the PS3 dump loses the launch command it has today. No installed
-        # ROM in a typical library has this shape, so only this fixture pins it.
+    def test_a_ps3_game_kept_as_a_folder_is_asked_about_its_recorded_launch_file_end_to_end(self, harness):
+        # The folder the emulator gets is the resolver's answer, never this seam's (#2221 D3).
         from services.disc_launch_resolver import DiscLaunchResolver, DiscLaunchResolverConfig
 
-        harness._system_extensions = {"ps3": self._PS3}
-        rom_dir = "/roms/ps3/MyGame"
+        rom_dir = "/roms/ps3/MyGame.ps3"
         eboot = f"{rom_dir}/PS3_GAME/USRDIR/EBOOT.BIN"
 
         self._record(harness, file_path=eboot, rom_dir=rom_dir, system="ps3")
 
         install = harness._uow.rom_installs.get(42)
         assert install is not None
-        assert install.launchable is True
         resolver = DiscLaunchResolver(
             config=DiscLaunchResolverConfig(
                 list_files=lambda directory: [eboot] if directory == rom_dir else [],
-                system_extensions=lambda system_name, reading=None: harness._system_extensions.get(
-                    system_name, frozenset()
-                ),
+                system_extensions=lambda system_name, reading=None: frozenset({".iso", ".ps3", ".ps3dir"}),
                 logger=logging.getLogger("test_rom_install_recorder"),
             ),
         )
-        assert resolver.resolve_for_install(install, None) == rom_dir
+        assert resolver.resolve_for_install(install, None) == eboot
 
-    def test_desktop_entry_stays_launchable(self, harness):
-        harness._system_extensions = {"ps3": self._PS3}
 
-        _, error = self._record(harness, file_path="/roms/ps3/Game.desktop", rom_dir=None, system="ps3")
+class TestTheSizeAnInstallRecords:
+    """An install records the size of the files it fetched (#2732 D1)."""
 
-        assert error is None
+    @staticmethod
+    def _record(harness, rom_detail):
+        _seed_rom(harness._uow, 42)
+        harness._install_recorder.do_record_install(
+            rom_id=42,
+            rom_detail={"platform_slug": "gc", **rom_detail},
+            file_path="/roms/gc/Game.rvz/Game.rvz",
+            rom_dir="/roms/gc/Game.rvz",
+            system="gc",
+            origin=InstallOrigin.DOWNLOADED,
+            cleanup=lambda: None,
+        )
+        return harness._uow.rom_installs.get(42), harness._uow.roms.get(42)
+
+    def test_a_download_that_left_a_soundtrack_out_records_the_game_s_files(self, harness):
+        install, _rom = self._record(
+            harness,
+            {
+                "fs_size_bytes": 1080,
+                "files": [
+                    {"id": 1, "file_name": "Game.rvz", "file_size_bytes": 1000, "category": "game"},
+                    {"id": 2, "file_name": "01.flac", "file_size_bytes": 80, "category": "soundtrack"},
+                ],
+            },
+        )
+
+        assert install.fetched_size_bytes == 1000
+
+    def test_a_download_of_the_whole_game_records_romm_s_size(self, harness):
+        install, _rom = self._record(harness, {"fs_size_bytes": 4096, "files": [{"id": 1, "file_name": "Game.iso"}]})
+
+        assert install.fetched_size_bytes == 4096
+
+    def test_a_size_romm_does_not_state_records_none(self, harness):
+        install, _rom = self._record(harness, {"fs_size_bytes": 0})
+
+        assert install.fetched_size_bytes is None
+
+
+class TestTheOriginAnInstallRecords:
+    @pytest.mark.parametrize("origin", list(InstallOrigin))
+    def test_the_row_carries_the_origin_its_caller_names_under_no_tender_folder(self, harness, origin):
+        _seed_rom(harness._uow, 42)
+
+        harness._install_recorder.do_record_install(
+            rom_id=42,
+            rom_detail={"platform_slug": "snes"},
+            file_path="/roms/snes/Game.sfc",
+            rom_dir=None,
+            system="snes",
+            origin=origin,
+            cleanup=lambda: None,
+        )
+
         install = harness._uow.rom_installs.get(42)
         assert install is not None
-        assert install.launchable is True
-
-    def test_unknown_system_stays_launchable(self, harness):
-        # ES-DE could not answer (empty accept-list). A missing answer must never
-        # turn a working install into an unlaunchable one.
-        harness._system_extensions = {}
-
-        _, error = self._record(
-            harness, file_path="/roms/ps3/Puppeteer/Puppeteer.pkg", rom_dir="/roms/ps3/Puppeteer", system="ps3"
-        )
-
-        assert error is None
-        install = harness._uow.rom_installs.get(42)
-        assert install is not None
-        assert install.launchable is True
-
-    def test_unlaunchable_install_is_logged(self, harness, caplog):
-        harness._system_extensions = {"ps3": self._PS3}
-
-        with caplog.at_level(logging.WARNING):
-            self._record(
-                harness, file_path="/roms/ps3/Puppeteer/Puppeteer.pkg", rom_dir="/roms/ps3/Puppeteer", system="ps3"
-            )
-
-        assert any("No launch target for rom_id=42" in r.message for r in caplog.records)
-
-    def test_launchable_install_logs_nothing(self, harness, caplog):
-        harness._system_extensions = {"ps3": self._PS3}
-
-        with caplog.at_level(logging.WARNING):
-            self._record(harness, file_path="/roms/ps3/Game.iso", rom_dir=None, system="ps3")
-
-        assert not any("No launch target" in r.message for r in caplog.records)
-
-
-class TestRecordInstallFsSizeWriteBack:
-    """A completed install tops up ``roms.fs_size_bytes`` from the ROM detail (#1395).
-
-    The between-syncs freshness write-back: guarded on truthiness so a
-    missing/zero server size never clobbers a good persisted value.
-    """
-
-    def test_successful_install_stamps_server_size(self, harness):
-        uow = harness._uow
-        _seed_rom(uow, 42)
-
-        file_path, error = harness._install_recorder.do_record_install(
-            rom_id=42,
-            rom_detail={"platform_slug": "n64", "fs_size_bytes": 3_145_728},
-            file_path="/roms/n64/game_42.z64",
-            rom_dir=None,
-            system="n64",
-            cleanup=lambda: None,
-        )
-
-        assert error is None
-        assert file_path == "/roms/n64/game_42.z64"
-        rom = uow.roms.get(42)
-        assert rom is not None
-        assert rom.fs_size_bytes == 3_145_728
-        # The install itself still persisted in the same UoW.
-        assert uow.rom_installs.get(42) is not None
-
-    def test_missing_fs_size_bytes_does_not_overwrite(self, harness):
-        # The guard protects a good persisted value when the detail omits the size.
-        uow = harness._uow
-        seeded = Rom.synced(
-            rom_id=42,
-            platform_slug="n64",
-            name="Game 42",
-            fs_name="game_42.z64",
-            shortcut_app_id=1042,
-            synced_at="2026-01-01T00:00:00+00:00",
-            fs_size_bytes=999_000,
-        )
-        uow.roms.save(seeded)
-
-        _, error = harness._install_recorder.do_record_install(
-            rom_id=42,
-            rom_detail={"platform_slug": "n64"},  # no fs_size_bytes key
-            file_path="/roms/n64/game_42.z64",
-            rom_dir=None,
-            system="n64",
-            cleanup=lambda: None,
-        )
-
-        assert error is None
-        rom = uow.roms.get(42)
-        assert rom is not None
-        assert rom.fs_size_bytes == 999_000
-
-    def test_zero_fs_size_bytes_does_not_overwrite(self, harness):
-        # A zero size is falsy — the guard skips the write, preserving the value.
-        uow = harness._uow
-        seeded = Rom.synced(
-            rom_id=42,
-            platform_slug="n64",
-            name="Game 42",
-            fs_name="game_42.z64",
-            shortcut_app_id=1042,
-            synced_at="2026-01-01T00:00:00+00:00",
-            fs_size_bytes=999_000,
-        )
-        uow.roms.save(seeded)
-
-        _, error = harness._install_recorder.do_record_install(
-            rom_id=42,
-            rom_detail={"platform_slug": "n64", "fs_size_bytes": 0},
-            file_path="/roms/n64/game_42.z64",
-            rom_dir=None,
-            system="n64",
-            cleanup=lambda: None,
-        )
-
-        assert error is None
-        rom = uow.roms.get(42)
-        assert rom is not None
-        assert rom.fs_size_bytes == 999_000
+        assert (install.origin, install.folder) == (origin, None)

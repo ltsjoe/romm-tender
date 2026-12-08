@@ -8,9 +8,11 @@ as parameters.
 from __future__ import annotations
 
 import os
+from dataclasses import dataclass
 from typing import Any
 
 from domain.disc_formats import TRACK_DESCRIPTORS
+from domain.game_files import game_files
 
 # The suffix a single-file download — a ROM's or a firmware file's — is written
 # under until it is whole, and the one a download RomM serves as a ZIP is written
@@ -18,33 +20,44 @@ from domain.disc_formats import TRACK_DESCRIPTORS
 TMP_EXT = ".tmp"
 ZIP_TMP_EXT = ".zip.tmp"
 
+_SHAPE_FLAGS = ("has_simple_single_file", "has_nested_single_file", "has_multiple_files")
+
 
 def is_multi_file_download(rom_detail: dict[str, Any]) -> bool:
-    """Decide whether RomM will serve this ROM as a ZIP that must be extracted.
+    """Whether RomM serves this ROM's download as a ZIP that must be extracted.
 
-    This is the single multi-vs-single gate for the download path. It must
-    mirror RomM's own download gate rather than RomM's ``has_multiple_files``
-    flag, because the two are computed from different file counts:
-
-    - RomM sets ``has_multiple_files = len(top_level_files) > 1`` — it counts
-      only files at the ROM root.
-    - RomM's download/content endpoint zips whenever ``len(rom.files) != 1`` —
-      it counts *all* files, including ones in subfolders.
-
-    A canonical Switch game is a folder with the base file at the root plus
-    ``update/`` and ``dlc/`` in subfolders: exactly one top-level file, so
-    ``has_multiple_files`` is ``False`` and ``has_nested_single_file`` is
-    ``True``, yet ``len(files) > 1`` so RomM streams a ZIP. Keying on the flag
-    alone takes the single-file path and writes the ZIP bytes verbatim into one
-    file the emulator cannot read.
-
-    Returning ``len(files) > 1 OR has_multiple_files`` keys on the total file
-    count (matching the zip decision) while keeping the flag as a defensive
-    fallback for payloads that omit ``files``. Genuine nested-single ROMs have
-    ``len(files) == 1`` and correctly stay on the single-file path.
+    RomM's content endpoint zips whenever it serves more than one file, counting
+    every file it serves, nested ones included, and serves a single file as
+    itself (``get_rom_content``, RomM 5.4.1). A download asks for the files
+    ``game_files`` fetches, so those are the ones counted wherever the payload
+    lists its files. ``has_multiple_files`` stands in only for a payload that
+    lists none: two files directly in the game's folder are not both fetched
+    where RomM's own read of a file files it under another category, as it does
+    a Switch update or DLC lying beside the base game.
     """
-    files = rom_detail.get("files") or []
-    return len(files) > 1 or bool(rom_detail.get("has_multiple_files", False))
+    if rom_detail.get("files"):
+        return len(game_files(rom_detail).fetched) > 1
+    return bool(rom_detail.get("has_multiple_files", False))
+
+
+def lands_as_folder(rom_detail: dict[str, Any]) -> bool:
+    """Whether a download of this ROM lies in a folder of its own rather than directly in its system's folder.
+
+    The shape RomM holds the game in decides, never the number of files fetched
+    (#2223 D31): only a game RomM states is one file (``has_simple_single_file``)
+    lies flat. RomM sets none of its three shape flags for a folder with no
+    file directly in it, such as a Wii U dump (``code/``, ``content/``,
+    ``meta/``) or a PS3 dump with no file at its root, and that is a folder
+    too. A payload that does not state all three flags is a folder where it
+    lists more than one file.
+    """
+    if rom_detail.get("has_simple_single_file"):
+        return False
+    if rom_detail.get("has_multiple_files") or rom_detail.get("has_nested_single_file"):
+        return True
+    if all(flag in rom_detail for flag in _SHAPE_FLAGS):
+        return True
+    return len(rom_detail.get("files") or []) > 1
 
 
 def needs_m3u(disc_files: list[str], m3u_supported: bool) -> bool:
@@ -182,33 +195,18 @@ def detect_launch_file(files: list[tuple[str, int]], m3u_supported: bool) -> str
     return max(files, key=lambda t: t[1])[0]
 
 
-# Folder-boot systems launch the game *directory*, not the nested launch file
-# ``detect_launch_file`` picks. Each marker is the trailing component run that
-# identifies such a layout; it is matched case-sensitively (the on-disk layout
-# is standardised uppercase) and stripped to yield the game root. A future
-# folder-boot system is a data-only addition here.
+# Each marker is the trailing component run that identifies a PS3 game kept as
+# a folder; it is matched case-sensitively (the on-disk layout is standardised
+# uppercase) and stripped to yield the game root. No start and no question about
+# one reads it: docs/architecture/core-emulator-selection.md, "Folder-boot launch target".
 FOLDER_BOOT_MARKERS: tuple[tuple[str, ...], ...] = (("PS3_GAME", "USRDIR", "EBOOT.BIN"),)
 
 
 def folder_boot_root(launch_path: str, rom_dir: str | None) -> str | None:
-    """Return the game-root directory to bake for a folder-boot ROM, or ``None``.
+    """``None`` unless *rom_dir* is set and the root lies inside or at it.
 
-    Some emulators boot a game **directory** rather than the nested launch file
-    ``detect_launch_file`` selects: RPCS3 rejects ``…/PS3_GAME/USRDIR/EBOOT.BIN``
-    and wants the folder that contains ``PS3_GAME``. When *launch_path*'s trailing
-    components match a folder-boot marker (:data:`FOLDER_BOOT_MARKERS`), those
-    components are stripped and the remaining game root is returned. This also
-    collapses a one-level-deeper extract
-    (``rom_dir/<Game>/PS3_GAME/USRDIR/EBOOT.BIN`` → ``rom_dir/<Game>``).
-
-    The root is returned only when *rom_dir* is set — a single-file ROM owns no
-    folder and is never a folder-boot game — **and** the derived root is
-    inside-or-equal *rom_dir*, so a bare ``<roms>/<system>/PS3_GAME/USRDIR/EBOOT.BIN``
-    sitting directly in the shared system directory never bakes that shared
-    directory as the launch target. Returns ``None`` when no marker matches or the
-    containment guard fails; the caller then keeps the launch file unchanged.
-
-    Pure path algebra, stdlib only.
+    A bare ``<roms>/<system>/PS3_GAME/USRDIR/EBOOT.BIN`` in the shared system
+    directory never makes that directory a game root.
     """
     if rom_dir is None:
         return None
@@ -223,40 +221,77 @@ def folder_boot_root(launch_path: str, rom_dir: str | None) -> str | None:
     return None
 
 
-def is_launchable_target(file_path: str, rom_dir: str | None, supported_extensions: frozenset[str]) -> bool:
-    """Whether the system can actually launch *file_path* — the download's recorded launch file.
+# ES-DE scans a folder named with an extension its system accepts as one game,
+# and ps3's accept-list carries ``.ps3`` for a game kept as a folder (#2195 D11).
+PS3_FOLDER_SUFFIX = ".ps3"
 
-    :func:`detect_launch_file` ends in "largest file by size", so when no
-    format-specific rule matches, whatever happens to be biggest becomes the
-    launch target. A PS3 title distributed as ``.pkg`` + ``.rap`` has no
-    ``EBOOT.BIN`` at all: the PKG is an installer, the game is still sealed
-    inside it, and baking it produces a shortcut the emulator cannot act on.
-    This is the check that catches that before the launch command is written.
 
-    *supported_extensions* is the target system's live accept-list (ES-DE's
-    per-system ``<extension>`` set, lowercased and dot-prefixed). Two cases pass
-    without consulting it:
+def ps3_folder_rename(rom_dir: str | None, launch_path: str, accepted: frozenset[str]) -> tuple[str, str] | None:
+    """Return ``(new_rom_dir, new_launch_path)`` naming a folder-boot install's folder as ES-DE scans it, or ``None``.
 
-    - **An empty accept-list** — the source could not answer (unknown system, no
-      ES-DE installation). Default-safe: a missing answer must never turn a
-      working install into an unlaunchable one, so it accepts.
-    - **A folder-boot layout** (:data:`FOLDER_BOOT_MARKERS`) — the baked target
-      is the game *directory*, not the nested ``EBOOT.BIN`` that
-      ``file_path`` records (ES-DE spells the directory case ``.ps3dir``). The
-      marker match is positive evidence that Tender recognised the layout,
-      so no extension is examined.
+    Applies to a folder-boot layout (:func:`folder_boot_root` answers for
+    *launch_path* inside *rom_dir*) whose folder is not named for ES-DE yet:
+    one whose extension is on ps3's accept-list *accepted*, compared exactly
+    as ES-DE compares it, or is :data:`PS3_FOLDER_SUFFIX`, is left as it is.
+    The launch path follows the folder. ``None`` for anything else, so asking
+    twice renames once.
 
-    Everything else is decided by the recorded launch file's extension. A
-    ``.pkg`` is absent from ps3's accept-list; a bare track ``.bin`` is absent
-    from dreamcast's — both are caught here.
-
-    Pure path algebra plus a set membership, stdlib only.
+    Pure path algebra — the caller moves the folder.
     """
-    if not supported_extensions:
-        return True
-    if folder_boot_root(file_path, rom_dir) is not None:
-        return True
-    return os.path.splitext(file_path)[1].lower() in supported_extensions
+    if rom_dir is None or folder_boot_root(launch_path, rom_dir) is None:
+        return None
+    rom_dir = os.path.normpath(rom_dir)
+    extension = os.path.splitext(rom_dir)[1]
+    if extension == PS3_FOLDER_SUFFIX or extension in accepted:
+        return None
+    new_rom_dir = rom_dir + PS3_FOLDER_SUFFIX
+    return (new_rom_dir, os.path.join(new_rom_dir, os.path.relpath(launch_path, rom_dir)))
+
+
+# Where a game folder lifted into its install's place waits while that place is
+# emptied (#2195 D39). A sibling of the install's folder, so each move stays on
+# one filesystem.
+PS3_LIFT_STAGING_SUFFIX = ".tender-lift"
+
+
+@dataclass(frozen=True, slots=True)
+class Ps3FolderLift:
+    """Placing a game folder found one level inside its install's folder as that folder itself.
+
+    ``inner`` is the game folder, ``staging`` the sibling it waits in while the
+    install's folder is emptied, and ``launch_path`` the launch path once it
+    stands in the install's place.
+    """
+
+    inner: str
+    staging: str
+    launch_path: str
+
+
+def ps3_folder_lift(rom_dir: str | None, launch_path: str) -> Ps3FolderLift | None:
+    """Return the lift of a folder-boot install whose game folder lies exactly one level inside *rom_dir*, or ``None``.
+
+    The game folder is :func:`folder_boot_root`'s (#2195 D39). ``None`` for a game folder that is
+    *rom_dir* itself or lies deeper, and for any other layout, so asking twice
+    lifts once. Whether the game folder is the only entry of *rom_dir* — the
+    one case it is lifted in — is the caller's to read.
+
+    Pure path algebra — the caller moves the folders.
+    """
+    if rom_dir is None:
+        return None
+    root = folder_boot_root(launch_path, rom_dir)
+    if root is None:
+        return None
+    rom_dir = os.path.normpath(rom_dir)
+    inner = os.path.normpath(root)
+    if os.path.dirname(inner) != rom_dir:
+        return None
+    return Ps3FolderLift(
+        inner=inner,
+        staging=rom_dir + PS3_LIFT_STAGING_SUFFIX,
+        launch_path=os.path.join(rom_dir, os.path.relpath(launch_path, inner)),
+    )
 
 
 def folder_boot_layout_root(files: list[str]) -> str | None:
@@ -356,9 +391,11 @@ def resolve_local_file_name(rom_detail: dict[str, Any]) -> tuple[str, bool]:
     """Resolve the on-disk filename for a ROM.
 
     For nested-single-file ROMs RomM reports ``fs_name`` as the parent
-    folder, so the actual filename (with extension) lives in
-    ``files[0].file_name``. For all other layouts ``fs_name`` is already
-    the correct filename. When ``fs_name`` is missing the synthetic
+    folder, so the actual filename (with extension) is the fetched file
+    (``game_files``) lying directly in that folder — RomM sorts ``files`` by
+    name, so a dump's inner asset can come first — else the first fetched file
+    where the payload places none there. For all other layouts ``fs_name`` is
+    already the correct filename. When ``fs_name`` is missing the synthetic
     ``rom_<id>`` (or ``rom_unknown`` if ``id`` is also missing) is used.
 
     Returns
@@ -373,10 +410,11 @@ def resolve_local_file_name(rom_detail: dict[str, Any]) -> tuple[str, bool]:
     fs_name = rom_detail.get("fs_name", synthetic_rom_name(rom_detail))
     if not rom_detail.get("has_nested_single_file"):
         return (fs_name, False)
-    files = rom_detail.get("files") or []
-    if not files:
+    fetched = game_files(rom_detail).fetched
+    if not fetched:
         return (fs_name, True)
-    return (files[0].get("file_name") or fs_name, False)
+    at_root = [entry for entry in fetched if entry.rel_path and "/" not in entry.rel_path]
+    return ((at_root or fetched)[0].file_name or fs_name, False)
 
 
 def resolve_extract_dir_name(rom_detail: dict[str, Any]) -> str:
@@ -384,7 +422,7 @@ def resolve_extract_dir_name(rom_detail: dict[str, Any]) -> str:
 
     The extract directory must carry the ROM's own identity, because
     everything downstream inherits it — the launch ``file_path``, the
-    ``rom_dir`` install record, and any folder-boot launch bake. RomM reports
+    ``rom_dir`` install record, and a folder-boot game's launch target. RomM reports
     the extensionless ROM name as ``fs_name_no_ext``; when that is absent the
     extension is stripped from ``fs_name``, and when ``fs_name`` is also
     missing the synthetic ``rom_<id>`` (or ``rom_unknown``) mirrors

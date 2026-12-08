@@ -4,13 +4,10 @@ from __future__ import annotations
 
 from typing import Any
 
-from domain.firmware_platforms import (
-    folder_platforms,
-    library_firmware,
-    listed_slugs,
-    override_moves,
-    refiled_record_platform,
-)
+import pytest
+
+from domain.firmware_platforms import library_firmware
+from domain.platform_listing import UnreadableFirmware
 
 
 def _platform(platform_id: int, slug: str, fs_slug: str | None = None, *firmware: dict[str, Any]) -> dict[str, Any]:
@@ -71,6 +68,49 @@ class TestLibraryFirmware:
 
         assert library_firmware(platforms) == []
 
+    def test_a_platform_id_sent_as_a_string_of_digits_names_its_platform(self):
+        """#2761 D7: an id sent as a numeric string is that number, so a file's ``platform_id`` matches it."""
+        platforms = [{"id": "1", "slug": "psx", "fs_slug": "ps", "firmware": [_file(10, "scph5501.bin", 1)]}]
+
+        assert [(row["file_name"], row["platform_folder"]) for row in library_firmware(platforms)] == [
+            ("scph5501.bin", "ps")
+        ]
+
+    def test_a_file_whose_platform_id_is_a_string_of_digits_belongs_to_that_platform(self):
+        """#2761 D7: one set of checks reads the file's ``platform_id`` as it reads the platform's ``id``."""
+        platforms = [
+            {
+                "id": 1,
+                "slug": "psx",
+                "fs_slug": "ps",
+                "firmware": [{**_file(10, "scph5501.bin", 1), "platform_id": "1"}],
+            }
+        ]
+
+        assert [(row["file_name"], row["platform_folder"]) for row in library_firmware(platforms)] == [
+            ("scph5501.bin", "ps")
+        ]
+
+    def test_a_platform_whose_id_is_no_whole_number_owns_no_file(self):
+        """#2761 D7: a boolean id is no id, so the file whose ``platform_id`` is 1 has no platform."""
+        platforms = [{"id": True, "slug": "psx", "fs_slug": "ps", "firmware": [_file(10, "scph5501.bin", 1)]}]
+
+        assert library_firmware(platforms) == []
+
+    def test_a_platform_whose_firmware_is_no_list_fails_the_read_rather_than_needing_none(self):
+        """An empty answer reads as "needs none"; the raise lets the caller keep its cache or say unknown (#1693)."""
+        platforms = [
+            _platform(1, "psx", None, _file(10, "scph5501.bin", 1)),
+            {"id": 2, "slug": "gba", "firmware": {"id": 7}},
+        ]
+
+        with pytest.raises(UnreadableFirmware, match=r"^platform 2 lists firmware that is no list$"):
+            library_firmware(platforms)
+
+    def test_a_platform_whose_slug_is_only_whitespace_owns_no_file(self):
+        """#2761 D7: a slug that is only whitespace is no slug."""
+        assert library_firmware([_platform(1, "  ", "ps", _file(10, "scph5501.bin", 1))]) == []
+
     def test_the_server_s_fields_are_kept(self):
         rows = library_firmware([_platform(1, "psx", None, _file(10, "a.bin", 1, md5_hash="abc", file_size_bytes=3))])
 
@@ -81,71 +121,7 @@ class TestLibraryFirmware:
                 "platform_id": 1,
                 "md5_hash": "abc",
                 "file_size_bytes": 3,
+                "platform_folder": "psx",
                 "platform_slug": "psx",
             }
         ]
-
-
-class TestFolderPlatforms:
-    def test_a_folder_named_otherwise_than_its_platform_maps_to_the_platform(self):
-        assert folder_platforms([_platform(1, "psx", "ps"), _platform(2, "gba", "gba")]) == {"ps": "psx"}
-
-    def test_a_folder_that_is_another_platform_s_slug_names_no_one_platform(self):
-        assert folder_platforms([_platform(1, "psx", "ps"), _platform(2, "ps", "ps")]) == {}
-
-    def test_a_folder_two_platforms_share_names_no_one_platform(self):
-        assert folder_platforms([_platform(1, "neogeoaes", "neogeo"), _platform(2, "neogeomvs", "neogeo")]) == {}
-
-    def test_a_platform_without_a_folder_name_maps_nothing(self):
-        assert folder_platforms([{"id": 1, "slug": "psx"}, {"id": 2, "slug": "gba", "fs_slug": ""}]) == {}
-
-
-class TestListedSlugs:
-    def test_every_platform_s_slug_and_no_empty_one(self):
-        assert listed_slugs([_platform(1, "psx", "ps"), {"id": 2, "slug": ""}, {"id": 3}]) == {"psx"}
-
-
-class TestRefiledRecordPlatform:
-    _ROWS = ({"id": 10, "file_name": "scph5501.bin", "platform_slug": "psx"},)
-    _PLATFORMS = (_platform(1, "psx", "ps"), _platform(2, "arcade"), _platform(3, "neogeo"))
-
-    def _target(self, platform_slug: str, file_name: str, firmware_id: int | None, rows=_ROWS) -> str | None:
-        return refiled_record_platform(platform_slug, file_name, firmware_id, rows, self._PLATFORMS)
-
-    def test_a_record_moves_to_the_platform_of_the_file_its_id_names(self):
-        assert self._target("bios_from_user", "scph5501.bin", 10) == "psx"
-
-    def test_an_id_that_now_names_another_file_does_not_move_the_record(self):
-        assert self._target("bios_from_user", "other.bin", 10) is None
-
-    def test_a_record_whose_file_the_library_no_longer_holds_moves_by_its_folder_name(self):
-        assert self._target("ps", "scph5501.bin", 99) == "psx"
-
-    def test_a_record_with_no_firmware_id_moves_by_its_folder_name(self):
-        assert self._target("ps", "scph5501.bin", None) == "psx"
-
-    def test_a_record_already_under_its_platform_stays(self):
-        assert self._target("psx", "scph5501.bin", 10) is None
-
-    def test_a_record_under_a_listed_platform_is_never_judged_again(self):
-        """Its id now names a file of that name on another platform; it was filed by its platform all the same."""
-        rows = ({"id": 7, "file_name": "neogeo.zip", "platform_slug": "neogeo"},)
-
-        assert self._target("arcade", "neogeo.zip", 7, rows) is None
-
-    def test_a_record_nothing_places_stays(self):
-        assert self._target("bios_from_user", "gone.bin", None) is None
-
-
-class TestOverrideMoves:
-    def test_an_override_under_a_folder_name_moves_to_its_platform(self):
-        assert override_moves({"ps": "SwanStation", "gba": "mGBA"}, {"ps": "psx"}) == {"ps": "psx"}
-
-    def test_an_override_stays_where_its_platform_has_one_of_its_own(self):
-        assert override_moves({"ps": "SwanStation", "psx": "Beetle PSX"}, {"ps": "psx"}) == {}
-
-    def test_nothing_to_move_answers_nothing(self):
-        assert override_moves({"psx": "SwanStation"}, {"ps": "psx"}) == {}
-
-    def test_an_override_under_a_folder_no_one_platform_owns_stays(self):
-        assert override_moves({"bios_from_user": "SwanStation"}, {}) == {}

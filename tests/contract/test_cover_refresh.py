@@ -39,7 +39,7 @@ def _orchestrator(harness):
 
 
 def _dispatcher(harness):
-    return harness.app.services.sync_service._chunk_dispatcher
+    return harness.app.services.sync_service._orchestrator._unit_applier._chunk_dispatcher
 
 
 def _box(harness):
@@ -80,7 +80,7 @@ def _seed_library(harness, *, cover: str, updated_at: str = _OLD_UPDATED_AT) -> 
         "updated_at": updated_at,
     }
     harness.romm.roms[10] = rom
-    harness.settings["enabled_platforms"] = {"1": True}
+    harness.settings["enabled_platforms"] = {"n64": True}
 
 
 def _make_grid_resolvable(harness) -> None:
@@ -112,7 +112,7 @@ def _download_cover_from_url_urls(harness):
 async def _run_sync(harness, run_id: str) -> None:
     box = _box(harness)
     assert box.try_begin_run(run_id, kind=SyncRunKind.APPLY) is True
-    await _orchestrator(harness)._do_sync_per_unit()
+    await _orchestrator(harness)._do_sync_per_unit(preferred_region="auto")
 
 
 async def _drain_apply(harness, tries: int = 5000) -> None:
@@ -123,7 +123,7 @@ async def _drain_apply(harness, tries: int = 5000) -> None:
     the harness's own loop (everything behind it is fake/fast).
     """
     for _ in range(tries):
-        if harness.app.services.sync_service._sync_state is SyncState.IDLE:
+        if harness.app.services.sync_service._box.sync_state is SyncState.IDLE:
             return
         await asyncio.sleep(0.001)
     raise AssertionError("sync_apply_delta's background apply task never finished")
@@ -184,6 +184,7 @@ async def test_null_fingerprint_with_cache_adopts_without_download(harness):
             Rom(
                 rom_id=10,
                 platform_slug="n64",
+                platform_fs_slug="n64",
                 name="Game",
                 fs_name="game.z64",
                 shortcut_app_id=7777,
@@ -191,7 +192,7 @@ async def test_null_fingerprint_with_cache_adopts_without_download(harness):
                 sibling_group_key="romm:10:1",
             )
         )
-        uow.roms.set_applied_launch_options(10, "")
+        uow.roms.set_shortcut_applied(10, True)
     cache = _cache_file(harness)
     cache.parent.mkdir(parents=True, exist_ok=True)
     cache.write_bytes(b"pre-existing cache bytes")

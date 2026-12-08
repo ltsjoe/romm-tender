@@ -30,7 +30,15 @@ import {
   domListenerCount,
 } from "../test-utils/dom-event-listener-spy";
 import { emitHostEvent, hostEventListenerCount } from "../test-utils/host-event-bus";
-import type { AnsweringSource, DownloadCompleteEvent, EmulatorDataReason, SaveStatus, SyncProgress } from "../types";
+import type {
+  AnsweringSource,
+  DownloadCompleteEvent,
+  EmulatorDataReason,
+  EmulatorStart,
+  GameLaunch,
+  SaveStatus,
+  SyncProgress,
+} from "../types";
 import { emulatorDataReasonSentence } from "../utils/emulatorSourceWording";
 import { stubAppStore } from "../test-utils/steamStubs";
 import * as cachedStore from "../utils/cachedGameDetailStore";
@@ -41,7 +49,8 @@ import * as saveStatusUtils from "../utils/saveStatus";
 import * as formatters from "../utils/formatters";
 import { getGameDetail } from "../utils/gameDetailStore";
 import { resetBoundAvailability } from "../utils/vanishedBinding";
-import { libretroEmu, sharedBy } from "../test-utils/coreFixtures";
+import { libretroEmu, standaloneEmu } from "../test-utils/coreFixtures";
+import { makeConflict } from "../test-utils/saveFixtures";
 import { BIOS_MISSING_RED } from "../utils/biosColor";
 import { useVersionError } from "../utils/connectionState";
 import { useMigrationStatus } from "../utils/migrationStore";
@@ -90,6 +99,7 @@ vi.mock("../utils/formatters", async (importOriginal) => {
   return {
     formatLastPlayed: vi.fn((rt: number) => (rt ? "2024-01-15" : "")),
     formatPlaytime: vi.fn((m: number) => (m ? "1h 30m" : "")),
+    formatSteamPlaytime: actual.formatSteamPlaytime,
     // Deterministic echo so the SPACE REQUIRED cell's rendered value is
     // recognizable in assertions; null (unknown size) yields "" per the real impl.
     formatBytes: vi.fn((b: number | null) => (b == null ? "" : `${b}bytes`)),
@@ -152,10 +162,9 @@ vi.mock("../utils/cachedGameDetailStore", () => ({
   invalidateCachedGameDetail: vi.fn(),
 }));
 
-// ----- steamShortcuts — the set/clear core apply flow confirms the re-baked
-// launch_options landed via setLaunchOptionsConfirmed (the fire-then-poll
-// helper). Mock it so tests drive the confirmed (true) / unconfirmed (false)
-// branches without touching the real RegisterForAppDetails poll. -----
+// ----- steamShortcuts — no core action writes a shortcut's launch options any
+// more (#2221 D10); mocked so a test can assert none is written, without
+// touching the real RegisterForAppDetails poll. -----
 vi.mock("../utils/steamShortcuts", () => ({
   setLaunchOptionsConfirmed: vi.fn(),
 }));
@@ -169,6 +178,7 @@ vi.mock("../utils/metadataPatches", () => ({
   updatePlaytimeDisplay: vi.fn(),
 }));
 import { updatePlaytimeDisplay } from "../utils/metadataPatches";
+import { coreInfo as coreInfoFixture } from "../test-utils/coreFixtures";
 
 // ----- @decky/ui — global stub from test-setup.ts covers Focusable,
 // DialogButton (with disabled), Menu, MenuItem, showContextMenu, showModal,
@@ -387,11 +397,14 @@ describe("RomMPlaySection", () => {
       activeCoreIsDefault: true,
       emulatorDataAvailable: true,
       emulatorDataReason: null,
+      emulatorDataSystem: null,
       emulatorSource: { kind: "retrodeck", starts_games: true },
       emulatorPlatformSystem: null,
       emulators: [],
       platformCoreLabel: null,
       hasGameOverride: false,
+      emulatorStart: null,
+      vanishedPick: null,
     });
     // refreshCoreInfoInBackground (mocked) merges the current extractCoreInfo
     // mock result into state so the core button / menu render as in production,
@@ -399,9 +412,34 @@ describe("RomMPlaySection", () => {
     // extractCoreInfo mock ignores its argument, so the dummy CoreInfo is fine.
     vi.mocked(sectionRefresh.refreshCoreInfoInBackground).mockImplementation((_romId, cancelled, setter) => {
       if (cancelled()) return;
-      const coreFields = playSectionUtils.extractCoreInfo({
+      const coreFields = playSectionUtils.extractCoreInfo(
+        coreInfoFixture({
+          emulator_data_available: true,
+          emulator_data_reason: null,
+          emulator_data_system: null,
+          emulator_source: { kind: "retrodeck", starts_games: true },
+          platform_system: null,
+          emulators: [],
+          active_core: null,
+          active_core_label: null,
+          platform_core_label: null,
+          has_game_override: false,
+        }),
+      );
+      act(() => {
+        setter((prev) => ({ ...prev, ...coreFields }));
+      });
+    });
+    vi.mocked(playSectionUtils.resolveSaveSyncLabel).mockReturnValue("synced label");
+    vi.mocked(playSectionUtils.timeoutMs).mockImplementation(() => new Promise(() => {}));
+    // Default: a confirm-set would succeed; no core action reaches it.
+    vi.mocked(setLaunchOptionsConfirmed).mockResolvedValue(true);
+    // Default core-info path — empty cores. Tests opt into specific shapes.
+    vi.mocked(backend.getPlatformCoreInfo).mockResolvedValue(
+      coreInfoFixture({
         emulator_data_available: true,
         emulator_data_reason: null,
+        emulator_data_system: null,
         emulator_source: { kind: "retrodeck", starts_games: true },
         platform_system: null,
         emulators: [],
@@ -409,28 +447,8 @@ describe("RomMPlaySection", () => {
         active_core_label: null,
         platform_core_label: null,
         has_game_override: false,
-      });
-      act(() => {
-        setter((prev) => ({ ...prev, ...coreFields }));
-      });
-    });
-    vi.mocked(playSectionUtils.resolveSaveSyncLabel).mockReturnValue("synced label");
-    vi.mocked(playSectionUtils.timeoutMs).mockImplementation(() => new Promise(() => {}));
-    // Default: the re-baked launch_options confirm-set succeeds. Tests opt into
-    // the unconfirmed (false) branch per case.
-    vi.mocked(setLaunchOptionsConfirmed).mockResolvedValue(true);
-    // Default core-info path — empty cores. Tests opt into specific shapes.
-    vi.mocked(backend.getPlatformCoreInfo).mockResolvedValue({
-      emulator_data_available: true,
-      emulator_data_reason: null,
-      emulator_source: { kind: "retrodeck", starts_games: true },
-      platform_system: null,
-      emulators: [],
-      active_core: null,
-      active_core_label: null,
-      platform_core_label: null,
-      has_game_override: false,
-    });
+      }),
+    );
 
     // Steam globals — appStore for the synchronous overview read.
     stubAppStore({ [testAppId]: {} });
@@ -686,6 +704,7 @@ describe("RomMPlaySection", () => {
       // of the BIOS refresh.
       expect(sectionRefresh.refreshCoreInfoInBackground).toHaveBeenCalledWith(
         99,
+        expect.any(Function),
         expect.any(Function),
         expect.any(Function),
       );
@@ -2378,13 +2397,15 @@ describe("RomMPlaySection", () => {
       // Restored value adopted on reconcile.
       expect(container.textContent).toContain(shown(ourSecs));
 
-      // A later playtime signal (session end / bulk write) changes Steam's
-      // device-local rt to a DIFFERENT value and fires the chokepoint signal.
-      // The reactive handler must keep the restored value — Steam's synthesized
-      // rt must NOT win.
+      // A later playtime signal from a write that did not set Steam's
+      // last-played time itself (a bulk write, not a session's end) comes with
+      // Steam's device-local rt at a DIFFERENT value. The reactive handler must
+      // keep the restored value — Steam's synthesized rt must NOT win.
       stubAppStore({ [testAppId]: { rt_last_time_played: 1222222222, minutes_playtime_forever: 120 } });
       act(() => {
-        globalThis.dispatchEvent(new CustomEvent("romm_playtime_changed", { detail: { appId: testAppId } }));
+        globalThis.dispatchEvent(
+          new CustomEvent("romm_playtime_changed", { detail: { appId: testAppId, lastPlayedWritten: false } }),
+        );
       });
       expect(container.textContent).toContain(shown(ourSecs));
       expect(container.textContent).not.toContain(shown(1222222222));
@@ -2399,11 +2420,13 @@ describe("RomMPlaySection", () => {
       const before = domListenerCount("romm_data_changed");
       const { unmount } = render(<RomMPlaySection appId={testAppId} />);
       await flushAsync();
-      // Three listeners: the game-detail store's, opened by this section's
+      // Four listeners: the game-detail store's, opened by this section's
       // subscription, + the child VersionPicker's (it also refreshes on
-      // version_switched, #1297) + this section's own, which announces the save
-      // verdict after an emulator source change. All are removed on unmount.
-      expect(domListenerCount("romm_data_changed")).toBe(before + 3);
+      // version_switched, #1297) + the child DiscSelector's (it reads the bound
+      // ROM's discs again on version_switched) + this section's own, which
+      // announces the save verdict after an emulator source change. All are
+      // removed on unmount.
+      expect(domListenerCount("romm_data_changed")).toBe(before + 4);
       unmount();
       expect(domListenerCount("romm_data_changed")).toBe(before);
     });
@@ -2511,46 +2534,48 @@ describe("RomMPlaySection", () => {
       vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue({
         found: true,
         rom_id: 60,
+        platform_fs_slug: "snes",
       });
       render(<RomMPlaySection appId={testAppId} />);
       await flushAsync();
 
       // Core data comes from the dedicated path (#923), keyed on the rom_id so
       // the active core reflects a per-game DB override (epic #945).
-      vi.mocked(backend.getPlatformCoreInfo).mockResolvedValue({
-        active_core: "blastem.so",
-        active_core_label: "BlastEm",
-        platform_core_label: null,
-        has_game_override: false,
-        emulator_data_available: true,
-        emulator_data_reason: null,
-        emulator_source: { kind: "retrodeck", starts_games: true },
-        platform_system: null,
-        emulators: [
-          {
-            label: "Snes9x",
-            labels: ["Snes9x"],
-            name: "Snes9x",
-            kind: "libretro",
-            core_so: "snes9x.so",
-            emulator: "snes9x.so",
-            is_default: true,
-            bakeable: true,
-            reason: null,
-          },
-          {
-            label: "BlastEm",
-            labels: ["BlastEm"],
-            name: "BlastEm",
-            kind: "libretro",
-            core_so: "blastem.so",
-            emulator: "blastem.so",
-            is_default: false,
-            bakeable: true,
-            reason: null,
-          },
-        ],
-      });
+      vi.mocked(backend.getPlatformCoreInfo).mockResolvedValue(
+        coreInfoFixture({
+          active_core: "blastem.so",
+          active_core_label: "BlastEm",
+          platform_core_label: null,
+          has_game_override: false,
+          emulator_data_available: true,
+          emulator_data_reason: null,
+          emulator_data_system: null,
+          emulator_source: { kind: "retrodeck", starts_games: true },
+          platform_system: null,
+          emulators: [
+            {
+              label: "Snes9x",
+              declared_index: null,
+              chosen_in_frontend: false,
+              kind: "core",
+              core_so: "snes9x.so",
+              emulator: "snes9x.so",
+              is_default: true,
+              reason: null,
+            },
+            {
+              label: "BlastEm",
+              declared_index: null,
+              chosen_in_frontend: false,
+              kind: "core",
+              core_so: "blastem.so",
+              emulator: "blastem.so",
+              is_default: false,
+              reason: null,
+            },
+          ],
+        }),
+      );
       // BIOS level/label come from the (now core-free) BIOS status.
       vi.mocked(backend.getBiosStatus).mockResolvedValue({
         bios_status: {
@@ -2566,7 +2591,7 @@ describe("RomMPlaySection", () => {
       await act(async () => {
         globalThis.dispatchEvent(
           new CustomEvent("romm_data_changed", {
-            detail: { type: "core_changed", platform_slug: "snes" },
+            detail: { type: "core_changed", platform_fs_slug: "snes" },
           }),
         );
         await Promise.resolve();
@@ -2585,6 +2610,7 @@ describe("RomMPlaySection", () => {
         found: true,
         rom_id: 60,
         platform_slug: "snes",
+        platform_fs_slug: "snes",
       });
       const { container } = render(<RomMPlaySection appId={testAppId} />);
       await flushAsync();
@@ -2593,40 +2619,41 @@ describe("RomMPlaySection", () => {
       // Switch to a core whose BIOS is missing — getBiosStatus now returns a
       // populated bios_status + missing level. The badge must appear: biosNeeded
       // is re-derived from the refreshed status, not the (stale) mount value.
-      vi.mocked(backend.getPlatformCoreInfo).mockResolvedValue({
-        active_core: "blastem.so",
-        active_core_label: "BlastEm",
-        platform_core_label: null,
-        has_game_override: false,
-        emulator_data_available: true,
-        emulator_data_reason: null,
-        emulator_source: { kind: "retrodeck", starts_games: true },
-        platform_system: null,
-        emulators: [
-          {
-            label: "Snes9x",
-            labels: ["Snes9x"],
-            name: "Snes9x",
-            kind: "libretro",
-            core_so: "snes9x.so",
-            emulator: "snes9x.so",
-            is_default: true,
-            bakeable: true,
-            reason: null,
-          },
-          {
-            label: "BlastEm",
-            labels: ["BlastEm"],
-            name: "BlastEm",
-            kind: "libretro",
-            core_so: "blastem.so",
-            emulator: "blastem.so",
-            is_default: false,
-            bakeable: true,
-            reason: null,
-          },
-        ],
-      });
+      vi.mocked(backend.getPlatformCoreInfo).mockResolvedValue(
+        coreInfoFixture({
+          active_core: "blastem.so",
+          active_core_label: "BlastEm",
+          platform_core_label: null,
+          has_game_override: false,
+          emulator_data_available: true,
+          emulator_data_reason: null,
+          emulator_data_system: null,
+          emulator_source: { kind: "retrodeck", starts_games: true },
+          platform_system: null,
+          emulators: [
+            {
+              label: "Snes9x",
+              declared_index: null,
+              chosen_in_frontend: false,
+              kind: "core",
+              core_so: "snes9x.so",
+              emulator: "snes9x.so",
+              is_default: true,
+              reason: null,
+            },
+            {
+              label: "BlastEm",
+              declared_index: null,
+              chosen_in_frontend: false,
+              kind: "core",
+              core_so: "blastem.so",
+              emulator: "blastem.so",
+              is_default: false,
+              reason: null,
+            },
+          ],
+        }),
+      );
       vi.mocked(backend.getBiosStatus).mockResolvedValue({
         bios_status: {
           platform_slug: "snes",
@@ -2646,7 +2673,7 @@ describe("RomMPlaySection", () => {
       await act(async () => {
         globalThis.dispatchEvent(
           new CustomEvent("romm_data_changed", {
-            detail: { type: "core_changed", platform_slug: "snes" },
+            detail: { type: "core_changed", platform_fs_slug: "snes" },
           }),
         );
         await Promise.resolve();
@@ -2667,6 +2694,7 @@ describe("RomMPlaySection", () => {
         found: true,
         rom_id: 61,
         platform_slug: "psvita",
+        platform_fs_slug: "psvita",
       });
       const { container } = render(<RomMPlaySection appId={testAppId} />);
       await flushAsync();
@@ -2694,7 +2722,7 @@ describe("RomMPlaySection", () => {
       await act(async () => {
         globalThis.dispatchEvent(
           new CustomEvent("romm_data_changed", {
-            detail: { type: "core_changed", platform_slug: "psvita" },
+            detail: { type: "core_changed", platform_fs_slug: "psvita" },
           }),
         );
         await Promise.resolve();
@@ -2714,7 +2742,7 @@ describe("RomMPlaySection", () => {
       await act(async () => {
         globalThis.dispatchEvent(
           new CustomEvent("romm_data_changed", {
-            detail: { type: "core_changed", platform_slug: "snes" },
+            detail: { type: "core_changed", platform_fs_slug: "snes" },
           }),
         );
         await Promise.resolve();
@@ -2781,7 +2809,7 @@ describe("RomMPlaySection", () => {
     it("save_sync: a foreign rom_id arriving before the detail resolves leaves the display untouched", async () => {
       // Hold the cached-detail read open so the identity stays unresolved.
       vi.mocked(cachedStore.getCachedGameDetail).mockReturnValue(new Promise(() => {}));
-      const { container } = render(<RomMPlaySection appId={testAppId} />);
+      render(<RomMPlaySection appId={testAppId} />);
       await flushAsync();
 
       const foreignSaveStatus = {
@@ -2796,9 +2824,6 @@ describe("RomMPlaySection", () => {
         },
         device_id: "d",
         last_sync_check_at: null,
-        // The other game writes its saves next to the ROM — showing THIS game's
-        // page a "Save sync off" banner is exactly the bleed.
-        savefiles_in_content_dir: true,
         save_sync_display: { status: "none" as const, label: "foreign-label", last_sync_check_at: null },
       };
       vi.mocked(backend.getSaveStatus).mockResolvedValue(foreignSaveStatus);
@@ -2815,8 +2840,6 @@ describe("RomMPlaySection", () => {
       await flushAsync();
 
       expect(vi.mocked(backend.getSaveStatus)).not.toHaveBeenCalled();
-      expect(container.textContent).not.toContain("Save sync off");
-      expect(container.textContent).not.toContain("Write Saves to Content Directory");
     });
 
     it("save_sync: uses detail.save_status when present (no fetch)", async () => {
@@ -2889,6 +2912,7 @@ describe("RomMPlaySection", () => {
       vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue({
         found: true,
         rom_id: 33,
+        platform_fs_slug: "snes",
       });
       render(<RomMPlaySection appId={testAppId} />);
       await flushAsync();
@@ -2897,7 +2921,7 @@ describe("RomMPlaySection", () => {
       await act(async () => {
         globalThis.dispatchEvent(
           new CustomEvent("romm_data_changed", {
-            detail: { type: "core_changed", platform_slug: "snes" },
+            detail: { type: "core_changed", platform_fs_slug: "snes" },
           }),
         );
         await Promise.resolve();
@@ -3276,6 +3300,30 @@ describe("RomMPlaySection", () => {
       expect(bodies).toContain("2 conflict(s) need resolution");
     });
 
+    it("success with a conflict → the save display shows the conflict, not 'Just now'", async () => {
+      const items = await setupSavesAction();
+      vi.mocked(backend.syncRomSaves).mockResolvedValue({
+        success: true,
+        message: "",
+        synced: 1,
+        uploaded: 1,
+        downloaded: 0,
+        conflicts: [makeConflict()],
+      });
+      await act(async () => {
+        await items[2]!.props.onClick?.();
+      });
+      await flushAsync();
+
+      // The label resolver is stubbed in this file, so the label is pinned by what it was handed.
+      expect(getGameDetail(testAppId).saveSyncStatus).toBe("conflict");
+      expect(playSectionUtils.resolveSaveSyncLabel).toHaveBeenLastCalledWith({
+        status: "conflict",
+        label: "Conflict",
+        last_sync_check_at: null,
+      });
+    });
+
     it("failure → surfaces result.message", async () => {
       const items = await setupSavesAction();
       vi.mocked(backend.syncRomSaves).mockResolvedValue({
@@ -3390,12 +3438,7 @@ describe("RomMPlaySection", () => {
 
     it("happy path: dispatches romm_rom_uninstalled + toast", async () => {
       const items = await setupUninstallAction("Mario");
-      vi.mocked(backend.removeRom).mockResolvedValue({
-        success: true,
-        message: "removed",
-        prune_lease_token: "uninstall-lease",
-      });
-      vi.mocked(backend.releasePruneConflictLease).mockResolvedValue({ success: true, message: "released" });
+      vi.mocked(backend.removeRom).mockResolvedValue({ success: true, message: "removed" });
       vi.mocked(setLaunchOptionsConfirmed).mockClear();
       vi.mocked(toaster.toast).mockClear();
       const listener = vi.fn();
@@ -3410,11 +3453,8 @@ describe("RomMPlaySection", () => {
           await settleDetachedUninstall();
         });
         expect(vi.mocked(backend.removeRom)).toHaveBeenCalledWith(42);
-        expect(setLaunchOptionsConfirmed).toHaveBeenCalledWith(testAppId, "");
-        expect(backend.releasePruneConflictLease).toHaveBeenCalledWith("uninstall-lease");
-        expect(vi.mocked(setLaunchOptionsConfirmed).mock.invocationCallOrder[0]).toBeLessThan(
-          vi.mocked(backend.releasePruneConflictLease).mock.invocationCallOrder[0]!,
-        );
+        // The kept shortcut carries its appId, installed or not.
+        expect(setLaunchOptionsConfirmed).not.toHaveBeenCalled();
         const ev = listener.mock.calls[0]?.[0] as CustomEvent;
         expect(ev.detail).toEqual({ rom_id: 42 });
         expect(vi.mocked(toaster.toast)).toHaveBeenCalledWith(expect.objectContaining({ body: "Mario uninstalled" }));
@@ -3589,6 +3629,7 @@ describe("RomMPlaySection", () => {
         });
         expect(vi.mocked(backend.deleteLocalSaves)).toHaveBeenCalledWith(42);
         expect(vi.mocked(toaster.toast)).toHaveBeenCalledWith(expect.objectContaining({ body: "Deleted 4" }));
+        expect(getGameDetail(testAppId).saveSyncStatus).toBe("none");
         const ev = listener.mock.calls.map((c) => c[0] as CustomEvent).find((e) => e.detail.type === "save_sync");
         expect(ev?.detail).toEqual({ type: "save_sync", rom_id: 42 });
       } finally {
@@ -3649,6 +3690,7 @@ describe("RomMPlaySection", () => {
         found: true,
         rom_id: 42,
         platform_slug: "snes",
+        platform_fs_slug: "snes",
         rom_file: "mario.sfc",
         bios_status: {
           platform_slug: "snes",
@@ -3666,73 +3708,75 @@ describe("RomMPlaySection", () => {
       });
       // Core data is sourced from the dedicated get_platform_core_info path (#923),
       // which feeds extractCoreInfo. The core button gates on availableCores > 1.
-      vi.mocked(backend.getPlatformCoreInfo).mockResolvedValue({
-        active_core: "snes9x.so",
-        active_core_label: "Snes9x",
-        platform_core_label: null,
-        has_game_override: false,
-        emulator_data_available: true,
-        emulator_data_reason: null,
-        emulator_source: { kind: "retrodeck", starts_games: true },
-        platform_system: null,
-        emulators: [
-          {
-            label: "Snes9x",
-            labels: ["Snes9x"],
-            name: "Snes9x",
-            kind: "libretro",
-            core_so: "snes9x.so",
-            emulator: "snes9x.so",
-            is_default: true,
-            bakeable: true,
-            reason: null,
-          },
-          {
-            label: "BlastEm",
-            labels: ["BlastEm"],
-            name: "BlastEm",
-            kind: "libretro",
-            core_so: "blastem.so",
-            emulator: "blastem.so",
-            is_default: false,
-            bakeable: true,
-            reason: null,
-          },
-        ],
-      });
+      vi.mocked(backend.getPlatformCoreInfo).mockResolvedValue(
+        coreInfoFixture({
+          active_core: "snes9x.so",
+          active_core_label: "Snes9x",
+          platform_core_label: null,
+          has_game_override: false,
+          emulator_data_available: true,
+          emulator_data_reason: null,
+          emulator_data_system: null,
+          emulator_source: { kind: "retrodeck", starts_games: true },
+          platform_system: null,
+          emulators: [
+            {
+              label: "Snes9x",
+              declared_index: null,
+              chosen_in_frontend: false,
+              kind: "core",
+              core_so: "snes9x.so",
+              emulator: "snes9x.so",
+              is_default: true,
+              reason: null,
+            },
+            {
+              label: "BlastEm",
+              declared_index: null,
+              chosen_in_frontend: false,
+              kind: "core",
+              core_so: "blastem.so",
+              emulator: "blastem.so",
+              is_default: false,
+              reason: null,
+            },
+          ],
+        }),
+      );
       vi.mocked(playSectionUtils.extractCoreInfo).mockReturnValue({
         activeCoreLabel: "Snes9x",
         activeCoreIsDefault: true,
         emulatorDataAvailable: true,
         emulatorDataReason: null,
+        emulatorDataSystem: null,
         emulatorSource: { kind: "retrodeck", starts_games: true },
         emulatorPlatformSystem: null,
         emulators: [
           {
             label: "Snes9x",
-            labels: ["Snes9x"],
-            name: "Snes9x",
-            kind: "libretro",
+            declared_index: null,
+            chosen_in_frontend: false,
+            kind: "core",
             core_so: "snes9x.so",
             emulator: "snes9x.so",
             is_default: true,
-            bakeable: true,
             reason: null,
           },
           {
             label: "BlastEm",
-            labels: ["BlastEm"],
-            name: "BlastEm",
-            kind: "libretro",
+            declared_index: null,
+            chosen_in_frontend: false,
+            kind: "core",
             core_so: "blastem.so",
             emulator: "blastem.so",
             is_default: false,
-            bakeable: true,
             reason: null,
           },
         ],
         platformCoreLabel: null,
         hasGameOverride: false,
+        emulatorStart: null,
+        vanishedPick: null,
       });
     }
 
@@ -3742,13 +3786,9 @@ describe("RomMPlaySection", () => {
     // the dedicated "Use System Override" item at index 1 is the clear path.
     const BLASTEM_IDX = 3;
 
-    it("happy path: setGameCore(rom_id, label) → confirms re-baked launch_options, toasts, invalidates + dispatches core_changed", async () => {
+    it("happy path: setGameCore(rom_id, label) → toasts, invalidates + dispatches core_changed, writes nothing to the shortcut", async () => {
       await setupCoreAction();
-      vi.mocked(backend.setGameCore).mockResolvedValue({
-        success: true,
-        launch_options: 'flatpak run net.retrodeck.retrodeck -e "...blastem.so..." "/roms/mario.sfc"',
-        app_id: 777,
-      });
+      vi.mocked(backend.setGameCore).mockResolvedValue({ success: true });
       vi.mocked(backend.getBiosStatus).mockResolvedValue({
         bios_status: null,
         bios_level: null,
@@ -3768,12 +3808,8 @@ describe("RomMPlaySection", () => {
         });
         // Keyed by rom_id + label (#945) — no platform_slug/romPath args.
         expect(vi.mocked(backend.setGameCore)).toHaveBeenCalledWith(42, "BlastEm");
-        // The re-baked launch_options is confirm-set on the bound shortcut BEFORE
-        // toasting success (R1).
-        expect(vi.mocked(setLaunchOptionsConfirmed)).toHaveBeenCalledWith(
-          777,
-          'flatpak run net.retrodeck.retrodeck -e "...blastem.so..." "/roms/mario.sfc"',
-        );
+        // The shortcut carries its appId; the next start asks with the pin.
+        expect(vi.mocked(setLaunchOptionsConfirmed)).not.toHaveBeenCalled();
         // Core display refreshed via the dedicated rom_id path (#923/#945).
         expect(vi.mocked(backend.getPlatformCoreInfo)).toHaveBeenCalledWith(42);
         expect(vi.mocked(toaster.toast)).toHaveBeenCalledWith(expect.objectContaining({ body: "Core set to BlastEm" }));
@@ -3781,47 +3817,44 @@ describe("RomMPlaySection", () => {
         const ev = listener.mock.calls.map((c) => c[0] as CustomEvent).find((e) => e.detail.type === "core_changed");
         expect(ev?.detail).toMatchObject({
           type: "core_changed",
-          platform_slug: "snes",
+          platform_fs_slug: "snes",
         });
       } finally {
         globalThis.removeEventListener("romm_data_changed", listener);
       }
     });
 
-    // R1 — the silent-success guard. An unconfirmed bake must NOT toast success;
-    // it shows the DISTINCT "restart Steam" toast and keeps the DB row.
-    it("false-confirm: launch_options set but setLaunchOptionsConfirmed → false yields the DISTINCT restart toast, NOT success", async () => {
+    async function coreChangedFor(platformFsSlug: string | null): Promise<unknown> {
       await setupCoreAction();
-      vi.mocked(backend.setGameCore).mockResolvedValue({
-        success: true,
-        launch_options: 'flatpak run net.retrodeck.retrodeck -e "...blastem.so..." "/roms/mario.sfc"',
-        app_id: 777,
-      });
-      // The confirm poll never sees the read-back match → false.
-      vi.mocked(setLaunchOptionsConfirmed).mockResolvedValue(false);
+      const cached = await cachedStore.getCachedGameDetail(testAppId);
+      vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue({ ...cached, platform_fs_slug: platformFsSlug });
+      vi.mocked(backend.setGameCore).mockResolvedValue({ success: true });
+      vi.mocked(backend.getBiosStatus).mockResolvedValue({ bios_status: null, bios_level: null, bios_label: null });
       render(<RomMPlaySection appId={testAppId} />);
       await flushAsync();
       const coreItems = await openCoreMenuAndGetItems(testAppId);
-      vi.mocked(toaster.toast).mockClear();
-      vi.mocked(cachedStore.invalidateCachedGameDetail).mockClear();
-      await act(async () => {
-        await coreItems[BLASTEM_IDX]!.props.onClick?.();
-      });
-      // Post-confirm state (non-vacuous): the DISTINCT restart toast fired …
-      expect(vi.mocked(toaster.toast)).toHaveBeenCalledWith(
-        expect.objectContaining({ body: "Core saved — restart Steam to apply" }),
-      );
-      // … and the success toast did NOT.
-      expect(vi.mocked(toaster.toast)).not.toHaveBeenCalledWith(
-        expect.objectContaining({ body: "Core set to BlastEm" }),
-      );
-      // The DB row is kept; no cache invalidate / refresh happens on the
-      // unconfirmed branch (re-sync/migration re-bake from the pin).
-      expect(vi.mocked(cachedStore.invalidateCachedGameDetail)).not.toHaveBeenCalled();
+      const listener = vi.fn();
+      globalThis.addEventListener("romm_data_changed", listener);
+      try {
+        await act(async () => {
+          await coreItems[BLASTEM_IDX]!.props.onClick?.();
+        });
+        return listener.mock.calls.map((c) => (c[0] as CustomEvent).detail).filter((d) => d.type === "core_changed");
+      } finally {
+        globalThis.removeEventListener("romm_data_changed", listener);
+      }
+    }
+
+    it("names the platform's folder, not its slug, in the core change it announces (#2452 D16)", async () => {
+      expect(await coreChangedFor("snes-hacks")).toEqual([{ type: "core_changed", platform_fs_slug: "snes-hacks" }]);
     });
 
-    // Uninstalled/unbound: backend persists the pin but returns no launch_options
-    // / app_id → no SetAppLaunchOptions, still toasts the saved state.
+    it("announces a core change of a game RomM gives no folder as null, not as an empty folder", async () => {
+      expect(await coreChangedFor(null)).toEqual([{ type: "core_changed", platform_fs_slug: null }]);
+    });
+
+    // Setting a core writes nothing to Steam: the next start asks with the new
+    // entry (#2221 D10). The backend persists the pin and the toast names it.
     it("uninstalled/unbound: success without launch_options/app_id → success toast, no confirm-set", async () => {
       await setupCoreAction();
       vi.mocked(backend.setGameCore).mockResolvedValue({ success: true });
@@ -3836,21 +3869,25 @@ describe("RomMPlaySection", () => {
       expect(vi.mocked(toaster.toast)).toHaveBeenCalledWith(expect.objectContaining({ body: "Core set to BlastEm" }));
     });
 
-    it("stores the first label of an entry several labels share, and names all of them in its toast", async () => {
+    it("stores the chosen entry's label, two labels that run one command being two entries, and names it in its toast", async () => {
       await setupCoreAction();
       vi.mocked(playSectionUtils.extractCoreInfo).mockReturnValue({
         activeCoreLabel: "Snes9x",
         activeCoreIsDefault: true,
         emulatorDataAvailable: true,
         emulatorDataReason: null,
+        emulatorDataSystem: null,
         emulatorSource: { kind: "retrodeck", starts_games: true },
         emulatorPlatformSystem: null,
         emulators: [
-          sharedBy(libretroEmu("snes9x", "Snes9x", true), ["Snes9x"]),
-          sharedBy(libretroEmu("blastem", "BlastEm"), ["BlastEm", "BlastEm Next"]),
+          libretroEmu("snes9x", "Snes9x", true),
+          libretroEmu("blastem", "BlastEm"),
+          libretroEmu("blastem", "BlastEm Next"),
         ],
         platformCoreLabel: null,
         hasGameOverride: false,
+        emulatorStart: null,
+        vanishedPick: null,
       });
       vi.mocked(backend.setGameCore).mockResolvedValue({ success: true });
       render(<RomMPlaySection appId={testAppId} />);
@@ -3861,9 +3898,7 @@ describe("RomMPlaySection", () => {
         await coreItems[BLASTEM_IDX]!.props.onClick?.();
       });
       expect(vi.mocked(backend.setGameCore)).toHaveBeenCalledWith(expect.anything(), "BlastEm");
-      expect(vi.mocked(toaster.toast)).toHaveBeenCalledWith(
-        expect.objectContaining({ body: "Core set to BlastEm / BlastEm Next" }),
-      );
+      expect(vi.mocked(toaster.toast)).toHaveBeenCalledWith(expect.objectContaining({ body: "Core set to BlastEm" }));
     });
 
     it("core_unavailable: {success:false} → toasts result.message", async () => {
@@ -3918,13 +3953,9 @@ describe("RomMPlaySection", () => {
 
     // Regression guard (#945): a successful set with a valid rom_id must NOT
     // silently no-op — it must reach the confirm + success toast.
-    it("does NOT silently no-op: a valid rom_id drives the confirm + success toast", async () => {
+    it("does NOT silently no-op: a valid rom_id drives the pin + success toast", async () => {
       await setupCoreAction();
-      vi.mocked(backend.setGameCore).mockResolvedValue({
-        success: true,
-        launch_options: "lo",
-        app_id: 5,
-      });
+      vi.mocked(backend.setGameCore).mockResolvedValue({ success: true });
       render(<RomMPlaySection appId={testAppId} />);
       await flushAsync();
       const coreItems = await openCoreMenuAndGetItems(testAppId);
@@ -3933,7 +3964,7 @@ describe("RomMPlaySection", () => {
         await coreItems[BLASTEM_IDX]!.props.onClick?.();
       });
       expect(vi.mocked(backend.setGameCore)).toHaveBeenCalledWith(42, "BlastEm");
-      expect(vi.mocked(setLaunchOptionsConfirmed)).toHaveBeenCalledWith(5, "lo");
+      expect(vi.mocked(setLaunchOptionsConfirmed)).not.toHaveBeenCalled();
       expect(vi.mocked(toaster.toast)).toHaveBeenCalledWith(expect.objectContaining({ body: "Core set to BlastEm" }));
     });
 
@@ -3964,6 +3995,7 @@ describe("RomMPlaySection", () => {
         found: true,
         rom_id: 42,
         platform_slug: "snes",
+        platform_fs_slug: "snes",
         rom_file: "mario.sfc",
         bios_status: {
           platform_slug: "snes",
@@ -3979,40 +4011,41 @@ describe("RomMPlaySection", () => {
         biosLabel: "OK",
         biosRequiredMissing: false,
       });
-      vi.mocked(backend.getPlatformCoreInfo).mockResolvedValue({
-        active_core: "blastem.so",
-        active_core_label: "BlastEm",
-        platform_core_label: null,
-        has_game_override: true,
-        emulator_data_available: true,
-        emulator_data_reason: null,
-        emulator_source: { kind: "retrodeck", starts_games: true },
-        platform_system: null,
-        emulators: [
-          {
-            label: "Snes9x",
-            labels: ["Snes9x"],
-            name: "Snes9x",
-            kind: "libretro",
-            core_so: "snes9x.so",
-            emulator: "snes9x.so",
-            is_default: true,
-            bakeable: true,
-            reason: null,
-          },
-          {
-            label: "BlastEm",
-            labels: ["BlastEm"],
-            name: "BlastEm",
-            kind: "libretro",
-            core_so: "blastem.so",
-            emulator: "blastem.so",
-            is_default: false,
-            bakeable: true,
-            reason: null,
-          },
-        ],
-      });
+      vi.mocked(backend.getPlatformCoreInfo).mockResolvedValue(
+        coreInfoFixture({
+          active_core: "blastem.so",
+          active_core_label: "BlastEm",
+          platform_core_label: null,
+          has_game_override: true,
+          emulator_data_available: true,
+          emulator_data_reason: null,
+          emulator_data_system: null,
+          emulator_source: { kind: "retrodeck", starts_games: true },
+          platform_system: null,
+          emulators: [
+            {
+              label: "Snes9x",
+              declared_index: null,
+              chosen_in_frontend: false,
+              kind: "core",
+              core_so: "snes9x.so",
+              emulator: "snes9x.so",
+              is_default: true,
+              reason: null,
+            },
+            {
+              label: "BlastEm",
+              declared_index: null,
+              chosen_in_frontend: false,
+              kind: "core",
+              core_so: "blastem.so",
+              emulator: "blastem.so",
+              is_default: false,
+              reason: null,
+            },
+          ],
+        }),
+      );
       // A per-game core (BlastEm) is pinned (hasGameOverride=true), so the
       // "Use System Override" item carries no ✓ but still clears the pin.
       vi.mocked(playSectionUtils.extractCoreInfo).mockReturnValue({
@@ -4020,34 +4053,35 @@ describe("RomMPlaySection", () => {
         activeCoreIsDefault: false,
         emulatorDataAvailable: true,
         emulatorDataReason: null,
+        emulatorDataSystem: null,
         emulatorSource: { kind: "retrodeck", starts_games: true },
         emulatorPlatformSystem: null,
         emulators: [
           {
             label: "Snes9x",
-            labels: ["Snes9x"],
-            name: "Snes9x",
-            kind: "libretro",
+            declared_index: null,
+            chosen_in_frontend: false,
+            kind: "core",
             core_so: "snes9x.so",
             emulator: "snes9x.so",
             is_default: true,
-            bakeable: true,
             reason: null,
           },
           {
             label: "BlastEm",
-            labels: ["BlastEm"],
-            name: "BlastEm",
-            kind: "libretro",
+            declared_index: null,
+            chosen_in_frontend: false,
+            kind: "core",
             core_so: "blastem.so",
             emulator: "blastem.so",
             is_default: false,
-            bakeable: true,
             reason: null,
           },
         ],
         platformCoreLabel: null,
         hasGameOverride: true,
+        emulatorStart: null,
+        vanishedPick: null,
       });
     }
 
@@ -4056,13 +4090,9 @@ describe("RomMPlaySection", () => {
     const FOLLOW_SYSTEM_IDX = 1;
     const DEFAULT_CORE_IDX = 2;
 
-    it("the Use System Override item calls clearGameCore(rom_id) + confirms the PLAIN launch_options + toasts 'Now following the system core'", async () => {
+    it("the Use System Override item calls clearGameCore(rom_id) + toasts 'Now following the system core'", async () => {
       await setupCoreAction();
-      vi.mocked(backend.clearGameCore).mockResolvedValue({
-        success: true,
-        launch_options: 'flatpak run net.retrodeck.retrodeck "/roms/mario.sfc"',
-        app_id: 888,
-      });
+      vi.mocked(backend.clearGameCore).mockResolvedValue({ success: true });
       vi.mocked(backend.getBiosStatus).mockResolvedValue({
         bios_status: null,
         bios_level: null,
@@ -4073,7 +4103,7 @@ describe("RomMPlaySection", () => {
       const coreItems = await openCoreMenuAndGetItems(testAppId);
       // The reset item is the dedicated clear path. A per-game core is pinned
       // (hasGameOverride=true), so the item carries NO ✓; the fallback label is
-      // the es_systems default (Snes9x) since no per-platform override is set.
+      // the shipped default (Snes9x) since no per-platform override is set.
       expect(coreItems[FOLLOW_SYSTEM_IDX]!.props.children).toBe("Use System Override (Snes9x)");
       vi.mocked(toaster.toast).mockClear();
       vi.mocked(backend.getPlatformCoreInfo).mockClear();
@@ -4086,18 +4116,14 @@ describe("RomMPlaySection", () => {
         expect(vi.mocked(backend.clearGameCore)).toHaveBeenCalledWith(42);
         // The reset item must NOT pin a core.
         expect(vi.mocked(backend.setGameCore)).not.toHaveBeenCalled();
-        // The PLAIN (no -e) launch_options is confirm-set on the bound shortcut.
-        expect(vi.mocked(setLaunchOptionsConfirmed)).toHaveBeenCalledWith(
-          888,
-          'flatpak run net.retrodeck.retrodeck "/roms/mario.sfc"',
-        );
+        expect(vi.mocked(setLaunchOptionsConfirmed)).not.toHaveBeenCalled();
         expect(vi.mocked(toaster.toast)).toHaveBeenCalledWith(
           expect.objectContaining({ body: "Now following the system core" }),
         );
         expect(vi.mocked(backend.getPlatformCoreInfo)).toHaveBeenCalledWith(42);
         expect(vi.mocked(cachedStore.invalidateCachedGameDetail)).toHaveBeenCalledWith(testAppId);
         const ev = listener.mock.calls.map((c) => c[0] as CustomEvent).find((e) => e.detail.type === "core_changed");
-        expect(ev?.detail).toMatchObject({ type: "core_changed", platform_slug: "snes" });
+        expect(ev?.detail).toMatchObject({ type: "core_changed", platform_fs_slug: "snes" });
       } finally {
         globalThis.removeEventListener("romm_data_changed", listener);
       }
@@ -4107,8 +4133,6 @@ describe("RomMPlaySection", () => {
       await setupCoreAction();
       vi.mocked(backend.setGameCore).mockResolvedValue({
         success: true,
-        launch_options: 'flatpak run net.retrodeck.retrodeck -e "...snes9x.so..." "/roms/mario.sfc"',
-        app_id: 777,
       });
       vi.mocked(backend.getBiosStatus).mockResolvedValue({
         bios_status: null,
@@ -4128,29 +4152,6 @@ describe("RomMPlaySection", () => {
       expect(vi.mocked(backend.setGameCore)).toHaveBeenCalledWith(42, "Snes9x");
       expect(vi.mocked(backend.clearGameCore)).not.toHaveBeenCalled();
       expect(vi.mocked(toaster.toast)).toHaveBeenCalledWith(expect.objectContaining({ body: "Core set to Snes9x" }));
-    });
-
-    it("reset-item false-confirm → DISTINCT restart toast, NOT success", async () => {
-      await setupCoreAction();
-      vi.mocked(backend.clearGameCore).mockResolvedValue({
-        success: true,
-        launch_options: 'flatpak run net.retrodeck.retrodeck "/roms/mario.sfc"',
-        app_id: 888,
-      });
-      vi.mocked(setLaunchOptionsConfirmed).mockResolvedValue(false);
-      render(<RomMPlaySection appId={testAppId} />);
-      await flushAsync();
-      const coreItems = await openCoreMenuAndGetItems(testAppId);
-      vi.mocked(toaster.toast).mockClear();
-      await act(async () => {
-        await coreItems[FOLLOW_SYSTEM_IDX]!.props.onClick?.();
-      });
-      expect(vi.mocked(toaster.toast)).toHaveBeenCalledWith(
-        expect.objectContaining({ body: "Core saved — restart Steam to apply" }),
-      );
-      expect(vi.mocked(toaster.toast)).not.toHaveBeenCalledWith(
-        expect.objectContaining({ body: "Now following the system core" }),
-      );
     });
 
     it("reset-item uninstalled/unbound: success without launch_options/app_id → success toast, no confirm-set", async () => {
@@ -4211,34 +4212,35 @@ describe("RomMPlaySection", () => {
       activeCoreIsDefault: true,
       emulatorDataAvailable: true,
       emulatorDataReason: null,
+      emulatorDataSystem: null,
       emulatorSource: { kind: "retrodeck", starts_games: true },
       emulatorPlatformSystem: null,
       emulators: [
         {
           label: "Snes9x",
-          labels: ["Snes9x"],
-          name: "Snes9x",
-          kind: "libretro",
+          declared_index: null,
+          chosen_in_frontend: false,
+          kind: "core",
           core_so: "snes9x.so",
           emulator: "snes9x.so",
           is_default: true,
-          bakeable: true,
           reason: null,
         },
         {
           label: "BlastEm",
-          labels: ["BlastEm"],
-          name: "BlastEm",
-          kind: "libretro",
+          declared_index: null,
+          chosen_in_frontend: false,
+          kind: "core",
           core_so: "blastem.so",
           emulator: "blastem.so",
           is_default: false,
-          bakeable: true,
           reason: null,
         },
       ],
       platformCoreLabel: null,
       hasGameOverride: false,
+      emulatorStart: null,
+      vanishedPick: null,
     });
 
     const renderWith = async (fileMissingAt: string | null) => {
@@ -4328,33 +4330,34 @@ describe("RomMPlaySection", () => {
         emulators: [
           {
             label: "Snes9x",
-            labels: ["Snes9x"],
-            name: "Snes9x",
-            kind: "libretro",
+            declared_index: null,
+            chosen_in_frontend: false,
+            kind: "core",
             core_so: "snes9x.so",
             emulator: "snes9x.so",
             is_default: true,
-            bakeable: true,
             reason: null,
           },
           {
             label: "BlastEm",
-            labels: ["BlastEm"],
-            name: "BlastEm",
-            kind: "libretro",
+            declared_index: null,
+            chosen_in_frontend: false,
+            kind: "core",
             core_so: "blastem.so",
             emulator: "blastem.so",
             is_default: false,
-            bakeable: true,
             reason: null,
           },
         ],
         emulatorDataAvailable: true,
         emulatorDataReason: null,
+        emulatorDataSystem: null,
         emulatorSource: { kind: "retrodeck", starts_games: true },
         emulatorPlatformSystem: null,
         platformCoreLabel: null,
         hasGameOverride: false,
+        emulatorStart: null,
+        vanishedPick: null,
       });
       vi.mocked(backend.getDiscSelection).mockReset();
       vi.mocked(backend.getDiscSelection).mockResolvedValue({
@@ -4395,13 +4398,13 @@ describe("RomMPlaySection", () => {
         found: true,
         rom_id: 42,
         installed: false,
-        fs_size_bytes: 123456,
         ra_id: 12345,
         achievement_summary: { earned: 3, total: 50, earned_hardcore: 0 },
         bios_status: { platform_slug: "snes", server_count: 1, local_count: 0, all_downloaded: false },
         bios_level: "missing",
         bios_label: "0/3",
       });
+      vi.mocked(backend.getDownloadSize).mockResolvedValue({ size_bytes: 123456 });
       vi.mocked(playSectionUtils.extractBiosInfo).mockReturnValue({
         biosNeeded: true,
         biosLabel: "0/3",
@@ -4482,34 +4485,35 @@ describe("RomMPlaySection", () => {
         activeCoreIsDefault: true,
         emulatorDataAvailable: true,
         emulatorDataReason: null,
+        emulatorDataSystem: null,
         emulatorSource: { kind: "retrodeck", starts_games: true },
         emulatorPlatformSystem: null,
         emulators: [
           {
             label: "Snes9x",
-            labels: ["Snes9x"],
-            name: "Snes9x",
-            kind: "libretro",
+            declared_index: null,
+            chosen_in_frontend: false,
+            kind: "core",
             core_so: "snes9x.so",
             emulator: "snes9x.so",
             is_default: true,
-            bakeable: true,
             reason: null,
           },
           {
             label: "BlastEm",
-            labels: ["BlastEm"],
-            name: "BlastEm",
-            kind: "libretro",
+            declared_index: null,
+            chosen_in_frontend: false,
+            kind: "core",
             core_so: "blastem.so",
             emulator: "blastem.so",
             is_default: false,
-            bakeable: true,
             reason: null,
           },
         ],
         platformCoreLabel: null,
         hasGameOverride: false,
+        emulatorStart: null,
+        vanishedPick: null,
       });
       // 1 disabled compat note + Use System Override + 2 core items (both
       // separators filtered out by isMenuItem).
@@ -4518,11 +4522,11 @@ describe("RomMPlaySection", () => {
       expect(items.filter((i) => i.props.disabled === true)).toHaveLength(1);
       expect(items[0]!.props.disabled).toBe(true);
       // The reset item carries the ✓ (no per-game override) and the fallback
-      // label is the es_systems default (no per-platform override set).
-      expect(items[1]!.props.children).toBe("Use System Override (Snes9x) ✓");
+      // label is the shipped default (no per-platform override set).
+      expect(itemText(items[1]!)).toBe("Use System Override (Snes9x) ✓");
       // The active default core ALSO carries the ✓ (in effect).
-      expect(items[2]!.props.children).toBe("Snes9x (default) ✓");
-      expect(items[3]!.props.children).toBe("BlastEm");
+      expect(itemText(items[2]!)).toBe("Snes9x (default) ✓");
+      expect(itemText(items[3]!)).toBe("BlastEm");
     });
 
     it("showCoreMenu marks the pinned non-default core with ✓ (not the default entry, not the reset item) (#945/#211)", async () => {
@@ -4531,42 +4535,43 @@ describe("RomMPlaySection", () => {
         activeCoreIsDefault: false,
         emulatorDataAvailable: true,
         emulatorDataReason: null,
+        emulatorDataSystem: null,
         emulatorSource: { kind: "retrodeck", starts_games: true },
         emulatorPlatformSystem: null,
         emulators: [
           {
             label: "Snes9x",
-            labels: ["Snes9x"],
-            name: "Snes9x",
-            kind: "libretro",
+            declared_index: null,
+            chosen_in_frontend: false,
+            kind: "core",
             core_so: "snes9x.so",
             emulator: "snes9x.so",
             is_default: true,
-            bakeable: true,
             reason: null,
           },
           {
             label: "BlastEm",
-            labels: ["BlastEm"],
-            name: "BlastEm",
-            kind: "libretro",
+            declared_index: null,
+            chosen_in_frontend: false,
+            kind: "core",
             core_so: "blastem.so",
             emulator: "blastem.so",
             is_default: false,
-            bakeable: true,
             reason: null,
           },
         ],
         platformCoreLabel: null,
         hasGameOverride: true,
+        emulatorStart: null,
+        vanishedPick: null,
       });
       expect(items).toHaveLength(4);
       // A per-game core is pinned → the reset item has NO ✓ …
-      expect(items[1]!.props.children).toBe("Use System Override (Snes9x)");
+      expect(itemText(items[1]!)).toBe("Use System Override (Snes9x)");
       // … the default entry has no ✓ …
-      expect(items[2]!.props.children).toBe("Snes9x (default)");
+      expect(itemText(items[2]!)).toBe("Snes9x (default)");
       // … and only the pinned core carries it.
-      expect(items[3]!.props.children).toBe("BlastEm ✓");
+      expect(itemText(items[3]!)).toBe("BlastEm ✓");
     });
 
     it("showCoreMenu marks the per-platform override core with (system), and only that core (#954)", async () => {
@@ -4578,81 +4583,83 @@ describe("RomMPlaySection", () => {
         activeCoreIsDefault: true,
         emulatorDataAvailable: true,
         emulatorDataReason: null,
+        emulatorDataSystem: null,
         emulatorSource: { kind: "retrodeck", starts_games: true },
         emulatorPlatformSystem: null,
         emulators: [
           {
             label: "Snes9x",
-            labels: ["Snes9x"],
-            name: "Snes9x",
-            kind: "libretro",
+            declared_index: null,
+            chosen_in_frontend: false,
+            kind: "core",
             core_so: "snes9x.so",
             emulator: "snes9x.so",
             is_default: true,
-            bakeable: true,
             reason: null,
           },
           {
             label: "BlastEm",
-            labels: ["BlastEm"],
-            name: "BlastEm",
-            kind: "libretro",
+            declared_index: null,
+            chosen_in_frontend: false,
+            kind: "core",
             core_so: "blastem.so",
             emulator: "blastem.so",
             is_default: false,
-            bakeable: true,
             reason: null,
           },
         ],
         platformCoreLabel: "BlastEm",
         hasGameOverride: false,
+        emulatorStart: null,
+        vanishedPick: null,
       });
       expect(items).toHaveLength(4);
       // The per-platform override core carries (system); a different core does not.
-      expect(items[3]!.props.children).toBe("BlastEm (system)");
-      expect(items[2]!.props.children).toBe("Snes9x (default) ✓");
-      expect(items[2]!.props.children).not.toContain("(system)");
+      expect(itemText(items[3]!)).toBe("BlastEm (system)");
+      expect(itemText(items[2]!)).toBe("Snes9x (default) ✓");
+      expect(itemText(items[2]!)).not.toContain("(system)");
     });
 
     it("Use System Override fallback label is the per-platform override when one is set (#211)", async () => {
       // A per-platform override (BlastEm) is set → the reset item's fallback
-      // label is the per-platform core, NOT the es_systems default. No per-game
+      // label is the per-platform core, NOT the shipped default. No per-game
       // override → the reset item carries the ✓.
       const items = await setupCoreMenuStructure({
         activeCoreLabel: "BlastEm",
         activeCoreIsDefault: false,
         emulatorDataAvailable: true,
         emulatorDataReason: null,
+        emulatorDataSystem: null,
         emulatorSource: { kind: "retrodeck", starts_games: true },
         emulatorPlatformSystem: null,
         emulators: [
           {
             label: "Snes9x",
-            labels: ["Snes9x"],
-            name: "Snes9x",
-            kind: "libretro",
+            declared_index: null,
+            chosen_in_frontend: false,
+            kind: "core",
             core_so: "snes9x.so",
             emulator: "snes9x.so",
             is_default: true,
-            bakeable: true,
             reason: null,
           },
           {
             label: "BlastEm",
-            labels: ["BlastEm"],
-            name: "BlastEm",
-            kind: "libretro",
+            declared_index: null,
+            chosen_in_frontend: false,
+            kind: "core",
             core_so: "blastem.so",
             emulator: "blastem.so",
             is_default: false,
-            bakeable: true,
             reason: null,
           },
         ],
         platformCoreLabel: "BlastEm",
         hasGameOverride: false,
+        emulatorStart: null,
+        vanishedPick: null,
       });
-      expect(items[1]!.props.children).toBe("Use System Override (BlastEm) ✓");
+      expect(itemText(items[1]!)).toBe("Use System Override (BlastEm) ✓");
     });
 
     it("following the system: BOTH the reset item AND the resolved active core carry ✓ (#211)", async () => {
@@ -4664,41 +4671,42 @@ describe("RomMPlaySection", () => {
         activeCoreIsDefault: false,
         emulatorDataAvailable: true,
         emulatorDataReason: null,
+        emulatorDataSystem: null,
         emulatorSource: { kind: "retrodeck", starts_games: true },
         emulatorPlatformSystem: null,
         emulators: [
           {
             label: "Snes9x",
-            labels: ["Snes9x"],
-            name: "Snes9x",
-            kind: "libretro",
+            declared_index: null,
+            chosen_in_frontend: false,
+            kind: "core",
             core_so: "snes9x.so",
             emulator: "snes9x.so",
             is_default: true,
-            bakeable: true,
             reason: null,
           },
           {
             label: "BlastEm",
-            labels: ["BlastEm"],
-            name: "BlastEm",
-            kind: "libretro",
+            declared_index: null,
+            chosen_in_frontend: false,
+            kind: "core",
             core_so: "blastem.so",
             emulator: "blastem.so",
             is_default: false,
-            bakeable: true,
             reason: null,
           },
         ],
         platformCoreLabel: "BlastEm",
         hasGameOverride: false,
+        emulatorStart: null,
+        vanishedPick: null,
       });
-      expect(items[1]!.props.children).toContain("✓");
-      expect(items[1]!.props.children).toBe("Use System Override (BlastEm) ✓");
+      expect(itemText(items[1]!)).toContain("✓");
+      expect(itemText(items[1]!)).toBe("Use System Override (BlastEm) ✓");
       // The resolved active core carries (system) + ✓.
-      expect(items[3]!.props.children).toBe("BlastEm (system) ✓");
+      expect(itemText(items[3]!)).toBe("BlastEm (system) ✓");
       // The default (not active) carries neither.
-      expect(items[2]!.props.children).toBe("Snes9x (default)");
+      expect(itemText(items[2]!)).toBe("Snes9x (default)");
     });
 
     it("per-game core pinned: only the pinned core carries ✓, the reset item does not (#211)", async () => {
@@ -4709,38 +4717,39 @@ describe("RomMPlaySection", () => {
         activeCoreIsDefault: false,
         emulatorDataAvailable: true,
         emulatorDataReason: null,
+        emulatorDataSystem: null,
         emulatorSource: { kind: "retrodeck", starts_games: true },
         emulatorPlatformSystem: null,
         emulators: [
           {
             label: "Snes9x",
-            labels: ["Snes9x"],
-            name: "Snes9x",
-            kind: "libretro",
+            declared_index: null,
+            chosen_in_frontend: false,
+            kind: "core",
             core_so: "snes9x.so",
             emulator: "snes9x.so",
             is_default: true,
-            bakeable: true,
             reason: null,
           },
           {
             label: "BlastEm",
-            labels: ["BlastEm"],
-            name: "BlastEm",
-            kind: "libretro",
+            declared_index: null,
+            chosen_in_frontend: false,
+            kind: "core",
             core_so: "blastem.so",
             emulator: "blastem.so",
             is_default: false,
-            bakeable: true,
             reason: null,
           },
         ],
         platformCoreLabel: "BlastEm",
         hasGameOverride: true,
+        emulatorStart: null,
+        vanishedPick: null,
       });
-      expect(items[1]!.props.children).not.toContain("✓");
-      expect(items[1]!.props.children).toBe("Use System Override (BlastEm)");
-      expect(items[3]!.props.children).toBe("BlastEm (system) ✓");
+      expect(itemText(items[1]!)).not.toContain("✓");
+      expect(itemText(items[1]!)).toBe("Use System Override (BlastEm)");
+      expect(itemText(items[3]!)).toBe("BlastEm (system) ✓");
     });
 
     it("showSteamMenu Properties → SteamClient.Apps.OpenAppSettingsDialog(appId, 'general')", async () => {
@@ -4996,23 +5005,25 @@ describe("RomMPlaySection", () => {
         activeCoreIsDefault: true,
         emulatorDataAvailable: true,
         emulatorDataReason: null,
+        emulatorDataSystem: null,
         emulatorSource: { kind: "retrodeck", starts_games: true },
         emulatorPlatformSystem: null,
         emulators: [
           {
             label: "OnlyOne",
-            labels: ["OnlyOne"],
-            name: "OnlyOne",
-            kind: "libretro",
+            declared_index: null,
+            chosen_in_frontend: false,
+            kind: "core",
             core_so: "x.so",
             emulator: "x.so",
             is_default: true,
-            bakeable: true,
             reason: null,
           },
         ],
         platformCoreLabel: null,
         hasGameOverride: false,
+        emulatorStart: null,
+        vanishedPick: null,
       });
       const { queryByTitle } = render(<RomMPlaySection appId={testAppId} />);
       await flushAsync();
@@ -5027,11 +5038,14 @@ describe("RomMPlaySection", () => {
       activeCoreIsDefault: true,
       emulatorDataAvailable: false,
       emulatorDataReason: reason,
+      emulatorDataSystem: null,
       emulatorSource: source,
       emulatorPlatformSystem: null,
       emulators: [],
       platformCoreLabel: null,
       hasGameOverride: false,
+      emulatorStart: null,
+      vanishedPick: null,
     });
 
     it.each<[EmulatorDataReason, AnsweringSource | null]>([
@@ -5076,16 +5090,510 @@ describe("RomMPlaySection", () => {
     });
   });
 
-  // ------------------------------------------------------------------
-  // G. savefiles_in_content_dir warning banner (#239)
-  // ------------------------------------------------------------------
+  describe("an emulator whose installation could not be established", () => {
+    function coreWithActive(reason: string | null) {
+      return coreInfoFixture({
+        active_core: "genesis_plus_gx_expanded_libretro",
+        active_core_label: "Paprium",
+        platform_core_label: null,
+        has_game_override: true,
+        emulator_data_available: true,
+        emulator_data_reason: null,
+        emulator_data_system: null,
+        emulator_source: { kind: "retrodeck" as const, starts_games: true },
+        platform_system: null,
+        emulators: [
+          {
+            label: "Genesis Plus GX",
+            declared_index: null,
+            chosen_in_frontend: false,
+            kind: "core" as const,
+            core_so: "genesis_plus_gx_libretro",
+            emulator: "genesis_plus_gx_libretro.so",
+            is_default: true,
+            reason: null,
+          },
+          {
+            label: "Paprium",
+            declared_index: null,
+            chosen_in_frontend: false,
+            kind: "core" as const,
+            core_so: "genesis_plus_gx_expanded_libretro",
+            emulator: "genesis_plus_gx_expanded_libretro.so",
+            is_default: false,
+            reason,
+          },
+        ],
+      });
+    }
 
-  describe("savefiles_in_content_dir warning banner (#239)", () => {
-    // The flag reaches the section with the store's save-status fold, and the
-    // backend derives it from a LOCAL retroarch.cfg read — so the banner must
-    // surface even while RomM is unreachable. One test below forces the
-    // connection check offline to pin that.
-    function stubSaveStatus(romId: number, savefilesInContentDir: boolean) {
+    async function mountWith(reason: string | null, emulatorStart: EmulatorStart | null = null) {
+      vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue({
+        found: true,
+        rom_id: 60,
+        platform_slug: "megadrive",
+        rom_file: "paprium.bin",
+      });
+      const core = coreWithActive(reason);
+      vi.mocked(backend.getPlatformCoreInfo).mockResolvedValue(core);
+      vi.mocked(playSectionUtils.extractCoreInfo).mockReturnValue({
+        activeCoreLabel: core.active_core_label,
+        activeCoreIsDefault: false,
+        emulatorDataAvailable: true,
+        emulatorDataReason: null,
+        emulatorDataSystem: null,
+        emulatorSource: core.emulator_source,
+        emulatorPlatformSystem: null,
+        emulators: core.emulators,
+        platformCoreLabel: null,
+        hasGameOverride: true,
+        emulatorStart,
+        vanishedPick: null,
+      });
+      const view = render(<RomMPlaySection appId={testAppId} />);
+      await flushAsync();
+      return view;
+    }
+
+    it("says it once where the start is refused for the same reason", async () => {
+      const { container } = await mountWith("path_unseen", {
+        state: "cannot_start",
+        reason: "path_unseen",
+        entry: "Paprium",
+      });
+      const sentence =
+        "Whether Paprium is installed could not be established: ES-DE looks for it where Tender cannot see.";
+      expect(container.textContent).toContain(sentence);
+      expect(container.textContent!.split(sentence).length - 1).toBe(1);
+    });
+
+    it("says so under the play row, with the cause, when the game launches with it", async () => {
+      const { container } = await mountWith("path_unseen");
+      expect(container.textContent).toContain(
+        "Whether Paprium is installed could not be established: ES-DE looks for it where Tender cannot see.",
+      );
+    });
+
+    it("says nothing where the emulator the game launches with is not one of those", async () => {
+      const { container } = await mountWith(null);
+      // The row is there, so the absence is the note's own.
+      expect(container.querySelector('[title="Emulator Core"]')).not.toBeNull();
+      expect(container.textContent).not.toContain("could not be established");
+    });
+  });
+
+  describe("whether the game's file starts with its emulator (#2195 D2, D22)", () => {
+    const LAUNCH: GameLaunch = {
+      state: "starts",
+      entry: "RPCS3 Directory (Standalone)",
+      system: "ps3",
+      platform_name: "PlayStation 3",
+      file: "Puppeteer.pkg",
+      extension: ".pkg",
+      starts_from: [],
+      other_entries: [],
+      install_in: null,
+      reason: null,
+      contents_unread: false,
+      format_unestablished: false,
+    };
+    const TWO = [standaloneEmu("RPCS3 Shortcut (Standalone)", true), standaloneEmu("RPCS3 Directory (Standalone)")];
+
+    async function mountWith(fields: Partial<ReturnType<typeof playSectionUtils.extractCoreInfo>>, installed = true) {
+      vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue({
+        found: true,
+        rom_id: 61,
+        installed,
+        platform_slug: "ps3",
+        rom_file: "game",
+      });
+      vi.mocked(backend.getPlatformCoreInfo).mockResolvedValue(coreInfoFixture({}));
+      vi.mocked(playSectionUtils.extractCoreInfo).mockReturnValue({
+        activeCoreLabel: "RPCS3 Directory (Standalone)",
+        activeCoreIsDefault: false,
+        emulatorDataAvailable: true,
+        emulatorDataReason: null,
+        emulatorDataSystem: null,
+        emulatorSource: { kind: "retrodeck", starts_games: true },
+        emulatorPlatformSystem: null,
+        emulators: TWO,
+        platformCoreLabel: null,
+        hasGameOverride: true,
+        emulatorStart: { state: "starts", reason: null, entry: "RPCS3 Directory (Standalone)" },
+        vanishedPick: null,
+        ...fields,
+      });
+      const view = render(<RomMPlaySection appId={testAppId} />);
+      await flushAsync();
+      return view;
+    }
+
+    it("a verdict that refuses the start disables Play with its sentence under the row", async () => {
+      const { container } = await mountWith({
+        gameLaunch: { ...LAUNCH, state: "needs_installing", install_in: ["RPCS3 Game Serial (Standalone)"] },
+      });
+      const sentence = "This game has to be installed in RPCS3 Game Serial (Standalone) first.";
+
+      const refusal = container.querySelector<HTMLElement>('.romm-play-section-row [data-testid="emulator-refusal"]');
+      expect(refusal?.textContent).toBe(sentence);
+      expect(capturedPlayButton[capturedPlayButton.length - 1]!.emulatorRefusal).toBe(sentence);
+      expect(container.querySelector('[data-testid="start-note"]')).toBeNull();
+    });
+
+    it("the emulator's own refusal is said before the file's", async () => {
+      const { container } = await mountWith({
+        emulatorStart: {
+          state: "cannot_start",
+          reason: "not_installed",
+          entry: "RPCS3 Directory (Standalone)",
+        },
+        gameLaunch: { ...LAUNCH, state: "needs_installing", install_in: [] },
+      });
+
+      const refusal = container.querySelector<HTMLElement>('[data-testid="emulator-refusal"]');
+      expect(refusal?.textContent).toContain("RPCS3 Directory (Standalone) is not installed");
+      expect(container.textContent).not.toContain("This game has to be installed first.");
+    });
+
+    it("a verdict not established leaves Play on and says why under the row", async () => {
+      const { container } = await mountWith({
+        gameLaunch: { ...LAUNCH, state: "not_established", reason: "catalogue_unread" },
+        emulatorSource: { kind: "retrodeck", starts_games: true },
+      });
+
+      const note = container.querySelector<HTMLElement>('.romm-play-section-row [data-testid="start-note"]');
+      expect(note?.textContent).toBe(
+        "Whether Puppeteer.pkg starts cannot be established: RetroDECK's list of emulators could not be read.",
+      );
+      expect(capturedPlayButton[capturedPlayButton.length - 1]!.emulatorRefusal).toBeNull();
+    });
+
+    it("lists every statement beside a start under the row, each in its own words (#2698 D8)", async () => {
+      const { container } = await mountWith({
+        gameLaunch: {
+          ...LAUNCH,
+          entry: "SwanStation",
+          file: "Game.m3u",
+          extension: ".m3u",
+          reason: "goes_on_file_missing",
+          reason_file: "Disc 2.cue",
+          statements: [
+            { reason: "goes_on_file_missing", file: "Disc 2.cue" },
+            { reason: "opened_format_unread", file: "Disc 3.chd" },
+          ],
+        },
+      });
+
+      const notes = [...container.querySelectorAll<HTMLElement>('.romm-play-section-row [data-testid="start-note"]')];
+      expect(notes.map((note) => note.textContent)).toEqual([
+        "SwanStation can start this game, but goes on without Disc 2.cue: it is missing.",
+        "Whether SwanStation starts this game cannot be established: how it opens Disc 3.chd was not checked.",
+      ]);
+      expect(capturedPlayButton[capturedPlayButton.length - 1]!.emulatorRefusal).toBeNull();
+    });
+
+    it("says under the row what ES-DE leaves unfilled in the command of a start that goes ahead (#2708 D1)", async () => {
+      const { container } = await mountWith({
+        emulatorStart: {
+          state: "starts",
+          reason: null,
+          entry: "RPCS3 Game Serial (Standalone)",
+          remarks: [{ reason: "placeholder_unfilled", placeholder: "%RPCS3_GAMEID%" }],
+        },
+      });
+
+      const notes = [...container.querySelectorAll<HTMLElement>('.romm-play-section-row [data-testid="start-note"]')];
+      expect(notes.map((note) => note.textContent)).toContain("ES-DE leaves %RPCS3_GAMEID% unfilled in this command.");
+      expect(capturedPlayButton[capturedPlayButton.length - 1]!.emulatorRefusal).toBeNull();
+    });
+
+    describe("a platform several of the source's systems answer (#2225 D8)", () => {
+      const SEVERAL = {
+        state: "several",
+        source: "retrodeck",
+        systems: ["mark3", "mastersystem"],
+        platform: "Master System",
+        slug: "sms",
+        folder: "sms",
+      } as const;
+      const NOTE =
+        "RetroDECK has several systems for Master System (mark3, mastersystem), and Tender links its games into none of them.";
+
+      it("says under the row why the game is linked into no frontend folder", async () => {
+        const { container } = await mountWith({
+          emulatorPlatformSystem: { ...SEVERAL, systems: [...SEVERAL.systems] },
+        });
+
+        const notes = [...container.querySelectorAll<HTMLElement>('.romm-play-section-row [data-testid="start-note"]')];
+        expect(notes.map((note) => note.textContent)).toContain(NOTE);
+      });
+
+      it("where the emulator list could not be given, says so too, with no start to refuse", async () => {
+        const { container } = await mountWith({
+          emulatorPlatformSystem: { ...SEVERAL, systems: [...SEVERAL.systems] },
+          emulatorDataAvailable: false,
+          emulatorDataReason: "platform_systems_several",
+          emulatorDataSystem: null,
+          emulators: [],
+          emulatorStart: null,
+        });
+
+        const notes = [...container.querySelectorAll<HTMLElement>('.romm-play-section-row [data-testid="start-note"]')];
+        expect(notes.map((note) => note.textContent)).toContain(NOTE);
+        expect(container.querySelector('[data-testid="emulator-refusal"]')).toBeNull();
+      });
+    });
+
+    it("tells Play while the page's check still runs (#2195 D32)", async () => {
+      await mountWith({ startCheck: { state: "checking" } });
+      expect(capturedPlayButton[capturedPlayButton.length - 1]!.startChecking).toBe(true);
+    });
+
+    it("where the check itself went wrong, writes nothing below Play and leaves it pressable (#2195 D33)", async () => {
+      const { container } = await mountWith({
+        startCheck: { state: "failed", why: "Tender could not check whether this game can start: boom." },
+        gameLaunch: { ...LAUNCH, state: "needs_installing", install_in: [] },
+      });
+
+      expect(container.querySelector('[data-testid="emulator-refusal"]')).toBeNull();
+      expect(container.querySelector('[data-testid="start-note"]')).toBeNull();
+      const play = capturedPlayButton[capturedPlayButton.length - 1]!;
+      expect(play.startCheckFailed).toBe(true);
+      expect(play.emulatorRefusal).toBeNull();
+      expect(play.startChecking).toBe(false);
+    });
+
+    it("tells Play the check no longer runs once it answered (#2195 D32)", async () => {
+      await mountWith({ startCheck: { state: "answered" } });
+      expect(capturedPlayButton[capturedPlayButton.length - 1]!.startChecking).toBe(false);
+    });
+
+    it.each<{ line: string; gameLaunch: GameLaunch }>([
+      {
+        line: "emulator-refusal",
+        gameLaunch: { ...LAUNCH, state: "needs_installing", install_in: ["RPCS3 Game Serial (Standalone)"] },
+      },
+      {
+        line: "start-note",
+        gameLaunch: { ...LAUNCH, state: "not_established", reason: "catalogue_unread" },
+      },
+    ])(
+      "steps through the play row's controls left and right, with the $line line under them no focus stop (#2709 D1)",
+      async ({ line, gameLaunch }) => {
+        const { container } = await mountWith({ gameLaunch });
+        const row = container.querySelector<HTMLElement>(".romm-play-section-row")!;
+        const controls = row.querySelector<HTMLElement>('[data-testid="play-row-controls"]')!;
+        const warning = row.querySelector<HTMLElement>(`[data-testid="${line}"]`)!;
+
+        expect(row.getAttribute("flow-children")).toBe("column");
+        expect(controls.getAttribute("flow-children")).toBe("row");
+        for (const stop of [
+          '[data-testid="play-button"]',
+          'button[title="RomM Actions"]',
+          'button[title="Emulator Core"]',
+          'button[title="Steam Properties"]',
+        ]) {
+          expect(controls.querySelector(stop)).not.toBeNull();
+        }
+
+        expect(controls.contains(warning)).toBe(false);
+        expect(warning.closest("[flow-children]")).toBe(row);
+        expect(warning.hasAttribute("tabindex")).toBe(false);
+        expect(warning.querySelector("button, [tabindex], [flow-children]")).toBeNull();
+      },
+    );
+
+    it("the emulator menu of an installed game asks, as it opens, whether each entry can start it", async () => {
+      vi.mocked(backend.getEmulatorLaunches).mockResolvedValue([]);
+      const { container } = await mountWith({});
+
+      act(() => {
+        container.querySelector<HTMLButtonElement>('button[title="Emulator Core"]')!.click();
+      });
+
+      expect(vi.mocked(backend.getEmulatorLaunches)).toHaveBeenCalledWith(61);
+      expect(lastContextMenuElement()).not.toBeNull();
+    });
+
+    it("the emulator menu of a game that is not installed asks nothing", async () => {
+      vi.mocked(backend.getEmulatorLaunches).mockClear();
+      const { container } = await mountWith({}, false);
+
+      act(() => {
+        container.querySelector<HTMLButtonElement>('button[title="Emulator Core"]')!.click();
+      });
+
+      expect(vi.mocked(backend.getEmulatorLaunches)).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("what stands in the way of the game's emulator (#2195 D5, D7, D21)", () => {
+    async function mountWith(fields: Partial<ReturnType<typeof playSectionUtils.extractCoreInfo>>) {
+      vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue({
+        found: true,
+        rom_id: 61,
+        platform_slug: "ps3",
+        rom_file: "game",
+      });
+      vi.mocked(backend.getPlatformCoreInfo).mockResolvedValue(coreInfoFixture({}));
+      vi.mocked(playSectionUtils.extractCoreInfo).mockReturnValue({
+        activeCoreLabel: "RPCS3 Shortcut (Standalone)",
+        activeCoreIsDefault: true,
+        emulatorDataAvailable: true,
+        emulatorDataReason: null,
+        emulatorDataSystem: null,
+        emulatorSource: { kind: "retrodeck", starts_games: true },
+        emulatorPlatformSystem: null,
+        emulators: [],
+        platformCoreLabel: null,
+        hasGameOverride: false,
+        emulatorStart: null,
+        vanishedPick: null,
+        ...fields,
+      });
+      const view = render(<RomMPlaySection appId={testAppId} />);
+      await flushAsync();
+      return view;
+    }
+
+    it("says why the game cannot start under the play row's controls, inside the row, behind the warning sign, and hands Play the same words", async () => {
+      const { container } = await mountWith({
+        emulators: [standaloneEmu("RPCS3 Shortcut (Standalone)", true), standaloneEmu("RPCS3 Directory (Standalone)")],
+        emulatorStart: { state: "starts", reason: null, entry: "RPCS3 Shortcut (Standalone)" },
+        gameLaunch: {
+          state: "not_this_emulator",
+          entry: "RPCS3 Shortcut (Standalone)",
+          system: "ps3",
+          platform_name: "PlayStation 3",
+          file: "Game.ps3",
+          extension: ".ps3",
+          starts_from: [],
+          other_entries: ["RPCS3 Directory (Standalone)"],
+          install_in: null,
+          reason: "takes_no_folder",
+          contents_unread: false,
+          format_unestablished: false,
+        },
+      });
+      const sentence =
+        "RPCS3 Shortcut (Standalone) cannot start a game installed as a folder. RPCS3 Directory (Standalone) can — choose it in the emulator menu.";
+      const refusal = container.querySelector<HTMLElement>('.romm-play-section-row [data-testid="emulator-refusal"]');
+      const controls = container.querySelector<HTMLElement>('.romm-play-section-row [data-testid="play-row-controls"]');
+      expect(refusal?.textContent).toBe(sentence);
+      // On a line of its own after the controls, not among them.
+      expect(controls!.contains(refusal)).toBe(false);
+      expect(controls!.compareDocumentPosition(refusal!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(refusal!.style.color).toBe("#ffaa00");
+      expect(refusal!.querySelector("svg")).not.toBeNull();
+      // Said once: in the row, not again under it.
+      expect(container.textContent!.split(sentence)).toHaveLength(2);
+      expect(capturedPlayButton[capturedPlayButton.length - 1]!.emulatorRefusal).toBe(sentence);
+    });
+
+    it("points at no emulator menu where the page offers none", async () => {
+      const { container } = await mountWith({
+        emulators: [standaloneEmu("RPCS3 Shortcut (Standalone)", true)],
+        emulatorStart: { state: "starts", reason: null, entry: "RPCS3 Shortcut (Standalone)" },
+        gameLaunch: {
+          state: "not_this_emulator",
+          entry: "RPCS3 Shortcut (Standalone)",
+          system: "ps3",
+          platform_name: "PlayStation 3",
+          file: "Game.ps3",
+          extension: ".ps3",
+          starts_from: [],
+          other_entries: ["RPCS3 Directory (Standalone)"],
+          install_in: null,
+          reason: "takes_no_folder",
+          contents_unread: false,
+          format_unestablished: false,
+        },
+      });
+      const sentence = "RPCS3 Shortcut (Standalone) cannot start a game installed as a folder.";
+      expect(container.textContent).toContain(sentence);
+      expect(container.textContent).not.toContain("emulator menu");
+      expect(capturedPlayButton[capturedPlayButton.length - 1]!.emulatorRefusal).toBe(sentence);
+    });
+
+    it("points at no emulator menu with one emulator and no default, which the page opens only when more than one is listed", async () => {
+      const { container } = await mountWith({
+        activeCoreLabel: null,
+        emulators: [standaloneEmu("RPCS3 Shortcut (Standalone)", false, { reason: "no_find_rule", declared_index: 0 })],
+        emulatorStart: { state: "choose", reason: "no_find_rule", entry: "RPCS3 Shortcut (Standalone)" },
+        gameLaunch: null,
+      });
+      const sentence =
+        "No emulator is the default, because whether RPCS3 Shortcut (Standalone) is installed could not be established (ES-DE has no rule for finding it).";
+      expect(container.textContent).toContain(sentence);
+      expect(container.textContent).not.toContain("emulator menu");
+      expect(capturedPlayButton[capturedPlayButton.length - 1]!.emulatorRefusal).toBe(sentence);
+    });
+
+    it("names a pick that no longer exists, and the user's choice in ES-DE that Tender does not start with", async () => {
+      const { container } = await mountWith({
+        activeCoreLabel: "Genesis Plus GX",
+        emulators: [
+          { ...libretroEmu("gearsystem_libretro", "Gearsystem"), chosen_in_frontend: true },
+          libretroEmu("genesis_plus_gx_libretro", "Genesis Plus GX", true),
+        ],
+        emulatorStart: { state: "starts", reason: null, entry: "Genesis Plus GX" },
+        vanishedPick: {
+          label: "Gone",
+          source: "retrodeck",
+          layer: "game",
+          used: "Genesis Plus GX",
+          used_layer: "default",
+        },
+      });
+      expect(container.textContent).toContain(
+        "Your choice 'Gone' no longer exists in RetroDECK; the default 'Genesis Plus GX' is used.",
+      );
+      expect(container.textContent).toContain("Gearsystem is chosen in ES-DE");
+    });
+
+    it("says nothing and hands Play no refusal where the emulator starts the game", async () => {
+      const { container } = await mountWith({
+        emulatorStart: { state: "starts", reason: null, entry: "RPCS3 Shortcut (Standalone)" },
+      });
+      expect(container.textContent).not.toContain("cannot start");
+      expect(capturedPlayButton[capturedPlayButton.length - 1]!.emulatorRefusal).toBeNull();
+    });
+  });
+
+  describe("a game whose saves are written beside the game file (#2149 D2)", () => {
+    it("has no card above the play row: its SAVES tab says so", async () => {
+      vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue({
+        found: true,
+        rom_id: 42,
+        save_sync_enabled: true,
+      });
+      vi.mocked(backend.getSaveStatus).mockResolvedValue({
+        rom_id: 42,
+        files: [],
+        playtime: {
+          total_seconds: 0,
+          session_count: 0,
+          last_session_start: null,
+          last_session_duration_sec: null,
+          last_played: null,
+        },
+        device_id: "d",
+        last_sync_check_at: null,
+        save_sync_display: { status: "none", label: "No saves", last_sync_check_at: null },
+      });
+      const { container } = render(<RomMPlaySection appId={testAppId} />);
+      await flushAsync();
+
+      // The status a card would have read did land, so its absence is the card's.
+      expect(vi.mocked(backend.getSaveStatus)).toHaveBeenCalledWith(42);
+      expect(container.textContent).not.toContain("No saves");
+      expect(container.textContent).not.toContain("Write Saves to Content Directory");
+      expect(container.firstElementChild).toBe(container.querySelector(".romm-play-section-row"));
+    });
+  });
+
+  describe("the play section's save checks", () => {
+    function stubSaveStatus(romId: number) {
       vi.mocked(backend.getSaveStatus).mockResolvedValue({
         rom_id: romId,
         files: [],
@@ -5098,198 +5606,36 @@ describe("RomMPlaySection", () => {
         },
         device_id: "d",
         last_sync_check_at: null,
-        savefiles_in_content_dir: savefilesInContentDir,
-        save_sync_display: { status: "none", label: "Save sync off — saves in content dir", last_sync_check_at: null },
+        save_sync_display: { status: "none", label: "No saves", last_sync_check_at: null },
       });
     }
 
-    it("renders the WarningCard with the explanatory message when the flag is true", async () => {
+    it("renders the play row as the section's first child", async () => {
       vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue({
         found: true,
         rom_id: 42,
         save_sync_enabled: true,
       });
-      stubSaveStatus(42, true);
+      stubSaveStatus(42);
       const { container } = render(<RomMPlaySection appId={testAppId} />);
       await flushAsync();
-      // Non-vacuous: assert the visible banner copy, not just a flag.
-      expect(container.textContent).toContain("Save sync off");
-      expect(container.textContent).toContain(
-        "This game's saves are written beside the game file, so they can't be synced.",
-      );
-      expect(container.textContent).toContain("RetroArch › Settings › Saving");
-    });
-
-    it("surfaces the banner even when the RomM server is OFFLINE (flag is local)", async () => {
-      vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue({
-        found: true,
-        rom_id: 7,
-        save_sync_enabled: true,
-      });
-      // Server unreachable — the connection effect goes offline, but the
-      // local-derived content-dir flag must still populate the banner.
-      vi.mocked(backend.testConnection).mockResolvedValue({ success: false, message: "" });
-      stubSaveStatus(7, true);
-      const { container } = render(<RomMPlaySection appId={testAppId} />);
-      await flushAsync();
-      // Offline indicator AND the banner are both present.
-      expect(container.textContent).toContain("RomM offline");
-      expect(container.textContent).toContain("Save sync off");
-      expect(container.textContent).toContain("can't be synced");
-    });
-
-    it("does NOT render the banner when the flag is false", async () => {
-      vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue({
-        found: true,
-        rom_id: 42,
-        save_sync_enabled: true,
-      });
-      stubSaveStatus(42, false);
-      const { container } = render(<RomMPlaySection appId={testAppId} />);
-      await flushAsync();
-      expect(container.textContent).not.toContain("Write Saves to Content Directory");
       // The play row still renders (game remains playable).
       expect(container.querySelector('[data-testid="play-button"]')).not.toBeNull();
-      // And it is the container's own first child: the banner-less case must add
-      // no wrapper, or the row stops being where the injected panel puts it.
+      // And it is the container's own first child: the section must add no
+      // wrapper, or the row stops being where the injected panel puts it.
       expect(container.firstElementChild).toBe(container.querySelector(".romm-play-section-row"));
     });
 
-    // The store keeps the content-dir fact whether or not save sync is on, so a
-    // save_sync notification can fold it in for a game whose sync is off — e.g.
-    // after "Delete Local Saves" from this page's own RomM Actions menu, which is
-    // not gated on the setting. The banner is about getting save sync to work,
-    // so it has nothing to say to someone who has save sync switched off.
-    it("does NOT render the banner while save sync is disabled, even once the flag is known", async () => {
-      vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue({
-        found: true,
-        rom_id: 42,
-        save_sync_enabled: false,
-      });
-      const { container } = render(<RomMPlaySection appId={testAppId} />);
-      await flushAsync();
-      stubSaveStatus(42, true);
-
-      await act(async () => {
-        globalThis.dispatchEvent(new CustomEvent("romm_data_changed", { detail: { type: "save_sync", rom_id: 42 } }));
-        await Promise.resolve();
-      });
-      await flushAsync();
-
-      // Assert the fact actually reached the store — otherwise the banner's
-      // absence below would prove nothing.
-      expect(getGameDetail(testAppId).savefilesInContentDir).toBe(true);
-      expect(container.textContent).not.toContain("Write Saves to Content Directory");
-      expect(container.querySelector('[data-testid="play-button"]')).not.toBeNull();
-    });
-
-    it("does NOT render the banner after save sync is re-enabled and the status read fails (#1657)", async () => {
-      vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue({
-        found: true,
-        rom_id: 42,
-        save_sync_enabled: true,
-      });
-      stubSaveStatus(42, true);
-      const { container } = render(<RomMPlaySection appId={testAppId} />);
-      await flushAsync();
-      expect(container.textContent).toContain("can't be synced");
-
-      const dispatchSettings = async (enabled: boolean) => {
-        await act(async () => {
-          globalThis.dispatchEvent(
-            new CustomEvent("romm_data_changed", {
-              detail: { type: "save_sync_settings", save_sync_enabled: enabled },
-            }),
-          );
-          await Promise.resolve();
-        });
-        await flushAsync();
-      };
-      await dispatchSettings(false);
-      vi.mocked(backend.getSaveStatus).mockRejectedValue(new Error("offline"));
-      await dispatchSettings(true);
-
-      expect(getGameDetail(testAppId).saveSyncEnabled).toBe(true);
-      expect(container.textContent).not.toContain("can't be synced");
-    });
-
-    it("does NOT probe getSaveStatus for the flag when save sync is disabled", async () => {
+    it("does NOT probe getSaveStatus when save sync is disabled", async () => {
       vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue({
         found: true,
         rom_id: 42,
         save_sync_enabled: false,
       });
       vi.mocked(backend.testConnection).mockResolvedValue({ success: false, message: "" });
-      const { container } = render(<RomMPlaySection appId={testAppId} />);
+      render(<RomMPlaySection appId={testAppId} />);
       await flushAsync();
       expect(vi.mocked(backend.getSaveStatus)).not.toHaveBeenCalled();
-      expect(container.textContent).not.toContain("Write Saves to Content Directory");
-    });
-
-    // #1682 — the banner is a conditional SIBLING of the play row, never a
-    // branch returning a different root element. Identity is asserted on the DOM
-    // nodes rather than on a mount counter in the CustomPlayButton mock: the
-    // nodes are what React's reconciler actually preserves or replaces, and the
-    // row is the subtree whose remount resets the real play button. Both tests
-    // also assert the banner crossing in and out, so neither can pass by the
-    // flip never happening.
-    it("keeps the play row's DOM nodes when the banner appears (flag lands after first paint)", async () => {
-      vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue({
-        found: true,
-        rom_id: 42,
-        save_sync_enabled: true,
-      });
-      stubSaveStatus(42, false);
-      const { container } = render(<RomMPlaySection appId={testAppId} />);
-      await flushAsync();
-      expect(container.textContent).not.toContain("Write Saves to Content Directory");
-
-      const rowBefore = container.querySelector(".romm-play-section-row");
-      const playButtonBefore = container.querySelector('[data-testid="play-button"]');
-      expect(rowBefore).not.toBeNull();
-      expect(playButtonBefore).not.toBeNull();
-
-      stubSaveStatus(42, true);
-      await act(async () => {
-        globalThis.dispatchEvent(new CustomEvent("romm_data_changed", { detail: { type: "save_sync", rom_id: 42 } }));
-        await Promise.resolve();
-      });
-      await flushAsync();
-
-      expect(container.textContent).toContain("Write Saves to Content Directory");
-      expect(container.querySelector(".romm-play-section-row")).toBe(rowBefore);
-      expect(container.querySelector('[data-testid="play-button"]')).toBe(playButtonBefore);
-    });
-
-    it("keeps the play row's DOM nodes when the banner goes away (save sync switched off)", async () => {
-      vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue({
-        found: true,
-        rom_id: 42,
-        save_sync_enabled: true,
-      });
-      stubSaveStatus(42, true);
-      const { container } = render(<RomMPlaySection appId={testAppId} />);
-      await flushAsync();
-      expect(container.textContent).toContain("Write Saves to Content Directory");
-
-      const rowBefore = container.querySelector(".romm-play-section-row");
-      const playButtonBefore = container.querySelector('[data-testid="play-button"]');
-      expect(rowBefore).not.toBeNull();
-      expect(playButtonBefore).not.toBeNull();
-
-      await act(async () => {
-        globalThis.dispatchEvent(
-          new CustomEvent("romm_data_changed", {
-            detail: { type: "save_sync_settings", save_sync_enabled: false },
-          }),
-        );
-        await Promise.resolve();
-      });
-      await flushAsync();
-
-      expect(container.textContent).not.toContain("Write Saves to Content Directory");
-      expect(container.querySelector(".romm-play-section-row")).toBe(rowBefore);
-      expect(container.querySelector('[data-testid="play-button"]')).toBe(playButtonBefore);
     });
 
     it("logs via debugLog when the save-status read rejects (non-vacuous catch)", async () => {
@@ -5298,13 +5644,11 @@ describe("RomMPlaySection", () => {
         rom_id: 42,
         save_sync_enabled: true,
       });
-      // Reject from getSaveStatus — the connection check's catch must log, and
-      // the banner must stay hidden (flag defaults to false).
+      // Reject from getSaveStatus — the connection check's catch must log.
       vi.mocked(backend.getSaveStatus).mockRejectedValue(new Error("cfgfail"));
-      const { container } = render(<RomMPlaySection appId={testAppId} />);
+      render(<RomMPlaySection appId={testAppId} />);
       await flushAsync();
       expect(vi.mocked(backend.debugLog)).toHaveBeenCalledWith(expect.stringContaining("background save check error"));
-      expect(container.textContent).not.toContain("Write Saves to Content Directory");
     });
   });
 
@@ -5323,8 +5667,6 @@ describe("RomMPlaySection", () => {
       rom_name: "Test ROM",
       platform_name: "SNES",
       file_path: "/roms/test.sfc",
-      app_id: null,
-      launch_options: "",
     });
 
     it("happy: an uninstalled ROM with a known size renders the SPACE REQUIRED cell with the formatted value", async () => {
@@ -5332,14 +5674,14 @@ describe("RomMPlaySection", () => {
         found: true,
         rom_id: 1395,
         installed: false,
-        fs_size_bytes: 123456,
       });
+      vi.mocked(backend.getDownloadSize).mockResolvedValue({ size_bytes: 123456 });
       const { container } = render(<RomMPlaySection appId={testAppId} />);
       await flushAsync();
 
       expect(container.textContent).toContain("SPACE REQUIRED");
       // Non-vacuous: the cell carries the formatBytes-formatted value, and
-      // formatBytes was handed the raw byte count from the cached detail.
+      // formatBytes was handed the raw byte count from the live read.
       expect(container.textContent).toContain("123456bytes");
       expect(vi.mocked(formatters.formatBytes)).toHaveBeenCalledWith(123456);
     });
@@ -5349,8 +5691,8 @@ describe("RomMPlaySection", () => {
         found: true,
         rom_id: 1395,
         installed: true,
-        fs_size_bytes: 123456,
       });
+      vi.mocked(backend.getDownloadSize).mockResolvedValue({ size_bytes: 123456 });
       const { container } = render(<RomMPlaySection appId={testAppId} />);
       await flushAsync();
 
@@ -5362,20 +5704,49 @@ describe("RomMPlaySection", () => {
         found: true,
         rom_id: 1395,
         installed: false,
-        fs_size_bytes: null,
       });
+      vi.mocked(backend.getDownloadSize).mockResolvedValue({ size_bytes: null });
       const { container } = render(<RomMPlaySection appId={testAppId} />);
       await flushAsync();
 
       expect(container.textContent).not.toContain("SPACE REQUIRED");
     });
 
-    it("hidden when size absent: an uninstalled ROM with no fs_size_bytes field does NOT render the cell", async () => {
+    it("hidden when size zero: an uninstalled ROM RomM states 0 bytes for does NOT render the cell", async () => {
       vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue({
         found: true,
         rom_id: 1395,
         installed: false,
       });
+      vi.mocked(backend.getDownloadSize).mockResolvedValue({ size_bytes: 0 });
+      const { container } = render(<RomMPlaySection appId={testAppId} />);
+      await flushAsync();
+
+      expect(container.textContent).not.toContain("SPACE REQUIRED");
+      expect(container.textContent).not.toContain("0bytes");
+    });
+
+    it("shown at the smallest positive size: an uninstalled ROM of 1 byte renders the cell", async () => {
+      vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue({
+        found: true,
+        rom_id: 1395,
+        installed: false,
+      });
+      vi.mocked(backend.getDownloadSize).mockResolvedValue({ size_bytes: 1 });
+      const { container } = render(<RomMPlaySection appId={testAppId} />);
+      await flushAsync();
+
+      expect(container.textContent).toContain("SPACE REQUIRED");
+      expect(container.textContent).toContain("1bytes");
+    });
+
+    it("hidden when size absent: an uninstalled ROM whose size RomM does not state does NOT render the cell", async () => {
+      vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue({
+        found: true,
+        rom_id: 1395,
+        installed: false,
+      });
+      vi.mocked(backend.getDownloadSize).mockResolvedValue({ size_bytes: null });
       const { container } = render(<RomMPlaySection appId={testAppId} />);
       await flushAsync();
 
@@ -5388,8 +5759,8 @@ describe("RomMPlaySection", () => {
         found: true,
         rom_id: 1395,
         installed: false,
-        fs_size_bytes: 123456,
       });
+      vi.mocked(backend.getDownloadSize).mockResolvedValue({ size_bytes: 123456 });
       const { container } = render(<RomMPlaySection appId={testAppId} />);
       await flushAsync();
       expect(container.textContent).toContain("SPACE REQUIRED");
@@ -5401,8 +5772,8 @@ describe("RomMPlaySection", () => {
         found: true,
         rom_id: 1395,
         installed: true,
-        fs_size_bytes: 123456,
       });
+      vi.mocked(backend.getDownloadSize).mockResolvedValue({ size_bytes: 123456 });
       await act(async () => {
         emitHostEvent<DownloadCompleteEvent>("download_complete", downloadComplete(1395));
         await Promise.resolve();
@@ -5416,8 +5787,8 @@ describe("RomMPlaySection", () => {
         found: true,
         rom_id: 1395,
         installed: false,
-        fs_size_bytes: 123456,
       });
+      vi.mocked(backend.getDownloadSize).mockResolvedValue({ size_bytes: 123456 });
       await act(async () => {
         globalThis.dispatchEvent(new CustomEvent("romm_rom_uninstalled", { detail: { rom_id: 1395 } }));
         await Promise.resolve();
@@ -5431,8 +5802,8 @@ describe("RomMPlaySection", () => {
         found: true,
         rom_id: 1395,
         installed: false,
-        fs_size_bytes: 123456,
       });
+      vi.mocked(backend.getDownloadSize).mockResolvedValue({ size_bytes: 123456 });
       const { container } = render(<RomMPlaySection appId={testAppId} />);
       await flushAsync();
       expect(container.textContent).toContain("SPACE REQUIRED");
@@ -5557,6 +5928,45 @@ describe("RomMPlaySection", () => {
       expect(vi.mocked(backend.getSgdbResolution)).not.toHaveBeenCalled();
       expect(vi.mocked(toaster.toast)).toHaveBeenCalledWith(
         expect.objectContaining({ body: "Failed to refresh artwork" }),
+      );
+    });
+
+    it("says the connection was lost where applying the artwork loses it (#2776 D3)", async () => {
+      vi.mocked(backend.getSgdbResolution).mockResolvedValue({ decision: "resolved", sgdb_id: 42 });
+      const items = await openMenu();
+      vi.mocked(backend.getArtworkSlots)
+        .mockResolvedValueOnce(withRows({ cover: "chosen" }))
+        .mockRejectedValueOnce(new HostTransportError("connection_lost", "socket closed"));
+      vi.mocked(toaster.toast).mockClear();
+      await act(async () => {
+        await items[0]!.props.onClick?.();
+      });
+      expect(vi.mocked(backend.refreshSgdbArtwork)).toHaveBeenCalledWith(77, 42);
+      expect(vi.mocked(toaster.toast)).toHaveBeenCalledWith(
+        expect.objectContaining({ body: "Failed to refresh artwork: the connection to Tender's backend was lost." }),
+      );
+    });
+
+    it.each([
+      ["an endpoint that raised", new HostTransportError("backend_exception", "KeyError"), "Failed to refresh artwork"],
+      [
+        "a stranded panel",
+        new HostTransportError("stranded_panel", "Tender was restarted — restart Steam to use it again."),
+        "Tender was restarted — restart Steam to use it again.",
+      ],
+    ])("words %s as D9 says and logs what it caught (#2776)", async (_kind, error, body) => {
+      vi.mocked(backend.getSgdbResolution).mockResolvedValue({ decision: "resolved", sgdb_id: 42 });
+      const items = await openMenu();
+      vi.mocked(backend.getArtworkSlots)
+        .mockResolvedValueOnce(withRows({ cover: "chosen" }))
+        .mockRejectedValueOnce(error);
+      vi.mocked(toaster.toast).mockClear();
+      await act(async () => {
+        await items[0]!.props.onClick?.();
+      });
+      expect(vi.mocked(toaster.toast)).toHaveBeenCalledWith(expect.objectContaining({ body }));
+      expect(vi.mocked(backend.debugLog)).toHaveBeenCalledWith(
+        expect.stringContaining(`handleRefreshArtwork: the refresh failed: ${String(error)}`),
       );
     });
   });
@@ -5874,6 +6284,15 @@ async function openRomMMenuAndGetItems(_appId: number): Promise<MenuItemElement[
   const el = calls[calls.length - 1]?.[0] as ReactElement | undefined;
   if (!el) throw new Error("No context menu shown");
   return getMenuItemsFromElement(el).filter(isMenuItem);
+}
+
+/** A menu item's text, read through the coloured span the entry that starts is drawn in. */
+function itemText(item: MenuItemElement): unknown {
+  const child = item.props.children;
+  if (typeof child === "object" && child !== null && "props" in child) {
+    return (child as ReactElement<{ children?: unknown }>).props.children;
+  }
+  return child;
 }
 
 async function openCoreMenuAndGetItems(_appId: number): Promise<MenuItemElement[]> {

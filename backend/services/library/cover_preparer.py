@@ -15,9 +15,11 @@ cover fingerprints).
 reporter.SyncReporter` holds the same seam for a different question — turning a
 staged cover path into the published grid name at each chunk's commit
 (``finalize_cover_path``) — so the package's ``artwork`` confinement names two
-owners, and ``scripts/check_seam_owner.py`` enforces exactly that pair. What the
-cut settled is narrower and complete: :class:`~services.library.
-sync_orchestrator.SyncOrchestrator` holds no ``ArtworkManager`` at all.
+owners, and ``scripts/check_seam_owner.py`` enforces exactly that pair. No other
+part of the run holds an ``ArtworkManager``: :class:`~services.library.
+sync_preview.SyncPreview` and :class:`~services.library.unit_apply.UnitApplier`
+ask this module for covers, and :class:`~services.library.sync_orchestrator.
+SyncOrchestrator` has no cover question.
 
 **The direction of that split is the reason this is not part of the artwork
 service.** The delta vocabulary a cover decision is made in here —
@@ -54,7 +56,7 @@ class CoverPreparerConfig:
 
     Holds the ``ArtworkManager`` peer every cover operation is delegated to, the
     shared :class:`LibrarySyncStateBox` the cancel signal is read from, and the
-    orchestrator-supplied ``emit_progress`` callback the cover phases narrate
+    ``SyncProgress.emit_progress`` callback the cover phases narrate
     through.
 
     What is absent is the contract: no Unit-of-Work factory, no event loop, no
@@ -87,11 +89,11 @@ class CoverPreparer:
         """Download artwork for the shortcuts about to be emitted and stamp each
         emitted entry's ``cover_path`` in place.
 
-        Only the ROMs that actually get a shortcut (representatives + grandfathered
-        siblings) are fetched — no eager covers for versions with no shortcut. A
-        rebind entry pulls its cover from the representative it binds
-        (``BIND_ROM_ID_KEY``), whose raw dict is the one present in *unit_roms*.
-        A no-op when nothing is emitted.
+        Only the ROMs that actually get a shortcut (new representatives and the
+        bound siblings that keep theirs) are fetched — no eager covers for
+        versions with no shortcut. A rebind entry pulls its cover from the
+        representative it binds (``BIND_ROM_ID_KEY``), whose raw dict is the one
+        present in *unit_roms*. A no-op when nothing is emitted.
 
         Returns the confirmed cover fingerprints — ``rom_id → applied cover
         source`` for every ROM whose cache the download resolved (fresh

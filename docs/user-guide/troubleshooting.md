@@ -90,6 +90,37 @@ controller were among those not found: tap the buttons instead. Under the other 
 update: where it names Decky Loader alone, the update is Decky Loader's; where Tender started before Steam was ready,
 restart Steam; and where it asks for a report, send one with the names.
 
+## Main Says "Steam has changed"
+
+**Symptom**: Tender's panel works, and Main shows a notice titled "Steam has changed": "This Steam version is missing
+parts Tender uses. Not working: …. Please report this." — or, where nothing you can see is affected, "Everything still
+works; please report this."
+
+**Explanation**: When it starts, Tender looks up the parts of Steam it uses. Some were not found in the Steam version
+you are running, and the notice names what does not work without them — for example setting artwork, starting a game or
+Tender's notifications. Everything else works as usual. The notice can appear a moment after the panel opens: some of
+Steam's parts are looked up only once Steam has finished starting.
+
+**What to do**: Report it, and include Tender's log, which names every part that was missing
+(`grep "start-up check" ~/.local/state/romm-tender/backend.log | tail -n 5`). If **Log Level** in **Settings ›
+Advanced** is set to **Error**, set it back to **Warn** and restart Steam first, or the line is not written. What fixes
+it is a newer Tender, or, where you also run Decky Loader, possibly a newer Decky Loader; where the log line names a
+repair, it names which. The notice has no button because there is nothing to do inside Tender.
+
+## Tender's Quick Access Entry Is Missing
+
+**Symptom**: A notification says "Tender couldn't add its Quick Access entry with this Steam version. Please report
+this.", and Tender's entry is not in the Quick Access menu.
+
+**Explanation**: The part of Steam that Tender's entry is put into was not found in this Steam version, so the panel
+cannot be opened. Where nothing else is missing, Tender keeps running without it: its section on a game's page, the
+check before a game starts and the save sync around a game still run. A library sync and Sync All Saves start from the
+panel, so they cannot be started until the entry is back. Where something Tender needs to draw its panel is missing as
+well, none of these run, and the log names what was missing.
+
+**What to do**: Report it, with Tender's log. Where Steam's notifications are affected as well, no notification appears,
+and the log alone says so.
+
 ## Tender Says It Was Restarted
 
 **Symptom**: A notification says "Tender was restarted", and Tender's panel shows only one of two notes, on every page:
@@ -384,42 +415,82 @@ path.
 Where RomM has no file, **Download again** is greyed out in the menu too, and **Forget this download** is the action
 left: it clears the record of the download without touching any file.
 
-### The download has no launchable file
+### The download has to be installed first
 
-**Symptom**: The download finished, but pressing Play shows a toast saying the download has no file the emulator can
-launch. The game's detail page repeats it under **ROM File**.
+**Symptom**: The download finished, but **Play** is off and the line under it says the game has to be installed in an
+emulator first. Steam's own Play on the shortcut says the same.
 
 **What happened**: Some titles are distributed as an _installer_ rather than as playable content. The clearest case is a
 PS3 game shipped as a `.pkg` (plus a `.rap` licence file): the game is sealed inside the package until an emulator
-installs it, so there is nothing for a shortcut to launch. The same applies to a disc rip that arrived as raw `.bin`
-tracks with no `.cue` or `.gdi` alongside them.
-
-Rather than write a launch command that cannot work, Tender leaves the shortcut without one and says so. **Your download
-is not deleted** — the files are on disk exactly where the ROM would normally live.
+installs it, so there is nothing for a shortcut to start. Whether a file starts is what the emulator source answers,
+asked each time the game's page opens. A file the emulator source cannot judge — a disc rip that arrived as raw `.bin`
+tracks with no `.cue` or `.gdi` beside them, say — keeps **Play** on, and the line says what could not be established
+and, where ES-DE would not list the file under its name, which names it lists. **Your download is not deleted** — the
+files are on disk exactly where the ROM would normally live.
 
 **Fix**: Install the content in the emulator yourself. For a PS3 `.pkg`, that is RetroDECK's documented procedure — open
 **RetroDECK › Configurator › Open Emulator › RPCS3**, use **File › Install Packages (PKG)**, point it at the downloaded
 `.pkg`, and install the `.rap` licence the same way. Launching from Steam once a package is installed is not supported
 yet; start it from RPCS3 in the meantime.
 
+Where the line says another emulator of the system starts the file, choose that emulator in the game's emulator menu;
+the menu says, for each emulator, whether it can start the game.
+
 To find the files, open the game's detail page — the **ROM File** section shows the filename the download produced.
+
+### Play says "Couldn't start the game"
+
+**Symptom**: Pressing Play — Tender's or Steam's own — starts nothing, and a notification says _"Tender isn't responding
+— couldn't start the game."_ or _"Couldn't start the game: …"_ with what went wrong.
+
+**What happened**: Tender starts every game itself, at the moment you press Play: it asks the emulator source how the
+game starts and hands that to the game's shortcut for that one start. When Tender does not answer, or something stops it
+from handing the start over, nothing starts — a shortcut started without Tender runs nothing.
+
+**Fix**: Make sure Tender is running (its panel opens in the QAM) and press Play again. If the message names something
+else, it says what stood in the way.
 
 ### Play asks whether to launch with local saves
 
-**Symptom**: You start a game — with **Play** on its detail page, where the button reads **Checking saves...** or
-**Syncing saves...**, or with Steam's own Play or a link — and after a wait a **Save Sync Unavailable** dialog asks
-"Couldn't check your saves in time — launch with local saves?".
+**Symptom**: You start a game — with **Play** on its detail page, where the button reads **Preparing...**, or with
+Steam's own Play or a link — and after a wait a **Save Sync Unavailable** dialog asks "Couldn't check your saves in time
+— launch with local saves?".
 
-**What happened**: Before a game starts, Tender checks its saves, and every step of that check has a time limit — about
-fifteen seconds for the steps that fetch or sync saves with RomM, about five for every other step. A step that got no
-answer in time ends in this dialog, so a start never waits without end. Either Tender's backend is not answering, or
-RomM is slow.
+**What happened**: Before a game starts, Tender checks what the start needs, its saves among them, and every step of
+that check but the save sync itself has a time limit — about fifteen seconds for reading how the game's saves are set up
+on RomM, about five for every other step. A step that got no answer in time ends in this dialog, so a start never waits
+without end. Either Tender's backend is not answering, or RomM is slow. A save sync that takes long asks a different
+question — see [Play is waiting for a save sync](#play-is-waiting-for-a-save-sync).
 
-**Fix**: **Launch Anyway** starts the game on the save already on the device; the next sync with RomM detects any
-difference between that save and the server's. **Cancel** starts nothing, and on the detail page the button returns to
-**Play**. If the dialog appears on every start, Tender's backend is not running or not answering, or RomM is too slow to
-answer in time. If it is the backend, start it with `systemctl --user restart romm-tender`; if the panel still does not
-answer, restart Steam.
+**Fix**: **Launch Anyway** starts the game on the save already on the device; the sync after the game compares that save
+with the server's; where both changed, it tells you, and you choose which to keep before the next start. **Cancel**
+starts nothing, and on the detail page the button returns to **Play**. If the dialog appears on every start, Tender's
+backend is not running or not answering, or RomM is too slow to answer in time. If it is the backend, start it with
+`systemctl --user restart romm-tender`; if the panel still does not answer, restart Steam.
+
+### Play is waiting for a save sync
+
+**Symptom**: You start a game — with **Play** on its detail page, where the button reads **Preparing...** or, once the
+sync has begun, **Syncing saves...**, or with Steam's own Play or a link — and after about fifteen seconds a **Waiting
+for Save Sync** dialog names why the start is held up and offers **Wait**, **Play Anyway** and **Cancel**.
+
+**What happened**: The save sync before the start is not done yet. The dialog says why: another save sync is still
+running (**Sync All Saves Now**, the sync after the last game, a manual sync, or the sync of another start), Tender is
+still busy with this game's saves, this game's saves are still syncing with RomM, or Tender is not answering.
+
+**Fix**:
+
+- **Wait** waits about fifteen seconds more. If the sync finishes in that time, the start goes on; if not, the dialog
+  comes back.
+- **Play Anyway** stops this game's sync and starts the game on the save already on the device. A save the sync had
+  already put in place stays; one it was still downloading, or had not reached yet, stays on RomM, and the sync after
+  the game compares that save with the server's; where both changed, it tells you, and you choose which to keep before
+  the next start.
+- **Cancel** starts nothing, and this game's sync runs to its end.
+
+If the sync finishes with nothing to ask while the dialog is open, it changes to **Saves Ready** with **Play** and
+**Cancel** — the game never starts by itself. If Tender is not answering on every start, restart its backend with
+`systemctl --user restart romm-tender`.
 
 ### Controller works in RetroArch's menu but not in the game
 
@@ -443,28 +514,86 @@ one, on purpose.
 invisible. Started on Wayland, RetroArch opens such a window, and so can a standalone emulator that supports Wayland;
 Steam cannot tell that it belongs to the running game, and it applies Steam Input's Desktop Layout to every controller:
 the Deck's built-in controls act as mouse and keyboard, and the game gets no controller input at all. So Tender starts
-RetroDECK with `flatpak run --nosocket=wayland`, which leaves it no Wayland connection and makes every emulator draw
-through XWayland, where Steam sees the window and applies the game's controller configuration. In Gaming Mode games
-already draw through gamescope's XWayland, so nothing changes there.
+every Flatpak emulator with `flatpak run --nosocket=wayland`, which leaves it no Wayland connection and makes every
+emulator draw through XWayland, where Steam sees the window and applies the game's controller configuration. Under
+Steam's 64-bit client Steam sees the window but cannot tell that it belongs to the game; what Tender does about that is
+under
+[The controller acts as mouse and keyboard in a game in Desktop Mode](#the-controller-acts-as-mouse-and-keyboard-in-a-game-in-desktop-mode).
+In Gaming Mode games already draw through gamescope's XWayland, so nothing changes there.
 
 This is a workaround for a Steam limitation
 ([ValveSoftware/steam-for-linux#8020](https://github.com/ValveSoftware/steam-for-linux/issues/8020)). It will be removed
 once Steam handles Wayland windows; that is tracked in [#2271](https://github.com/danielcopper/romm-tender/issues/2271).
 
-Shortcuts an earlier version of Tender made need nothing from you: Tender writes an installed game's launch command
-again when Tender's panel loads, after every sync, and just before the game starts, so an existing shortcut normally
-carries the new command by its next launch.
+Shortcuts an earlier version of Tender made need nothing from you: every start asks for the command afresh, so the next
+start of any game carries it.
 
-### The Steam button opens no overlay in Desktop Mode
+### The controller acts as mouse and keyboard in a game in Desktop Mode
 
-**Symptom**: In Desktop Mode, pressing the Steam button while a RetroDECK game is running opens no in-game overlay. Big
-Picture's own menu opens instead, behind the game's window, so nothing seems to happen.
+**Symptom**: In Desktop Mode, a game started from Tender is running and its window has focus, but the Deck's controls
+act as mouse and keyboard. The game's buttons do the wrong things, and RetroArch's menu does not open with L3 and R3.
 
-**Why**: Outside Gaming Mode, Steam draws its overlay inside the game's own process, and that does not work for a game
-running in a Flatpak sandbox, which is how RetroDECK runs. This is a known limitation of Steam with Flatpak games
-([flatpak/flatpak#1756](https://github.com/flatpak/flatpak/issues/1756),
-[ValveSoftware/steam-for-linux#8952](https://github.com/ValveSoftware/steam-for-linux/issues/8952)), not something
-Tender can change.
+**Why**: Steam's 64-bit client, which Steam may switch to without being asked, cannot tell that a window a Flatpak draws
+belongs to the running game, and RetroDECK is a Flatpak. Steam then gives the window its Desktop layout, which turns the
+controls into a mouse and a keyboard. Steam's 32-bit client and Gaming Mode are not affected. Valve tracks this in its
+steam-for-linux tracker as issue `13053`.
+
+**What Tender does**: While Steam's 64-bit client runs in Desktop Mode, Tender's backend watches which window has focus.
+When a game's window that Steam cannot place has it, the backend tells Steam to load that game's controller layout. When
+focus moves on to Big Picture, the desktop or a game's window Steam places itself, it tells Steam once which layout that
+window gets and then hands the choice back to Steam, which decides by itself from then on — so a game Steam places
+itself, and its in-game overlay, are left to Steam. When the backend stops while a game's layout is still forced, it
+hands the choice back to Steam. Under the 32-bit client and in Gaming Mode it does nothing. It reaches Steam the same
+way Tender's panel does, so while the panel is not loaded into Steam it does nothing either. How it works is in
+[Controller focus in Desktop Mode](../architecture/controller-focus.md).
+
+If the layout is still wrong, look at the backend's log with
+`journalctl --user -u romm-tender | grep "controller focus"`:
+
+- **"Steam's 64-bit client runs outside gamescope; watching"**: the watcher is at work for the Steam that runs now.
+- **"not watching, the X libraries could not be loaded"**: on Debian, Ubuntu, Linux Mint and openSUSE, one library
+  Tender needs comes in a package of its own. Install it with `sudo apt install libxcb-res0` or
+  `sudo zypper install libxcb-res0`, then restart the backend with `systemctl --user restart romm-tender`.
+- **"not watching, TENDER_FOCUS_WATCHER=off is set"**: you switched it off; see below.
+- **"not watching, the panel is not loaded into Steam"**: the watcher has no way to reach Steam in this run.
+- **"not watching, …"** with any other reason: the backend could not reach the desktop session's display. It tries again
+  every few seconds, and again after Steam restarts.
+- **"Steam could not be handed the input id yet; trying again"**: the backend's connection to Steam is not there at the
+  moment. It tries again every few seconds for as long as that lasts.
+
+If the backend was stopped without the chance to clean up while a game's layout was forced, the backend clears that
+layout as soon as it is running again: its first look at the focused window hands the choice back to Steam.
+
+**Switching it off**: To see how things behave without it, switch the watcher off with an override of the backend's
+unit:
+
+```bash
+systemctl --user edit romm-tender
+```
+
+Add these two lines and save:
+
+```ini
+[Service]
+Environment=TENDER_FOCUS_WATCHER=off
+```
+
+Then restart the backend with `systemctl --user restart romm-tender`. To switch it on again, run
+`systemctl --user edit romm-tender` once more, delete the two lines, save, and restart the backend.
+
+### The Steam button opens only Steam's main menu in Desktop Mode
+
+**Symptom**: In Desktop Mode, pressing the Steam button while a RetroDECK game is running opens only Steam's main menu,
+and it opens behind the game's window, so nothing seems to happen. There is no in-game overlay and no menu for the game,
+so there is no **Exit Game** and no controller layout page for it. Steam+X opens no on-screen keyboard over the game
+either.
+
+**Why**: Steam's menu for a game follows its in-game overlay, and the overlay cannot work inside a Flatpak sandbox,
+which is how RetroDECK runs: from there it reports the sandbox's own process number, which Steam then looks for among
+the computer's processes and does not find. This holds under both of Steam's clients, and Tender cannot change it. It is
+a known limitation of Steam with Flatpak games ([flatpak/flatpak#1756](https://github.com/flatpak/flatpak/issues/1756),
+[ValveSoftware/steam-for-linux#8952](https://github.com/ValveSoftware/steam-for-linux/issues/8952)). The missing
+on-screen keyboard is a limitation Tender cannot change either.
 
 **Fix**: Leave the game through the emulator itself. In RetroArch, press Start and Select together: RetroDECK sets that
 as RetroArch's quit combination, and it quits RetroArch at once. It does not ask first, so pressing both by accident
@@ -506,6 +635,19 @@ source's settings file.
 **Fix**: Start that emulator once, so it writes its settings file. If the file is there and cannot be read, check that
 it is readable, or reset that emulator in RetroDECK. Tender syncs no save at a place the emulator's own settings did not
 name ([Save Sync](save-sync.md#save-file-location)).
+
+### A save action says the game is running
+
+**Symptom**: **Sync All Saves Now** ends with "_\<game\>_ was skipped because it is running", or a press on a game's
+page — **Sync Save Files** or **Delete Local Saves** in the **RomM Actions** menu, or a slot or a version on the
+**Saves** tab — says "_\<game\>_ is running. Quit it first."
+
+**What happened**: Steam lists that game as starting, running or exiting, and Tender changes no save of a game while it
+runs ([While a game is running](save-sync.md#while-a-game-is-running)).
+
+**Fix**: Quit the game. Its saves sync after it exits, as long as **Sync after exit** is on; then the press works again.
+A press refused right after you quit may have found the game still listed as exiting; try again a moment later. If no
+game is running and the message still names one, Steam's list could not be read the way Tender expects: restart Steam.
 
 ### Auto-sync is disabled
 
@@ -612,13 +754,13 @@ nothing to sync.
   or, if that save had changed since its last sync, you were asked first.
 - Whether the other device uploaded to the same save slot. Each device syncs the slot that is active for the game on it;
   the game's **Saves** tab shows which one that is.
-- Whether the message "Tender isn't responding — started without syncing saves." appeared. It comes only with a start
-  through Steam's own Play or a `steam://rungameid` link: Tender did not answer within about five seconds of the start,
-  so the game started without the sync before it.
 - Whether you chose **Launch Anyway** in the **Save Sync Unavailable** dialog. It asks when the sync before the start
   failed, or when a step of the check before it got no answer in time, and Launch Anyway starts the game on the save
   already on the device — see
   [Play asks whether to launch with local saves](#play-asks-whether-to-launch-with-local-saves).
+- Whether you chose **Play Anyway** in the **Waiting for Save Sync** dialog. It stops the sync before the start, so a
+  newer save it was still downloading, or had not reached yet, stayed on RomM — see
+  [Play is waiting for a save sync](#play-is-waiting-for-a-save-sync).
 - Whether save sync covers the game at all —
   [When save sync does nothing, and why](save-sync-support-matrix.md#when-save-sync-does-nothing-and-why).
 
@@ -653,11 +795,17 @@ certain the small/empty local file is the one you want to keep — that uploads 
 If you need to recover a save by hand, look in the `.romm-backup` folder inside your saves directory (e.g.
 `<saves_path>/gba/.romm-backup/`): every file Tender moves aside is timestamped there. Tender moves a save aside
 whenever it is about to be overwritten or removed — not just when resolving a conflict with **Use Server**, but also
-when you switch save slots and when the setup wizard copies an archived save (one uploaded without a slot) into a slot.
+when the setup wizard copies an archived save (one uploaded without a slot) into a slot. When you switch save slots,
+every save file of the game is moved aside, the ones the new slot replaces included, before the new slot's saves are
+downloaded. If one of the new slot's saves fails to download, the game may find no save under that name until its next
+sync; before the game starts, that sync runs while **Sync before launch** is on and RomM can be reached. If a save can't
+be moved aside when you switch slots, the switch stops and the slot you were on stays active; you're told which saves,
+if any, were already moved into `.romm-backup`. If the `.romm-backup` folder itself can't take backups, the switch is
+refused before anything moves, and you're told the folder is the problem.
 
 Backups are **not** kept forever. The folder keeps the **newest 10 backups per save file**; older ones are pruned the
-next time that same save is moved aside. Backups of a different save file are never pruned to make room. If you want to
-keep a particular recovery copy long-term, move it out of `.romm-backup` yourself.
+next time that same save is moved aside (one that can't be removed is kept). Backups of a different save file are never
+pruned to make room. If you want to keep a particular recovery copy long-term, move it out of `.romm-backup` yourself.
 
 ## Artwork Missing
 
@@ -776,15 +924,15 @@ it, and whatever can be done with it. Most rows offer one action, Other non-Stea
 whitelist, and Recovery bundles offers none at all. The six rows are **Tender's shortcuts**, **Installed ROMs**, **Grid
 images**, **Other non-Steam games**, **Gone from RomM** and **Recovery bundles**.
 
-A count shows a small spinner while it is being read, and a dash if it could not be read. Two counts cost a backend
-scan, which sends no request to RomM, so they read **scan** until you press for them: Grid images and Gone from RomM;
-while that scan runs, its row shows the spinner and the button says it is scanning. When a count could not be read, its
-pane says so and how to try again: open the page again for most rows, or press the scan button again for a scan that
-failed. Grid images keeps what its scan found until a removal changes it (see [Grid images](#grid-images)); Gone from
-RomM keeps it until a cleanup run finishes — which is what changes the number — and then asks to be scanned again. Every
-destructive action asks first — press once to see the prompt, press again to confirm. The per-platform actions —
-removing one platform's shortcuts, deleting its save files, deleting its BIOS files — live in
-**[Library › Platforms](bios-management.md#library-platforms)**, on the platform's own pane.
+A count shows a small spinner while it is being read, and a dash if it could not be read. Two counts cost a scan, so
+they read **scan** until you press for them: Grid images, which looks only at this device, and Gone from RomM, which
+also asks RomM once which games you hid; while that scan runs, its row shows the spinner and the button says it is
+scanning. When a count could not be read, its pane says so and how to try again: open the page again for most rows, or
+press the scan button again for a scan that failed. Grid images keeps what its scan found until a removal changes it
+(see [Grid images](#grid-images)); Gone from RomM keeps it until a cleanup run finishes — which is what changes the
+number — and then asks to be scanned again. Every destructive action asks first — press once to see the prompt, press
+again to confirm. The per-platform actions — removing one platform's shortcuts, deleting its save files, deleting its
+BIOS files — live in **[Library › Platforms](bios-management.md#library-platforms)**, on the platform's own pane.
 
 While a library sync is running (or cancelling), the shortcut and ROM removals and the grid-image cleanup are
 unavailable — the buttons are disabled with a short hint, and the backend refuses the request too. Wait for the sync to

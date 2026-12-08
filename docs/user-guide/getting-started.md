@@ -38,10 +38,10 @@ see [How this is built](../index.md). Install it from the URL below.
 4. Open the **Developer** tab and select **Install Plugin from URL**
 5. Enter the direct URL to the release zip
 
-   This names one fixed release, `tender-v0.33.0`:
+   This names one fixed release, `tender-v0.33.1`:
 
    ```text
-   https://github.com/danielcopper/romm-tender/releases/download/tender-v0.33.0/Tender.zip
+   https://github.com/danielcopper/romm-tender/releases/download/tender-v0.33.1/Tender.zip
    ```
 
    Any other version is named the same way, by its tag:
@@ -50,7 +50,7 @@ see [How this is built](../index.md). Install it from the URL below.
    https://github.com/danielcopper/romm-tender/releases/download/tender-v{VERSION}/Tender.zip
    ```
 
-   `tender-v0.33.0` is the newest release carrying this asset, and releases from `tender-v0.31.0` up to it all carry it
+   `tender-v0.33.1` is the newest release carrying this asset, and releases from `tender-v0.31.0` up to it all carry it
    — `tender-v0.31.0` itself published it as `tender.zip`, and GitHub matches release-asset names case-insensitively, so
    the URL still finds it. Most of the `decky-romm-sync-v{VERSION}` releases before it published `decky-romm-sync.zip`;
    name that tag and that file for those. Four have no asset at all: the three earliest and `v0.2.0`.
@@ -105,7 +105,9 @@ After installation, you need to connect the plugin to your RomM server:
 1. Open the QAM and find **Tender**
 2. Tap **Settings** in the menu, then **Connections** in the section list on the left
 3. Tap **Edit** next to **RomM URL**, enter your RomM server URL (e.g. `http://192.168.1.100:8080`) and press **OK**,
-   Enter or R2 to save it — a URL Tender does not take stays in the window, with the reason below it
+   Enter or R2 to save it — a URL Tender does not take stays in the window, with the reason below it. A URL typed with
+   no scheme at all (no `http://` or `https://` in front, e.g. `192.168.1.100:8080`) comes back with `https://` in
+   front; press **OK** again to save it, or change it to `http://` first if your RomM answers only on http
 4. Tap **Sign in**, enter your RomM username and password once, and confirm
 5. The **RomM Account** row shows **Signed in** on success. The plugin's main QAM panel has a **Connection** row that
    shows the live connection status whenever you open it — there is no separate test button
@@ -121,8 +123,10 @@ token permissions.
 
 <!-- Screenshot: Connection Settings page with URL field, Sign in button, and token status -->
 
-Once connected, you're ready to sync your library. See [Configuration](configuration.md) for additional settings, or
-jump straight to [Syncing Your Library](syncing-your-library.md).
+Once connected, switch on the platforms you want in Steam under **Library › Platforms** — on a fresh setup every
+platform starts switched off ([Per-Platform Toggles](syncing-your-library.md#per-platform-toggles)) — and you're ready
+to sync your library. See [Configuration](configuration.md) for additional settings, or jump straight to
+[Syncing Your Library](syncing-your-library.md).
 
 ---
 

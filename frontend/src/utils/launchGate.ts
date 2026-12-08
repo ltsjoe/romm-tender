@@ -17,7 +17,7 @@
  */
 
 import type { SyncConflict } from "../types";
-import { logError } from "../api/backend";
+import { logError, type PreLaunchSyncHolder } from "../api/backend";
 import { TimeoutError } from "./withTimeout";
 
 /**
@@ -29,9 +29,13 @@ export const LOCAL_CALL_LIMIT_MS = 5000;
 
 /**
  * The limit on a launch-check call that reads or syncs the server's saves: the
- * save-setup read and the pre-launch sync.
+ * save-setup read, and how long the pre-launch sync is waited for before the
+ * user is asked whether to wait longer.
  */
 export const SERVER_CALL_LIMIT_MS = 15000;
+
+/** How much longer the start waits for the pre-launch sync each time the user chooses Wait. */
+export const SYNC_WAIT_MORE_MS = 15000;
 
 /** What the fallback dialog says when a step of the check got no answer in time. */
 export const NO_ANSWER_MESSAGE = "Couldn't check your saves in time";
@@ -63,18 +67,55 @@ export const BENIGN_SYNC_SKIP_REASONS: readonly string[] = [
 ];
 
 /**
- * Outcome of the injected pre-launch sync, shaped after the
- * `pre_launch_sync` endpoint result the caller already consumes
- * (`{ success, message, conflicts? }`). The gate maps it onto the verdict:
- *   - `conflicts` non-empty            -> `{ decision: "conflict", conflicts }`
- *   - `success === false` (no conflict)-> `{ decision: "sync_failed", message }`
- *   - otherwise                        -> `{ decision: "allow" }`
+ * The pre-launch sync's answer, shaped after the `pre_launch_sync` endpoint
+ * result the caller already consumes (`{ success, message, conflicts? }`).
  */
-export interface PreLaunchSyncOutcome {
+export interface PreLaunchSyncAnswer {
   success: boolean;
   message: string;
   conflicts?: SyncConflict[];
 }
+
+/**
+ * Outcome of the injected pre-launch sync. The gate maps it onto the verdict:
+ *   - `conflicts` non-empty            -> `{ decision: "conflict", conflicts }`
+ *   - `success === false` (no conflict)-> `{ decision: "sync_failed", message }`
+ *   - `chose: "cancel"`                -> `{ decision: "abort" }`
+ *   - `chose: "play_anyway"`           -> `{ decision: "play_anyway", noAnswer }`
+ *   - otherwise                        -> `{ decision: "allow" }`
+ *
+ * `chose` is the user's answer to the question the sync raises once it has run
+ * past {@link SERVER_CALL_LIMIT_MS} ({@link SyncWaitReason}); `noAnswer` says
+ * Tender did not answer what the sync was doing.
+ */
+export type PreLaunchSyncOutcome =
+  PreLaunchSyncAnswer | { chose: "cancel" } | { chose: "play_anyway"; noAnswer: boolean };
+
+/**
+ * Why a start still waits for its pre-launch sync, as the question to the user
+ * names it: another save sync holds the device (`holder` says which), something
+ * else is busy with this game's saves, this game's sync itself is running, or
+ * Tender did not answer what it is doing.
+ */
+export type SyncWaitReason =
+  | { kind: "another_sync"; holder: PreLaunchSyncHolder }
+  | { kind: "this_game_busy" }
+  | { kind: "syncing" }
+  | { kind: "not_answering" };
+
+/**
+ * How the pre-launch sync ended while the question was open: `ready` when the
+ * start can go ahead on its answer, `answered` when that answer needs acting on
+ * first (a conflict, a failure).
+ */
+export type SyncFinish = "ready" | "answered";
+
+/**
+ * The user's answer to the question: wait {@link SYNC_WAIT_MORE_MS} more, give
+ * up the start, play on the local saves, or go on with the sync's answer — the
+ * ready question's Play, or the question closing itself on an answer to act on.
+ */
+export type SyncWaitChoice = "wait" | "cancel" | "play_anyway" | "answered";
 
 /**
  * What the launch check learned of the source that would start the game:
@@ -91,8 +132,8 @@ export type StartingSourceAnswer = { checked: true; switchedOff: string | null }
  *   - `block`            — a hard precondition failed and the user has not yet
  *                          been shown UI for it. `reason` selects the caller's
  *                          message (`not_installed`, `migration_pending`,
- *                          `no_launch_target`, `source_switched_off` with
- *                          the kind of the `source` switched off).
+ *                          `source_switched_off` with the kind of the
+ *                          `source` switched off).
  *   - `abort`            — the user was shown UI (tracking-setup or core-change)
  *                          and chose not to proceed. The caller bails silently,
  *                          with no further message — the user already decided.
@@ -106,15 +147,20 @@ export type StartingSourceAnswer = { checked: true; switchedOff: string | null }
  *                          With `noAnswer`, a step got no answer within its
  *                          limit instead, and `message` is
  *                          {@link NO_ANSWER_MESSAGE}.
+ *   - `play_anyway`      — the pre-launch sync ran past its limit and the user
+ *                          chose to play on the local saves; it was asked to
+ *                          stop. `noAnswer` when Tender did not answer what the
+ *                          sync was doing.
  */
 export type GateVerdict =
   | { decision: "allow" }
-  | { decision: "block"; reason: "not_installed" | "migration_pending" | "no_launch_target" }
+  | { decision: "block"; reason: "not_installed" | "migration_pending" }
   | { decision: "block"; reason: "source_switched_off"; source: string }
   | { decision: "abort" }
   | { decision: "conflict"; conflicts: SyncConflict[] }
   | { decision: "offline_drift" }
-  | { decision: "sync_failed"; message: string; noAnswer?: true };
+  | { decision: "sync_failed"; message: string; noAnswer?: true }
+  | { decision: "play_anyway"; noAnswer: boolean };
 
 /**
  * Injected operations for {@link runLaunchGate}. Every side effect the gate
@@ -124,8 +170,10 @@ export type GateVerdict =
  * An op bounds each backend call it makes ({@link LOCAL_CALL_LIMIT_MS},
  * {@link SERVER_CALL_LIMIT_MS}) and lets an expired limit's
  * {@link TimeoutError} through: its own fallback answers a call that failed,
- * the gate answers one that got no answer. A dialog an op shows is never
- * bounded — the user's answer is worth waiting for.
+ * the gate answers one that got no answer. The pre-launch sync is the
+ * exception: past its limit the call goes on and its op asks the user. A
+ * dialog an op shows is never bounded — the user's answer is worth
+ * waiting for.
  */
 export interface LaunchGateOps {
   /**
@@ -134,14 +182,6 @@ export interface LaunchGateOps {
    * a pending migration risks silent save-data loss.
    */
   migrationPending: () => boolean;
-
-  /**
-   * Does this ROM have a launch target at all? `false` for a ROM that is
-   * downloaded and on disk but whose content the system cannot boot — its
-   * shortcut carries no launch command, so letting the launch through would
-   * start nothing and say nothing. Blocks with `block`/`no_launch_target`.
-   */
-  hasLaunchTarget: () => Promise<boolean>;
 
   /**
    * Is the source that would start the game switched off in Settings ›
@@ -181,7 +221,8 @@ export interface LaunchGateOps {
 
   /**
    * Online branch: run pre-launch save sync. The gate maps its outcome onto
-   * `conflict` / `sync_failed` / `allow` (see {@link PreLaunchSyncOutcome}).
+   * `conflict` / `sync_failed` / `abort` / `play_anyway` / `allow` (see
+   * {@link PreLaunchSyncOutcome}).
    */
   preLaunchSync: () => Promise<PreLaunchSyncOutcome>;
 
@@ -194,7 +235,7 @@ export interface LaunchGateOps {
 }
 
 /**
- * Step 3 of {@link runLaunchGate}: the verdict on the source that would start
+ * Step 2 of {@link runLaunchGate}: the verdict on the source that would start
  * the game, or `null` to go on. Where that could not be checked, the user
  * decides; Cancel bails silently.
  */
@@ -209,20 +250,38 @@ async function startingSourceVerdict(ops: LaunchGateOps): Promise<GateVerdict | 
   return null;
 }
 
+/** Step 6a of {@link runLaunchGate}: the verdict on the pre-launch sync's outcome ({@link PreLaunchSyncOutcome}). */
+function preLaunchSyncVerdict(sync: PreLaunchSyncOutcome): GateVerdict {
+  if ("chose" in sync) {
+    return sync.chose === "cancel" ? { decision: "abort" } : { decision: "play_anyway", noAnswer: sync.noAnswer };
+  }
+  if (sync.conflicts && sync.conflicts.length > 0) {
+    return { decision: "conflict", conflicts: sync.conflicts };
+  }
+  if (!sync.success) {
+    return { decision: "sync_failed", message: sync.message };
+  }
+  return { decision: "allow" };
+}
+
 /**
  * Run the pre-launch gate for `appId` / `romId` and return a verdict. Shows no
  * UI — the caller acts on the verdict.
  *
  * Step order (each step's failure short-circuits the rest):
  *   1. migration pending      -> block / migration_pending
- *   2. hasLaunchTarget        -> block / no_launch_target
- *   3. readStartingSource     -> block / source_switched_off;
+ *   2. readStartingSource     -> block / source_switched_off;
  *                                unchecked => confirmUncheckedStartingSource, cancel => abort
- *   4. ensureTrackingConfigured -> "abort" => abort
- *   5. checkCoreChange        -> cancel => abort
- *   6. checkReachability      -> online vs offline split
- *   7a. online:  preLaunchSync -> conflict | sync_failed | allow
- *   7b. offline: checkLocalDrift -> offline_drift | allow
+ *   3. ensureTrackingConfigured -> "abort" => abort
+ *   4. checkCoreChange        -> cancel => abort
+ *   5. checkReachability      -> online vs offline split
+ *   6a. online:  preLaunchSync -> conflict | sync_failed | abort | play_anyway | allow
+ *   6b. offline: checkLocalDrift -> offline_drift | allow
+ *
+ * Whether the game starts with its emulator is not a step: the launch watcher
+ * asks it before it runs the gate (`emulatorRefusalForRom`), and the Play
+ * button is not pressable where the game's page found it refused — or asks it
+ * at the press where the page's own check failed (#2195 D32, D33).
  *
  * The gate NEVER throws and NEVER blocks the user on an internal error: the
  * whole body is wrapped so any thrown error (from an injected callback or
@@ -243,48 +302,34 @@ export async function runLaunchGate(_appId: number, _romId: number, ops: LaunchG
       return { decision: "block", reason: "migration_pending" };
     }
 
-    // 2. No launch target — the ROM is downloaded but nothing in it is
-    //    something this system can boot. Block before the save-sync work: there
-    //    is no session coming that a synced save would belong to.
-    if (!(await ops.hasLaunchTarget())) {
-      return { decision: "block", reason: "no_launch_target" };
-    }
-
-    // 3. The source that would start the game is switched off — the start
-    //    would go through it anyway. Block before the save-sync work, for the
-    //    same reason as step 2.
+    // 2. The source that would start the game is switched off — the start
+    //    would go through it anyway. Block before the save-sync work: there is
+    //    no session coming that a synced save would belong to.
     const sourceVerdict = await startingSourceVerdict(ops);
     if (sourceVerdict !== null) {
       return sourceVerdict;
     }
 
-    // 4. Save-slot tracking setup. "abort" means the user saw setup UI and
+    // 3. Save-slot tracking setup. "abort" means the user saw setup UI and
     //    declined — bail silently.
     if ((await ops.ensureTrackingConfigured()) === "abort") {
       return { decision: "abort" };
     }
 
-    // 5. Emulator core-change confirm. Cancel => bail silently.
+    // 4. Emulator core-change confirm. Cancel => bail silently.
     if (!(await ops.checkCoreChange())) {
       return { decision: "abort" };
     }
 
-    // 6. Fresh reachability probe decides the sync branch.
+    // 5. Fresh reachability probe decides the sync branch.
     const online = await ops.checkReachability();
 
     if (online) {
-      // 7a. Online — run pre-launch sync and map its outcome.
-      const sync = await ops.preLaunchSync();
-      if (sync.conflicts && sync.conflicts.length > 0) {
-        return { decision: "conflict", conflicts: sync.conflicts };
-      }
-      if (!sync.success) {
-        return { decision: "sync_failed", message: sync.message };
-      }
-      return { decision: "allow" };
+      // 6a. Online — run pre-launch sync and map its outcome.
+      return preLaunchSyncVerdict(await ops.preLaunchSync());
     }
 
-    // 7b. Offline — block only when the local save has drifted; otherwise allow.
+    // 6b. Offline — block only when the local save has drifted; otherwise allow.
     if (await ops.checkLocalDrift()) {
       return { decision: "offline_drift" };
     }

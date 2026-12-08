@@ -15,17 +15,17 @@
  * the classification can be wrong and fail rather than wrong and green.
  *
  * It sweeps the source rather than naming the files, for the reason
- * `test-utils/componentSources.ts` gives at length: a file missing from a
- * hand-kept list carries no lock at all and cannot be told from one that never
- * drifted.
+ * `test-utils/componentSources.ts` gives.
  */
 
 import { globSync, readFileSync } from "node:fs";
 
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { declaredFunctions, divisionSlashes } from "../test-utils/jsFunctionScanner";
 import { type SearchingCopy, readSearchingCopy } from "./searchingCopy";
+import { noticeFeatures } from "./startupMiss";
+import { STEAM_FEATURES } from "./steamInternals";
 import {
   ASKED_LIVE,
   NOTIFICATION_LOOKUPS,
@@ -36,10 +36,13 @@ import {
   type StartupReport,
   type SteamLookup,
   UNVERIFIABLE,
+  QUICK_ACCESS_LOOKUP,
   checkSteamModules,
   describeFailure,
+  describeMissedLookups,
   describeSurvivedMiss,
   notificationsMissing,
+  quickAccessMissing,
   searchOwner,
   sentenceAsksForAReport,
   sentenceNamesATenderUpdate,
@@ -84,7 +87,7 @@ function importedValueNames(): string[] {
 }
 
 /**
- * Every name shipped source resolves off Steam FOR ITSELF, in the three shapes
+ * Every name shipped source resolves off Steam FOR ITSELF, in the four shapes
  * one is written in today.
  *
  * The first is `export const X = findModule…(`. `findModule` and its siblings
@@ -105,6 +108,12 @@ function importedValueNames(): string[] {
  * own asks the loaded exports — so both the search and the predicate are
  * Tender's in both bundles, which is the same property the first shape carries
  * and is why the repair is the same.
+ *
+ * The fourth is `classMapMember("map", () => map, "Member", …)`, an entry of
+ * the check itself for a member Tender reads by name off a class map. Whose
+ * search found the map does not matter to it: the member's name is the one
+ * this version of Tender knows, so a newer Tender is the repair. The name the
+ * entry gives must match the map it reads, or the entry is about another map.
  *
  * **What the regexes see is narrower than those sentences**: a probe behind a
  * wrapper, one assigned to a non-exported const, one re-exported from another
@@ -129,6 +138,9 @@ function tenderOwnSearchNames(): string[] {
     }
     for (const match of source.matchAll(/export\s+const\s+(\w+)\s*(?::[^=]*?)?=\s*searchSteamFactories\s*\(/g)) {
       names.add(match[1]!);
+    }
+    for (const match of source.matchAll(/classMapMember\(\s*"(\w+)",\s*\(\)\s*=>\s*(\w+),\s*"(\w+)"/g)) {
+      if (match[1] === match[2]) names.add(`${match[1]}.${match[3]}`);
     }
   }
   return [...names].sort();
@@ -319,15 +331,16 @@ describe("the start-up check's coverage of what the panel imports", () => {
     expect(wrong.map((lookup) => lookup.name)).toEqual([]);
   });
 
-  it("sweeps all three shapes a lookup of Tender's own is written in, so none can stop matching in silence", () => {
+  it("sweeps all four shapes a lookup of Tender's own is written in, so none can stop matching in silence", () => {
     // The guard the sweep above needs for itself: it answers a set, and an
     // empty one passes that filter for every name there is. One name per shape,
-    // because the three regexes fail independently — a probe read, a global
-    // read and a scan over Steam's module factories.
+    // because the four regexes fail independently — a probe read, a global
+    // read, a scan over Steam's module factories and a class map's member.
     const ownSearches = new Set(tenderOwnSearchNames());
     expect(ownSearches).toContain("ControllerGlyph");
     expect(ownSearches).toContain("NotificationStore");
     expect(ownSearches).toContain("AppDetailsRoute");
+    expect(ownSearches).toContain("quickAccessMenuClasses.Expanded");
   });
 
   it("has a name at every absence cost, so none of the four is a value nothing uses", () => {
@@ -364,10 +377,120 @@ describe("the start-up check's coverage of what the panel imports", () => {
     expect(Object.values(NOTIFICATION_LOOKUPS)).not.toContain("toastClasses");
   });
 
+  it("asks after the Quick Access entry's search and the desktop surface's, each as a search of Tender's own that keeps the panel up", () => {
+    // #2509 D9. Under the suite the desktop stamp is `true`, so the dev build's
+    // entry is in the list; what a release bundle leaves out is the bundle
+    // check's to assert.
+    const ownSearches = new Set(tenderOwnSearchNames());
+    for (const name of [QUICK_ACCESS_LOOKUP, "ReactClient"]) {
+      const entry = STEAM_LOOKUPS.find((lookup) => lookup.name === name);
+      expect(entry?.absenceCost).toBe("feature");
+      expect(ownSearches).toContain(name);
+    }
+  });
+
+  it("names a loss for every search whose absence the reader sees, and none for the others", () => {
+    const wrong = STEAM_LOOKUPS.filter((lookup) => {
+      const seen = lookup.absenceCost === "feature" || lookup.absenceCost === "appearance";
+      return seen !== (lookup.features !== undefined && lookup.features.length > 0);
+    });
+    expect(wrong.map((lookup) => lookup.name)).toEqual([]);
+  });
+
   it("asks a real question of every search it lists", () => {
     // A `found` that never reads anything would answer `true` forever. Each one
     // is called here, which is also what catches an entry whose thunk throws.
     for (const lookup of STEAM_LOOKUPS) expect(typeof lookup.found()).toBe("boolean");
+  });
+});
+
+describe("what the start-up check hands the log line", () => {
+  it("names each missing search with its cost and its losses, read off the list it was asked from", () => {
+    const report = checkSteamModules(
+      STEAM_LOOKUPS.filter((lookup) => ["ControllerGlyph", "Tabs"].includes(lookup.name)).map((lookup) => ({
+        ...lookup,
+        found: () => false,
+      })),
+    );
+    expect(describeMissedLookups(report)).toEqual({
+      missed: [
+        { name: "Tabs", absenceCost: "panel", features: [] },
+        { name: "ControllerGlyph", absenceCost: "appearance", features: ["buttonPictures"] },
+      ],
+      asked: 2,
+    });
+  });
+
+  it("reports the FriendsUI store's search, when it finds nothing, with a loss that names the wide pages", () => {
+    // The suite's `findModuleExport` answers nothing, which is the store's
+    // search missing on a Steam that moved it.
+    const report = checkSteamModules();
+    const missed = describeMissedLookups(report).missed.filter((name) => name.name === "FriendsUIStore");
+
+    expect(missed).toEqual([{ name: "FriendsUIStore", absenceCost: "feature", features: ["widePages"] }]);
+    expect(noticeFeatures(missed)).toEqual([STEAM_FEATURES.widePages]);
+    for (const page of ["Settings", "Sync", "Library", "Data Management"]) {
+      expect(STEAM_FEATURES.widePages).toContain(page);
+    }
+  });
+
+  describe("the class map's two classes the wide pages' wrapper reads", () => {
+    const MEMBERS = ["quickAccessMenuClasses.ViewPlaceholder", "quickAccessMenuClasses.Expanded"];
+
+    /** Every name the check misses with *classes* for the QAM's class map. */
+    const missedWith = async (classes: Record<string, string> | undefined) => {
+      vi.resetModules();
+      vi.doMock("../utils/deckyUiInternals", async (importOriginal) => ({
+        ...(await importOriginal<typeof import("../utils/deckyUiInternals")>()),
+        quickAccessMenuClasses: classes,
+      }));
+      const check = await import("./steamModules");
+      return check.describeMissedLookups(check.checkSteamModules()).missed;
+    };
+
+    /** The check's misses among the two members with *classes* for the QAM's class map. */
+    const checkWith = async (classes: Record<string, string> | undefined) =>
+      (await missedWith(classes)).filter((name) => MEMBERS.includes(name.name));
+
+    afterEach(() => {
+      vi.doUnmock("../utils/deckyUiInternals");
+      vi.resetModules();
+    });
+
+    it.each([
+      ["Expanded", { Title: "t", ViewPlaceholder: "v" }],
+      ["ViewPlaceholder", { Title: "t", Expanded: "e" }],
+    ])("reports a class map without %s with a loss that names the wide pages", async (member, classes) => {
+      const missed = await checkWith(classes);
+
+      expect(missed).toEqual([
+        { name: `quickAccessMenuClasses.${member}`, absenceCost: "feature", features: ["widePages"] },
+      ]);
+      expect(noticeFeatures(missed)).toEqual([STEAM_FEATURES.widePages]);
+    });
+
+    it("finds both in a class map that carries them", async () => {
+      expect(await checkWith({ Title: "t", ViewPlaceholder: "v", Expanded: "e" })).toEqual([]);
+    });
+
+    it("leaves a missing class map to its own entry rather than counting its members as Tender's misses", async () => {
+      const missed = await missedWith(undefined);
+
+      expect(missed.filter((name) => MEMBERS.includes(name.name))).toEqual([]);
+      expect(missed).toContainEqual(expect.objectContaining({ name: "quickAccessMenuClasses" }));
+    });
+  });
+
+  it("tells whether the Quick Access entry's search missed", () => {
+    const missing = (names: string[]): StartupReport => ({
+      everySearchAnswered: names.length === 0,
+      panelMayMount: true,
+      missing: names,
+      missingPackageNames: [],
+      checked: 2,
+    });
+    expect(quickAccessMissing(missing([QUICK_ACCESS_LOOKUP]))).toBe(true);
+    expect(quickAccessMissing(missing(["ControllerGlyph"]))).toBe(false);
   });
 });
 

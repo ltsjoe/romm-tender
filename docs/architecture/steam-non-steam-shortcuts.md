@@ -29,17 +29,18 @@ await waitForAppOverview(appId, 1000);
 SteamClient.Apps.SetShortcutName(appId, name);
 SteamClient.Apps.SetShortcutExe(appId, exe);
 SteamClient.Apps.SetShortcutStartDir(appId, startDir);
-// An empty launch_options (uninstalled placeholder) needs no write or confirm —
-// a fresh shortcut's launch options are already empty, so skip both. A non-empty
-// command takes the confirmed write (setLaunchOptionsConfirmed).
-if (launchOptions !== "") await setLaunchOptionsConfirmed(appId, launchOptions);
+// Every shortcut's launch options are its own appId (shortcutLaunchOptions).
+// Unconfirmed here; the reconcile after the sync confirms it.
+SteamClient.Apps.SetAppLaunchOptions(appId, shortcutLaunchOptions(appId));
 ```
 
 Steam must finish registering the new app internally before the `Set*` calls land, or they silently fail. Rather than a
 fixed worst-case wait, Tender polls `appStore` for the new overview (readiness) — the common case proceeds in ~100ms
-instead of a blind 500ms, and the 1000ms ceiling keeps the old wait's safety net when the overview is slow. Skipping the
-launch-options write for the (majority) uninstalled case also avoids `setLaunchOptionsConfirmed`'s
-`RegisterForAppDetails` poll, which forces Steam to load and cache a fat `AppDetails` object per call.
+instead of a blind 500ms, and the 1000ms ceiling keeps the old wait's safety net when the overview is slow. The
+launch-options write is not confirmed at creation: `setLaunchOptionsConfirmed`'s `RegisterForAppDetails` poll forces
+Steam to load and cache a fat `AppDetails` object per call, which a sync creating hundreds of shortcuts cannot afford.
+The reconcile after the sync (`get_bound_launch_options`) lists every bound shortcut whose launch options in
+`shortcuts.vdf` are not its appId, and confirm-sets those.
 
 ### Where the exe points
 
@@ -91,11 +92,12 @@ them. Measured on the reference device: a `$HOME` inside double quotes in the la
 expanded, and a `$(…)` inside them was run. Double quotes therefore do not keep a file name literal — `$`, backticks and
 `$(…)` in it are still expanded.
 
-So `build_launch_options` (`backend/domain/shortcut_data.py`) puts the ROM path in **single** quotes, writing a `'`
-inside it as `'\''`; nothing inside single quotes is expanded, and the launched program receives the path exactly as the
-file is named. Only the path is quoted that way: the invocation before it is Tender's own text, and its `-e "…"` is
-meant for the shell as written. `TestTheShellHandsThePathOverAsNamed` in `tests/domain/test_shortcut_data.py` runs built
-launch options through `sh -c` and checks the arguments the program receives.
+So nothing but the appId is written there (`backend/domain/shortcut_data.py::shortcut_launch_options`): digits, which no
+shell changes. What a start runs never passes through that shell. The start check hands the command to the launcher in a
+file, one argument per record, and the launcher runs those records as they are
+([Core & emulator selection](core-emulator-selection.md#the-start-one-command-handed-over-for-one-start));
+`tests/scripts/test_tender_rom_launcher.py` checks that an argument holding spaces or a quote reaches the program as
+written, and that anything after the appId is ignored.
 
 ### Updating existing shortcuts
 
@@ -109,8 +111,8 @@ consequences follow:
   the shortcut's identity, artwork, collection membership, and `roms.shortcut_app_id` binding all survive.
   `SetAppLaunchOptions` on an existing shortcut is **reliable** — confirmed on hardware in
   [#827](https://github.com/danielcopper/romm-tender/issues/827) across in-session writes, a Steam restart, and
-  removal-churn re-syncs. Tender uses it directly to bake the launch command in at download-complete and to re-resolve
-  paths after a RetroDECK-home migration.
+  removal-churn re-syncs. Tender uses it to set a shortcut's launch options back to its appId before a start and in the
+  reconcile at startup and after a sync.
 - **`exe` is appId-safe too, and that is now measured.** Every one of a 826-shortcut library had its `exe` and
   `startDir` rewritten in one pass — the relocation 0.33 ran at start-up, into the launcher home of
   [ADR-0032](../adr/0032-shortcuts-are-rewritten-in-place.md) that ADR-0038 has since superseded (see
@@ -170,8 +172,10 @@ three lanes:
   whether or not the old version is installed. The shortcut, its artwork, its collection membership, and its playtime
   all survive; only the DB binding moves onto the new `rom_id`, and no duplicate is minted. A vanished bound sibling
   with no such member keeps its binding and its shortcut (ADR-0021 §2's amendment): another version of the game is one
-  the user did not choose, and the game page says the bound one is gone. _(The domain behavior is unit-pinned in
-  `tests/domain/test_sync_diff.py`; on-device confirmation of the end-to-end path is still pending.)_
+  the user did not choose, and the game page says the bound one is gone. The exception is a group that holds another
+  bound shortcut, which converges ([A game with more than one shortcut](#a-game-with-more-than-one-shortcut)). _(The
+  domain behavior is unit-pinned in `tests/domain/test_sync_diff.py`; on-device confirmation of the end-to-end path is
+  still pending.)_
 - **Changed / absent group keys → a second shortcut.** If the re-import changes or drops the `sibling_group_key` (the
   game rematches to a different metadata entry, or its identity is lost), the group no longer resolves to the old bound
   sibling, so the fresh `rom_id` takes the **new** lane: a fresh `AddShortcut` with a **new** appId. The old shortcut
@@ -184,9 +188,9 @@ three lanes:
   leave a duplicate (`#1366`). When such a ROM reaches the create path, the frontend **adopts** the orphan instead: it
   matches the built entry's display name against a once-per-run pool of live-but-unbound RomM appIds
   (`getLiveRomMShortcutAppIds()` minus the run's already-bound appIds, resolved to names via
-  `appStore.GetAppOverviewByAppID`), reuses the matched appId, and rewrites its identity + launch bake (the same `Set*`
-  writes as an update). The pool is built **lazily** on the first create candidate (a pure-update run pays no scan
-  cost); each orphan is adopted at most once per run; a name collision adopts the lowest appId deterministically; a
+  `appStore.GetAppOverviewByAppID`), reuses the matched appId, and rewrites its identity and launch options (the same
+  `Set*` writes as an update). The pool is built **lazily** on the first create candidate (a pure-update run pays no
+  scan cost); each orphan is adopted at most once per run; a name collision adopts the lowest appId deterministically; a
   `null` live scan (store unreadable) disables adoption for the run rather than guess. An adoption counts as "added" in
   the post-sync toast (a game came under management) but skips the `AddShortcut` a duplicate would cost. See
   `resolveShortcutAppId` in `frontend/src/utils/syncManager.ts`.
@@ -219,14 +223,82 @@ member's, through the same rebind entry the re-import case uses: keyed by the bo
 collections and playtime survive, and carrying `bind_rom_id` → the sibling. An equal stem means the file was replaced in
 place — a rescan that turns `Game (USA).zip` into a folder `Game (USA)`. A sibling whose name differs in any part
 (language, region, version, a hack or a patch) never takes over: it is another version the user did not choose, and RomM
-parses some of those dimensions, such as `(v1.1)`, without sending them. The target must hold no shortcut of its own
-(grandfathered duplicates), and two bound members never move onto one target; of several candidates the chain's order
-picks. Otherwise the shortcut stays on the member without a file, and its play button says **No file on RomM**.
+parses some of those dimensions, such as `(v1.1)`, without sending them. The target must hold no shortcut of its own,
+not even one the same sync converges away ([A game with more than one shortcut](#a-game-with-more-than-one-shortcut)),
+and two bound members never move onto one target; of several candidates the chain's order picks. Otherwise the shortcut
+stays on the member without a file, and its play button says **No file on RomM**.
 
 `classify_roms` counts an entry carrying `bind_rom_id` as changed — this rebind and the re-import one alike — because
 the apply moves a binding for it even when the shortcut's name and launch command stay the same. Without that, a rebind
 alone left the preview at "Everything is up to date" with no Apply to press. The exception is an entry keyed by a row of
 a unit the run skipped: the apply moves no binding for a skipped unit, so the preview counts none.
+
+### A game with more than one shortcut
+
+A sibling group holding more than one bound shortcut converges to one on the next complete-view sync (#2645), unless one
+of its shortcuts is running then. A game a collection brings in, its platform turned off, converges over the versions
+RomM lists as siblings of the one the collection holds (#2661); a version RomM no longer lists as such a sibling is not
+converged — it keeps its shortcut unless the version the collection holds is the one RomM moved to another game, which
+leaves it a game no collection holds that goes the stale way — and a game on a platform RomM no longer lists keeps all
+of them, since nothing reads that platform. Which one stays, and how the sync gets there, is
+[Backend Architecture](backend-architecture.md), "Convergence". The others reach the panel in `sync_stale` like any
+stale shortcut, each entry naming the shortcut its game keeps (`kept_app_id`, `kept_rom_id`), and are removed by the
+same paced `RemoveShortcut` loop. Before that loop, `frontend/src/utils/shortcutCarryOver.ts` hands the kept shortcut
+what Steam lets a running session move:
+
+- the user's collections in `collectionStore.userCollections` that hold the removed appId, each on its own, and not
+  Tender's own `RomM: …` collections, which the run's collection maps file the kept shortcut in; that Favorites is among
+  them is not measured on a device;
+- Hidden, through `collectionStore.BIsHidden` / `SetAppsAsHidden`, which the panel reads apart from the user collections
+  and skips where Steam has neither; neither call is measured on a device;
+- every image but the icon the ARTWORK read (`get_artwork_slots`) calls set in Steam on the removed shortcut, where the
+  kept one has none set in Steam, read from the loopback URL Steam shows it at and written with
+  `SetCustomArtworkForApp`.
+
+Each part is best effort: one that fails is logged, and the removal still runs. What a session cannot move stays behind
+with the removed shortcut: its icon (a path in `shortcuts.vdf`), its Steam playtime, screenshots and last-played time,
+and a controller layout under a name the kept shortcut does not share. The panel reports the removal like a stale one
+(below, "A removal the panel did not finish"); for a converged one `report_sync_removals` also resets the removed
+appId's Steam Input setting and deletes its grid images, as a removal the user starts does. The per-ROM cover cache
+stays, because the ROM is still a version of a game with a shortcut.
+
+### A removal the panel did not finish
+
+A row whose shortcut a run removes — stale or converged — keeps its binding through the run's finalize: the backend
+unbinds it only once the panel reports the shortcut gone from Steam (#2653). The finalize builds everything else as
+though the removal had happened — the collection maps, the platform-name cache and the terminal frame's game count leave
+the row out — and settles the stamps the removal affects (the skip of a platform the run did not process, the stamp of
+every collection holding the row). It settles them whatever the row's binding by then: the run emits `sync_stale` before
+it measures its memory and writes the finalize, and a running sync does not refuse the report, so a report can unbind
+the row first.
+
+The `sync_stale` tail in `frontend/src/index.tsx` reports from a `finally`, so a tail the next run's `sync_plan` cuts
+short, one whose lease renewal is refused, or one a carry-over stopped reports too. After the paced loop it reads
+Steam's shortcut store once Steam has settled (`shortcutsGoneFromSteam` in `frontend/src/utils/steamShortcuts.ts`: every
+100 ms, until every shortcut a removal was tried for is gone or 3 s have passed, then it logs how long it waited and how
+many of those Steam stopped listing) and reports every entry Steam no longer lists through `report_sync_removals`
+(`frontend/src/utils/syncRemovalReport.ts`), stale and converged apart. The backend unbinds each reported row only while
+it still holds the reported appId, so a report that arrives after a later run bound the row again changes nothing. An
+unreadable store reports nothing. A report that unbound a row re-reads the sync stats, so the panel's game count, which
+counts a pending row until then, drops.
+
+The passes `onSyncComplete` runs that read the bound rows — launch options, playtime and overview metadata — start only
+once this tail has settled, its report included and whatever its outcome, so a row the report unbound is not among what
+they read. The Steam collections pass runs beside the tail, since the run's collection maps already leave the removed
+rows out.
+
+What is not reported is finished by the next sync, in one of two ways:
+
+- **The shortcut is still in Steam** — the removal was cut short, no panel received the event, or Steam did not remove
+  it. The row is still bound, so the next run's stale removal emits it again, or its group still holds two bound
+  shortcuts and converges again (the platform, or for a game a collection brings in the collection, is fetched until it
+  has), with the same `kept_*` and a carry-over that adds nothing twice. The preview counts that removal.
+- **The shortcut is gone but the report was lost** — the backend or the panel stopped between the removal and the
+  report, or the backend refused it. The next sync's start reconcile (below) unbinds the row, so the run emits nothing
+  for it and the preview counts nothing.
+
+Not taken: removing, on a later sync, every live launcher shortcut no row is bound to. After a database reset that would
+remove the shortcuts of games a sync keeps on purpose, and the preview could not count it.
 
 ### Retained-row availability in the version picker
 
@@ -251,20 +323,20 @@ individually. That entity-specific 404 is not fed into the global connection sto
 server-unreachable result still is. Cover and save endpoints are not liveness authorities.
 
 Vanished rows stay visible with their active and downloaded markers, but cannot be switched to — selecting one opens its
-cleanup — and are excluded before the existing default-resolution kernel runs. `vanished` does not change `switchable`
-or `domain.sibling_group.target_in_sibling_group`: availability and sibling membership remain separate verdicts. This
-lets a shortcut still bound to a vanished id show the retained context while the user selects a live alternative. The
-Saves tab likewise skips positively vanished inactive installs before checking for unsynced saves, then continues
-through later live candidates.
+cleanup — and keep the Default badge where RomM holds them as the default. `vanished` does not change `switchable` or
+`domain.sibling_group.target_in_sibling_group`: availability and sibling membership remain separate verdicts. This lets
+a shortcut still bound to a vanished id show the retained context while the user selects a live alternative. The Saves
+tab likewise skips positively vanished inactive installs before checking for unsynced saves, then continues through
+later live candidates.
 
 The list verdict is advisory UI state, not authority for a later write. Immediately before `switch_version` moves the
 binding onto an already-local target, it checks that exact target id again through the same three-second, single-attempt
 `get_rom_once` path. The request runs on the worker executor outside the write UoW and after the save-stranding guard
 permits the attempt. Consequently an initial unsynced-save warning makes no target request, while both `Sync now` and
 `Switch anyway` retries are protected; `allow_stranded` never bypasses liveness. A typed target 404 refuses with
-`version_vanished` without changing the binding or any recorded launch state. Every other optional-probe outcome fails
-open, so a local switch remains fast when RomM is uncertain or offline. The active-target no-op does not probe because
-it moves no binding.
+`version_vanished` without changing the binding or any recorded state. Every other optional-probe outcome fails open, so
+a local switch remains fast when RomM is uncertain or offline. The active-target no-op does not probe because it moves
+no binding.
 
 A server-only target already requires its full RomM detail for membership validation and row construction. That fetch
 keeps its normal retry policy, doubles as the liveness verdict, and receives no second probe. Its typed 404 produces the
@@ -274,11 +346,11 @@ unavoidable cross-system interval after a successful response: the liveness chec
 transaction with RomM.
 
 A version RomM still lists but holds no file for carries `no_file` — for a local row the column the last sync stored,
-for a server-only one the fetched detail — and the row reads **No file on RomM**. It is never the Default, and unlike a
-vanished row it offers no local cleanup, since a rescan in RomM can bring back a file that was moved or renamed. The row
-is selectable only where that version is installed here, and `switch_version` refuses any other switch to it with
-`no_file_on_romm`. A download refuses the same way on RomM's live answer, read when it starts, so a file a rescan
-brought back since the last sync downloads, and one that left since does not.
+for a server-only one the fetched detail — and the row reads **No file on RomM**. It keeps the Default badge where RomM
+holds it as the default, and unlike a vanished row it offers no local cleanup, since a rescan in RomM can bring back a
+file that was moved or renamed. The row is selectable only where that version is installed here, and `switch_version`
+refuses any other switch to it with `no_file_on_romm`. A download refuses the same way on RomM's live answer, read when
+it starts, so a file a rescan brought back since the last sync downloads, and one that left since does not.
 
 ## Explicit cleanup of vanished versions
 
@@ -327,9 +399,9 @@ reattach those values to a newly created shortcut.
 
 A user can delete a RomM shortcut through **Steam's own UI** (remove from library), which Tender never observes. The
 `roms` row keeps its now-dead `shortcut_app_id`, so `get_app_id_rom_id_map` keeps serving it (playtime writes and
-launch-options bakes aim at a Steam app that no longer exists) and the **incremental skip never recreates it**: the skip
-reads RomM's answer and rebuilds the platform from its bound `roms` rows, not from live Steam shortcuts, so the platform
-reports "unchanged" forever. The game stays gone until a server-side change or a Force Full Sync (`#1046`).
+launch-options writes aim at a Steam app that no longer exists) and the **incremental skip never recreates it**: the
+skip reads RomM's answer and rebuilds the platform from its bound `roms` rows, not from live Steam shortcuts, so the
+platform reports "unchanged" forever. The game stays gone until a server-side change or a Force Full Sync (`#1046`).
 
 The fix is a **frontend-assisted reconcile at sync start**, because only the frontend can read Steam's shortcut store.
 It runs **before** the sync builds its work queue — so the unbind lands before the incremental-skip decision — on both
@@ -356,7 +428,9 @@ the skip-preview (`start_sync`) and preview (`sync_preview`) paths:
 
 The reconcile revokes the skip of every platform it unbinds a row on (`PlatformSyncStateRepository.revoke_skip`, in the
 same write UoW as the unbind), so the platform falls through to a full fetch that recreates the shortcut. The unbind is
-reversible by design — the next sync re-binds.
+reversible by design — the next sync re-binds. It also finishes a sync's removal whose report never arrived (above, "A
+removal the panel did not finish"): that row is still bound to a shortcut Steam no longer lists, so the reconcile
+unbinds it before the run decides what to remove, and the run removes nothing for it.
 
 This is **eager (sync-start) reconciliation of the Steam-shortcut binding**, distinct from `#951`'s lazy on-access
 reconciliation of the `rom_installs` (on-disk install) view: a different aggregate, a different cost driver, and —
@@ -396,10 +470,11 @@ never appear until a later mount (#1203). The mutations are idempotent, so retri
 The pass also re-runs on **`sync_complete`**. A sync adds or re-keys ROMs whose metadata the init-time pass never saw,
 so `onSyncComplete` re-fetches the full paged metadata cache + appId map (`fetchMetadataCachePages`, shared with init),
 re-registers via `registerMetadataPatches` with the fresh data, and re-applies — mirroring the playtime re-apply beside
-it. It runs on every `sync_complete`, cancelled runs included (a partial run's committed units still carry fresh
-metadata, and the pass is idempotent), in its own detached block with its own error handling so a re-fetch failure never
-touches the toast, collections, or playtime paths (#1207). The backend commits metadata per unit during the sync (before
-the terminal emit), so this re-fetch always sees the new ROMs.
+it, and like it only once the run's stale removal has reported (above, "A removal the panel did not finish"). It runs on
+every `sync_complete`, cancelled runs included (a partial run's committed units still carry fresh metadata, and the pass
+is idempotent), with its own error handling, so a re-fetch failure never touches the toast, collections, or playtime
+paths. The backend commits metadata per unit during the sync (before the terminal emit), so this re-fetch always sees
+the new ROMs.
 
 See: `frontend/src/utils/metadataPatches.ts` (which appId gets which value, and the retry ladder),
 `frontend/src/utils/steamOverview.ts` (`writeMetadataFields`, where all three assignments onto the overview are made),
@@ -415,8 +490,7 @@ while Steam is running (Steam holds the file in memory and rewrites it from memo
 `shortcuts.vdf` for three questions — which shortcuts the one-time relocation still has to repoint
 (`read_shortcut_exes`), what a shortcut's launch options are when Steam's reports did not confirm a write
 (`read_shortcut_launch_options`), and which icon each shortcut shows, which tells the shortcut artwork job whether its
-icon slot is filled (`read_shortcut_icons`) — and its whole-file `shortcuts.vdf` helpers (`read_shortcuts`,
-`write_shortcuts`) are on no live path since the icon write moved to `SteamClient.Apps.SetShortcutIcon`.
+icon slot is filled (`read_shortcut_icons`) — and never writes it.
 
 ### shortcuts.vdf structure
 
@@ -428,15 +502,15 @@ Steam stores non-Steam shortcuts in a binary VDF file at:
 
 Each entry has these key fields:
 
-| VDF Field       | Format       | Notes                                                                                                                                                                                                                                                                           |
-| --------------- | ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `AppName`       | string       | Display name                                                                                                                                                                                                                                                                    |
-| `Exe`           | string       | Executable path. `AddShortcut`-created entries store it **unquoted** (on-device inspection) — the API handles any quoting internally                                                                                                                                            |
-| `StartDir`      | string       | Start directory. Stored **unquoted** for `AddShortcut`-created entries                                                                                                                                                                                                          |
-| `LaunchOptions` | string       | The full launch command the `bin/tender-rom-launcher` exec wrapper runs, e.g. `flatpak run --nosocket=wayland net.retrodeck.retrodeck '/path/to/game.iso'` — or `""` (placeholder) for an uninstalled ROM. No `romm:<id>` marker; ownership is detected by the exe path instead |
-| `appid`         | signed int32 | Assigned by Steam when `AddShortcut` runs; stored as the signed int32 form (`to_signed_app_id`)                                                                                                                                                                                 |
-| `icon`          | string       | Icon path or hash                                                                                                                                                                                                                                                               |
-| `tags`          | object       | Steam collection tags. Tender manages collections via `collectionStore` (machine-scoped names like `RomM: N64 (steamdeck)`), not by writing this VDF field.                                                                                                                     |
+| VDF Field       | Format       | Notes                                                                                                                                                                                                                                                                                                        |
+| --------------- | ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `AppName`       | string       | Display name                                                                                                                                                                                                                                                                                                 |
+| `Exe`           | string       | Executable path. `AddShortcut`-created entries store it **unquoted** (on-device inspection) — the API handles any quoting internally                                                                                                                                                                         |
+| `StartDir`      | string       | Start directory. Stored **unquoted** for `AddShortcut`-created entries                                                                                                                                                                                                                                       |
+| `LaunchOptions` | string       | The shortcut's own appId, the same for every bound shortcut, installed or not ([#2221](https://github.com/danielcopper/romm-tender/issues/2221) D7, D10); `bin/tender-rom-launcher` reads only the appId and ignores anything after it. No `romm:<id>` marker; ownership is detected by the exe path instead |
+| `appid`         | signed int32 | Assigned by Steam when `AddShortcut` runs; stored as the signed int32 form (`to_signed_app_id`)                                                                                                                                                                                                              |
+| `icon`          | string       | Icon path or hash                                                                                                                                                                                                                                                                                            |
+| `tags`          | object       | Steam collection tags. Tender manages collections via `collectionStore` (machine-scoped names like `RomM: N64 (steamdeck)`), not by writing this VDF field.                                                                                                                                                  |
 
 ### shortcuts.vdf is memory-authoritative
 
@@ -458,13 +532,18 @@ field. Tender owns machine-scoped collections named `RomM: <platform> (<hostname
 it receives and then runs a **stale-collection cleanup** that deletes any `RomM: …` collection for this machine whose
 platform/collection name is absent from those maps.
 
-`<platform>` is the `name` RomM's platform listing gives the platform, never the `custom_name` a user set in RomM, for
-every platform the run's listing names, its sync on in Tender or not: the fetcher records each listed platform's name
-beside its slug (`LibrarySyncStateBox.run_listed_platform_names`, through
+`<platform>` is the `name` RomM's platform listing gives the platform, never the `custom_name` a user set in RomM, and
+its `fs_slug` where the listing gives no usable name ([#2761](https://github.com/danielcopper/romm-tender/issues/2761)
+D3), for every platform the run's listing names, its sync on in Tender or not: the fetcher records each listed
+platform's name beside its `fs_slug` (`LibrarySyncStateBox.run_listed_platform_names`, through
 `domain/platform_names.py::listed_platform_names`) ([#2564](https://github.com/danielcopper/romm-tender/issues/2564) D1,
-D2). A platform RomM no longer lists keeps the name the `platform_names` cache holds for it, else its slug
-([Backend Architecture](backend-architecture.md#libraryservice-decomposition-serviceslibrary), "The stale removal keeps
-a game gone from RomM").
+D2). Two listed platforms can share a name — two folders RomM files under one slug, a version folder beside its
+console's — so a platform whose `fs_slug` is not its slug, and whose name another listed platform carries too, is named
+`<name> (<fs_slug>)`, and each keeps a collection of its own
+([#2452](https://github.com/danielcopper/romm-tender/issues/2452) D2). A platform RomM no longer lists keeps the name
+the `platform_names` cache holds for its `fs_slug`, else its `fs_slug`; a game with no `fs_slug` recorded is filed under
+no platform's collection ([Backend Architecture](backend-architecture.md#libraryservice-decomposition-serviceslibrary),
+"The stale removal keeps a game gone from RomM").
 
 The cleanup is **gated on a completed (non-cancelled) sync** (`!data.cancelled`). On a cancelled run the maps are
 **partial** — they list only the platforms the run reached before the cancel (empty if the cancel fired before the first
@@ -486,8 +565,8 @@ but left Steam's slowdown as it was; a sync over games already filed cost nothin
 
 The `romm_collection_app_ids` wire payload is `name → appIds` **only** — kind/virtual_type are collapsed away before the
 frontend sees them, and the frontend simply wraps each key as `RomM: [<key>] (<hostname>)`. So the Steam-collection name
-is decided **entirely by the reporter's dict key**, which `SyncReporter._resolve_collection_memberships`
-(`services/library/reporter.py`) takes from `domain/collection_label.py::steam_collection_key` under the
+is decided **entirely by the run finalizer's dict key**, which `RunFinalizer._resolve_collection_memberships`
+(`services/library/run_finalizer.py`) takes from `domain/collection_label.py::steam_collection_key` under the
 `collection_naming_mode` setting:
 
 - **`merge`** (default) — the key is the bare collection display name. Same-named RomM collections of any kind union
@@ -502,8 +581,8 @@ is decided **entirely by the reporter's dict key**, which `SyncReporter._resolve
   Collections whose keys match still union: two of the same name and kind, and — accepted, since it takes a name
   spelling out another kind's label — a standard collection named `"Foo (Smart)"` with a smart one named `"Foo"`.
 
-`IGDB Collection` keeps its capital C: Steam tells collection names apart without regard to case, and Tender finds an
-existing collection the same way (below), so a change of case alone would not rename a collection that already exists.
+`IGDB Collection` keeps its capital C: a change of case alone does not rename a collection that already exists ("Name
+identity is case-insensitive", below).
 
 The Collections page does not quote the label strings. Besides the kernel, its test and this section's own examples,
 they are spelled in these places, and a label change is a change in each:
@@ -512,13 +591,13 @@ they are spelled in these places, and a label change is a change in each:
 - the description of the Steam Library setting that turns the mode on
   (`frontend/src/bigpicture/settings/LibrarySection.tsx`), which gives two as examples;
 - [qam-panel.md](qam-panel.md) § Library, which quotes the three a synced kind gets and the fallback;
-- the format example in `SyncReporter._resolve_collection_memberships`' docstring
-  (`backend/services/library/reporter.py`), and the `virtual_type` comment in `backend/domain/work_unit.py`.
+- the format example in `RunFinalizer._resolve_collection_memberships`' docstring
+  (`backend/services/library/run_finalizer.py`), and the `virtual_type` comment in `backend/domain/work_unit.py`.
 
-`tests/services/library/test_reporter.py` asserts the union keys the reporter builds, so a label change fails there on
-its own. The reporter needs the kind/virtual_type at its union key, so `WorkUnit.virtual_type` and
+`tests/services/library/test_reporter.py` asserts the union keys the run finalizer builds, so a label change fails there
+on its own. The run finalizer needs the kind/virtual_type at its union key, so `WorkUnit.virtual_type` and
 `CollectionMembership.kind` + `CollectionMembership.virtual_type` thread that identity through the fetcher →
-orchestrator → reporter.
+orchestrator → run finalizer.
 
 **Label-format constraint:** the reconcile parses the collection name with `/^RomM: \[([^\]]+)\]/i`
 (`frontend/src/index.tsx`), so a label must contain **no** `]` character — it sits inside the single existing bracket
@@ -527,13 +606,13 @@ produced label is bracket-free (asserted in `tests/domain/test_collection_label.
 
 **No Force Full Sync on a mode flip.** Because the create-name and the reconcile's `activeNames` both derive from the
 same `romm_collection_app_ids` keys, flipping the mode is applied by the ordinary **complete-set reconcile** on the next
-normal sync: the reporter re-emits the complete set of enabled collections under the new keys, `onSyncComplete` creates
-the new-named collections and deletes any old-named collection absent from the new complete set. No skip-state
+normal sync: the run finalizer re-emits the complete set of enabled collections under the new keys, `onSyncComplete`
+creates the new-named collections and deletes any old-named collection absent from the new complete set. No skip-state
 invalidation is involved (same mechanism owner-scope reshaping uses). A change to a label reaches Steam the same way: a
 sync that reaches the collection creates it under its new name, and the first sync that finishes in full (its
 `sync_complete` carries no `cancelled`) deletes the old one — a new Steam collection, not the old one renamed.
 
-**The preview names collections by the same key.** A completed run records the reporter's keys as its
+**The preview names collections by the same key.** A completed run records the run finalizer's keys as its
 `collections_completed`, and the preview's `collection_diff` builds its current set with the same
 `steam_collection_key`, so an unchanged set of Steam collections shows no collection change in either mode, and the
 Added and Removed names the Sync page lists are those keys, the name-part of each Steam collection (`Filter (Smart)`
@@ -556,17 +635,25 @@ dotless `ı` and `i` (measured: CPython 3.13 / Unicode 15.1 against Node 24 / Un
 create/find, joining more is the safe direction: what loses games is a pair Steam holds as one and Tender keeps apart.
 On the delete matchers, joining more means deleting more.
 
-Where the fold applies: the reporter groups both `romm_collection_app_ids` and `platform_app_ids` by the folded key,
-keeping the first-seen original casing for display (which casing wins is irrelevant — every match folds both sides); the
-preview's `collection_diff` and `platform_collection_diff` compare folded names the same way; and the frontend
-create/find (`createOrUpdateCollections` / `createOrUpdateRomMCollections`), the cleanup matchers
-(`clearPlatformCollection` / `clearAllRomMCollections`) and the `onSyncComplete` stale-delete (`removeStaleCollections`,
-`frontend/src/index.tsx`) fold the whole name, the `RomM:` prefix and the host suffix included — so a case variant of
-one of this machine's names matches as that name does, while one carrying another machine's suffix does not — a hostname
-differing from this one only by case counts as this machine, as it does for Steam. This is safe because Steam's identity
-is case-insensitive: two collections differing only by case can never coexist, so there is never an ambiguous match to
-disambiguate. The DB is unaffected — `collection_sync_state` is keyed by `(collection_id, collection_kind)`, never by
-name — so there is no migration.
+A change of case alone does not reach a collection Steam already holds: the create/find matches it by its folded name
+and rewrites only its games (`replaceCollectionApps`, `frontend/src/utils/collections.ts`), never its name. Measured
+([#2776](https://github.com/danielcopper/romm-tender/issues/2776)): a collection created as `RomM: [7 up] (<host>)` and
+synced again with only `7 Up` in RomM stays one collection, which Steam stores as `RomM: [7 up] (<host>)`.
+
+Where the fold applies: the run finalizer groups both `romm_collection_app_ids` and `platform_app_ids` by the folded
+key. A merged collection, a RomM collection's or a platform's, is named by its sorted-first spelling, which
+`spelling_by_fold` (`backend/domain/collection_name.py`) answers whatever order RomM lists the collections and platforms
+in ([#2776](https://github.com/danielcopper/romm-tender/issues/2776) D4, D8); the preview's `collection_diff` takes a
+RomM collection's name from it too, so it lists a merged one under the name the apply creates, and its
+`platform_collection_diff` names no platform collection, it only counts them. The preview's `collection_diff` and
+`platform_collection_diff` compare folded names the same way; and the frontend create/find (`createOrUpdateCollections`
+/ `createOrUpdateRomMCollections`), the cleanup matchers (`clearPlatformCollection` / `clearAllRomMCollections`) and the
+`onSyncComplete` stale-delete (`removeStaleCollections`, `frontend/src/index.tsx`) fold the whole name, the `RomM:`
+prefix and the host suffix included — so a case variant of one of this machine's names matches as that name does, while
+one carrying another machine's suffix does not — a hostname differing from this one only by case counts as this machine,
+as it does for Steam. This is safe because Steam's identity is case-insensitive: two collections differing only by case
+can never coexist, so there is never an ambiguous match to disambiguate. The DB is unaffected — `collection_sync_state`
+is keyed by `(collection_id, collection_kind)`, never by name — so there is no migration.
 
 ## App IDs and Artwork
 
@@ -658,30 +745,35 @@ The hero, the logo and the wide grid come from SteamGridDB, and Steam has to be 
 icon comes from SteamGridDB too, and is pointed at with `SteamClient.Apps.SetShortcutIcon`. The cover is RomM's, and
 Tender's pick among SteamGridDB's covers until RomM's arrives ("The cover where RomM has none", below). The first visit
 to a game's page in a session sets each of the four, and the cover, **only where the slot is not filled**
-(`fillEmptyArtwork` in `utils/artwork.ts`). **Refresh Artwork** and a change of SteamGridDB game are an explicit request
-and replace the slots on automatic only (`applyAutomaticArtwork`, which reads the ARTWORK tab's slots first and leaves a
-chosen slot and one set in Steam alone, [#2381](https://github.com/danielcopper/romm-tender/issues/2381) D6, D12). A
-version switch still replaces every slot (`applyArtwork`): once artwork was applied for one ROM of an app id, the newly
-bound ROM's is applied in the replacing mode, which sets Tender's image over one set by hand too; whether Steam then
-shows it over a hand-set file kept under another extension is not measured (the order Steam tries a slot's files in is
-under "The ARTWORK tab", below). A version switched back to brings back the images chosen for it: the replacing fetch
-serves the chosen image, downloading exactly that one where the cache lost it, and the switch sets a cover chosen for
-the version rather than RomM's — it asks `get_sgdb_artwork_base64(rom_id, 0)`, Steam's own number for the cover, which
-serves only a chosen cover, reports what Steam made of it, and sets RomM's cover only where that answers no image (D16,
-`setChosenCover` in `utils/artwork.ts`). Where `fetch_cover_base64` answers no RomM cover — RomM has none for the
-version, or it cannot be read at that moment — it sets that version's SteamGridDB pick through `get_sgdb_slot_artwork`
-with `replace` and reports it, as the fill does (`setSteamGridDbSwitchCover`); the next sync that reads RomM's cover
-replaces that pick (D24). Whenever a version becomes the one a shortcut is bound to — the switch's bind
-(`VersionSwitchService._rebind_local_io`) and the sync commit's (`SyncReporter._forget_cover_record_on_bind`: a rebind,
-a shortcut created anew after removal, an adopted orphan) — the same write forgets that version's cover record and
-hand-over unless the cover is chosen (`domain/artwork_slot_outcome.py`, `binding_forgets_cover_record`), so the cover
-written next is the one "Set in Steam" judges by, and a SteamGridDB cover Tender set for the version earlier never reads
-as set in Steam under another image (D28). The replacing mode records the hero, the wide grid, the logo and the icon it
-set, or Steam refused, under the ROM now bound, as the fill does below: what the report passes back — the image id, the
-hash of the bytes and the ROM's SteamGridDB id — comes with `get_sgdb_artwork_base64`'s answer for a hero, wide grid or
-logo, and with `save_shortcut_icon`'s for the icon. The shortcut artwork job fills the icon, the wide grid, the cover
-and the logo in the background by the same rules ([Shortcut artwork](#shortcut-artwork)), so a first visit usually finds
-them filled; the hero is the game page's alone. The icon is fetched only as a slot — on the game page through
+(`fillEmptyArtwork` in `frontend/src/utils/artwork.ts`). **Refresh Artwork** (`executeRefreshArtwork` in
+`frontend/src/utils/artworkRefresh.ts`) and a change of SteamGridDB game are an explicit request and replace the slots
+on automatic only (`applyAutomaticArtwork`, which reads the ARTWORK tab's slots first and leaves a chosen slot and one
+set in Steam alone, [#2381](https://github.com/danielcopper/romm-tender/issues/2381) D6, D12). The replacing apply
+(`applySgdbArtwork`) throws a transport failure of any image's fetch to its caller and applies nothing: Refresh Artwork
+and a change of SteamGridDB game word it by its reason, a version switch's apply and a superseded game's log it. Any
+other failure of a fetch is logged and counts as no image
+([#2776](https://github.com/danielcopper/romm-tender/issues/2776) D9, D10). A version switch still replaces every slot
+(`applyArtwork`): once artwork was applied for one ROM of an app id, the newly bound ROM's is applied in the replacing
+mode, which sets Tender's image over one set by hand too; whether Steam then shows it over a hand-set file kept under
+another extension is not measured (the order Steam tries a slot's files in is under "The ARTWORK tab", below). A version
+switched back to brings back the images chosen for it: the replacing fetch serves the chosen image, downloading exactly
+that one where the cache lost it, and the switch sets a cover chosen for the version rather than RomM's — it asks
+`get_sgdb_artwork_base64(rom_id, 0)`, Steam's own number for the cover, which serves only a chosen cover, reports what
+Steam made of it, and sets RomM's cover only where that answers no image (D16, `setChosenCover` in `utils/artwork.ts`).
+Where `fetch_cover_base64` answers no RomM cover — RomM has none for the version, or it cannot be read at that moment —
+it sets that version's SteamGridDB pick through `get_sgdb_slot_artwork` with `replace` and reports it, as the fill does
+(`setSteamGridDbSwitchCover`); the next sync that reads RomM's cover replaces that pick (D24). Whenever a version
+becomes the one a shortcut is bound to — the switch's bind (`VersionSwitchService._rebind_local_io`) and the sync
+commit's (`SyncReporter._forget_cover_record_on_bind`: a rebind, a shortcut created anew after removal, an adopted
+orphan) — the same write forgets that version's cover record and hand-over unless the cover is chosen
+(`domain/artwork_slot_outcome.py`, `binding_forgets_cover_record`), so the cover written next is the one "Set in Steam"
+judges by, and a SteamGridDB cover Tender set for the version earlier never reads as set in Steam under another image
+(D28). The replacing mode records the hero, the wide grid, the logo and the icon it set, or Steam refused, under the ROM
+now bound, as the fill does below: what the report passes back — the image id, the hash of the bytes and the ROM's
+SteamGridDB id — comes with `get_sgdb_artwork_base64`'s answer for a hero, wide grid or logo, and with
+`save_shortcut_icon`'s for the icon. The shortcut artwork job fills the icon, the wide grid, the cover and the logo in
+the background by the same rules ([Shortcut artwork](#shortcut-artwork)), so a first visit usually finds them filled;
+the hero is the game page's alone. The icon is fetched only as a slot — on the game page through
 `get_sgdb_slot_artwork`, in the job through `do_fetch_slot_artwork` — and `get_sgdb_artwork_base64` refuses its asset
 type (4) with `invalid_payload`.
 
@@ -1093,29 +1185,29 @@ cover is filled from SteamGridDB is "The cover where RomM has none", above. The 
 
 ## Pre-launch launch-options confirmation
 
-Both launch funnels (the game-detail Play button and Steam's direct-launch watcher) re-fetch the selected ROM's resolved
-command and confirm-write it immediately before `RunGame`. Ordinary fetch or Steam-write failures remain best-effort and
-the launch proceeds. A three-second endpoint timeout is different: the already-cancelled launch remains blocked, while
-the unresolved endpoint call stays observed so a lease token returned later is released without a Steam write. The Play
-button's launch captures its component generation before gate and modal waits; the button's unmount makes that admission
-stale, and even an immediate remount cannot let the old chain write launch options or invoke `RunGame` under the new
-generation. The watcher's launch has no component owner, so no teardown short of a JS-context rebuild stops its chain;
-the timeout above still does.
+Both launch funnels (the game-detail Play button and Steam's direct-launch watcher) ask `prepare_game_start` immediately
+before `RunGame`: the backend writes the start hand-over and answers the shortcut's launch options, its appId, which the
+panel confirm-writes. A start without an answer, or with a refusal, is refused with a toast, because without the
+hand-over the launcher starts nothing; a Steam write that fails does not stop it. The Play button's launch captures its
+component generation before gate and modal waits; the button's unmount makes that admission stale, and even an immediate
+remount cannot let the old chain write launch options or invoke `RunGame` under the new generation. The watcher's launch
+has no component owner, so no teardown short of a JS-context rebuild stops its chain; the endpoint timeout still does.
+Which starts are refused and with what is [Save-file sync](save-file-sync-architecture.md)'s, step 9.
 
 ## Key Files
 
-| File                                                  | Purpose                                                                                                                                                                                                                                                                                                                                        |
-| ----------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `frontend/src/utils/steamShortcuts.ts`                | `addShortcut()`, `removeShortcut()`, `getExistingRomMShortcuts()`, `getLiveRomMShortcutAppIds()` (raw live appId scan for the sync-start reconcile) — frontend shortcut CRUD. The existing-shortcut scan emits a sync heartbeat every 10s between batches so a large library can't stall the run past the backend's per-unit heartbeat timeout |
-| `frontend/src/utils/syncManager.ts`                   | Listens for sync events, orchestrates shortcut creation/removal, artwork application, collection management. `reconcileStaleShortcuts()` runs the sync-start reconcile of Steam-UI-deleted shortcuts. Caches the existing-shortcut scan per run (keyed by the `sync_apply_unit` `run_id`) so it scans Steam once per run, not once per unit    |
-| `backend/services/shortcut_removal.py`                | `ShortcutRemovalService` — resolves shortcut-removal sets, unbinds removed ROMs, and runs `reconcile_live_shortcuts` (the sync-start reconcile of Steam-UI-deleted bindings)                                                                                                                                                                   |
-| `frontend/src/utils/collections.ts`                   | Machine-scoped Steam collection management                                                                                                                                                                                                                                                                                                     |
-| `frontend/src/bigpicture/patches/gameDetailPatch.tsx` | The tree patch for Steam's game page — injects RomMPlaySection for custom game detail UI. Installed on the route component's render by `installGamePagePatch.ts` ([frontend-bundles.md](frontend-bundles.md#tenders-section-on-steams-game-page))                                                                                              |
-| `frontend/src/utils/metadataPatches.ts`               | Store patches for description, associations, categories, release date display                                                                                                                                                                                                                                                                  |
-| `backend/adapters/steam_config.py`                    | `SteamConfigAdapter` — VDF read/write, grid dir, shortcut icon write, Steam Input config                                                                                                                                                                                                                                                       |
-| `backend/services/library/`                           | LibraryService — builds shortcut data, drives per-unit sync apply                                                                                                                                                                                                                                                                              |
-| `backend/domain/sgdb_artwork.py`                      | `to_signed_app_id`, SGDB asset-type/endpoint maps and their queries, the image choice by stated size (`choose_candidate`), the artwork cache's file names (`cached_artwork_name`, `cached_image_id`)                                                                                                                                           |
-| `bin/tender-rom-launcher`                             | Pure `exec "$@"` wrapper invoked by Steam — runs the full launch command baked into the shortcut's launch options; owns no state, no path resolution, no emulator knowledge. Shipped here, **run from `<bin root>/tender-rom-launcher`**: `bootstrap()` installs this copy there at every start (ADR-0038)                                     |
+| File                                                  | Purpose                                                                                                                                                                                                                                                                                                                                                                                                          |
+| ----------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `frontend/src/utils/steamShortcuts.ts`                | `addShortcut()`, `removeShortcut()`, `getExistingRomMShortcuts()`, `getLiveRomMShortcutAppIds()` (raw live appId scan for the sync-start reconcile) — frontend shortcut CRUD. The existing-shortcut scan emits a sync heartbeat every 10s between batches so a large library can't stall the run past the backend's per-unit heartbeat timeout                                                                   |
+| `frontend/src/utils/syncManager.ts`                   | Listens for sync events, orchestrates shortcut creation/removal, artwork application, collection management. `reconcileStaleShortcuts()` runs the sync-start reconcile of Steam-UI-deleted shortcuts. Caches the existing-shortcut scan per run (keyed by the `sync_apply_unit` `run_id`) so it scans Steam once per run, not once per unit                                                                      |
+| `backend/services/shortcut_removal.py`                | `ShortcutRemovalService` — resolves shortcut-removal sets, unbinds removed ROMs, and runs `reconcile_live_shortcuts` (the sync-start reconcile of Steam-UI-deleted bindings)                                                                                                                                                                                                                                     |
+| `frontend/src/utils/collections.ts`                   | Machine-scoped Steam collection management                                                                                                                                                                                                                                                                                                                                                                       |
+| `frontend/src/bigpicture/patches/gameDetailPatch.tsx` | The tree patch for Steam's game page — injects RomMPlaySection for custom game detail UI. Installed on the route component's render by `installGamePagePatch.ts` ([frontend-bundles.md](frontend-bundles.md#tenders-section-on-steams-game-page))                                                                                                                                                                |
+| `frontend/src/utils/metadataPatches.ts`               | Store patches for description, associations, categories, release date display                                                                                                                                                                                                                                                                                                                                    |
+| `backend/adapters/steam_config.py`                    | `SteamConfigAdapter` — VDF read/write, grid dir, shortcut icon write, Steam Input config                                                                                                                                                                                                                                                                                                                         |
+| `backend/services/library/`                           | LibraryService — builds shortcut data, drives per-unit sync apply                                                                                                                                                                                                                                                                                                                                                |
+| `backend/domain/sgdb_artwork.py`                      | `to_signed_app_id`, SGDB asset-type/endpoint maps and their queries, the image choice by stated size (`choose_candidate`), the artwork cache's file names (`cached_artwork_name`, `cached_image_id`)                                                                                                                                                                                                             |
+| `bin/tender-rom-launcher`                             | Invoked by Steam with the shortcut's appId — claims that start's hand-over in the runtime directory and runs the command it holds, in the folder it names; without a hand-over, or with one older than 30 s, it starts nothing. Owns no path resolution and no emulator knowledge. Shipped here, **run from `<bin root>/tender-rom-launcher`**: `bootstrap()` installs this copy there at every start (ADR-0038) |
 
 ## Common Pitfalls
 
@@ -1181,9 +1273,9 @@ re-creates them as **duplicates** (an unmapped exe-detected shortcut takes the `
 
 So a heartbeat **timeout** is handled differently from a **user cancel** (#1052 / #1367):
 
-- **User cancel** — the in-flight chunk is intentionally discarded. The orchestrator clears the staging and nulls
+- **User cancel** — the in-flight chunk is intentionally discarded. The chunk dispatcher clears the staging and nulls
   `unit_complete_event`, so a stray late ack can't commit a cancelled chunk.
-- **Heartbeat timeout** — the orchestrator moves the abandoned chunk into an `abandoned_chunk` stash on
+- **Heartbeat timeout** — the chunk dispatcher moves the abandoned chunk into an `abandoned_chunk` stash on
   `LibrarySyncStateBox` (`stash_abandoned_chunk`): its run/unit/chunk identity plus **this chunk's** ROMs (only the
   abandoned chunk), while keeping the whole-unit staging live for the commit to read and clearing the dispatch identity.
   The stash lives **outside** the run-lifecycle state and deliberately survives the run's teardown (`finish_run` nulls

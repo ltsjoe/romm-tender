@@ -18,15 +18,22 @@
  */
 
 import { useState, useEffect, useRef, useCallback, FC } from "react";
-import { refreshMigrationState, logError } from "../api/backend";
 import { useAchievements } from "../utils/achievements";
 import { useBiosTab } from "./BiosTab";
 import { GamePageTabs } from "./GamePageTabs";
 import { bindRomInState, loadData, openingTab, type PanelReadSeqs, type PanelState } from "./panelState";
-import { announceOwnBiosChange, rereadBiosAnswer, wirePanelEvents, type PanelEventContext } from "./panelEvents";
+import {
+  announceOwnBiosChange,
+  rereadBiosAnswer,
+  rereadLocalSavesOnTabOpen,
+  rereadSaveSyncOnTabOpen,
+  wirePanelEvents,
+  type PanelEventContext,
+} from "./panelEvents";
 import { useSaveSlotsLoad } from "./panelSlotsLoad";
 import { buildPanelTabs } from "./panelTabContent";
-import { setMigrationStatus, useMigrationStatus } from "../utils/migrationStore";
+import { useMigrationStatus } from "../utils/migrationStore";
+import { useMigrationRefresh } from "../utils/migrationRefresh";
 import { useSettingsResetState } from "../utils/settingsResetStore";
 import { VersionErrorCard } from "./VersionErrorCard";
 import { useVersionError } from "../utils/connectionState";
@@ -36,7 +43,8 @@ import { StrandedPanelCard } from "./StrandedPanelCard";
 import { useStrandedAnswer } from "../utils/strandedPanelStore";
 import { detach } from "../utils/detach";
 import { refreshBiosStatus } from "../utils/gameDetailStore";
-import { announceBiosChange } from "./bios/useBiosActions";
+import { announceBiosChange } from "../utils/useBiosActions";
+import { ThrobberLabel } from "../shared/Throbber";
 
 interface RomMGameInfoPanelProps {
   appId: number;
@@ -60,6 +68,8 @@ export const RomMGameInfoPanel: FC<RomMGameInfoPanelProps> = ({ appId }) => {
     biosReadFailed: false,
     coreInfo: null,
     saveSyncEnabled: false,
+    saveSyncAnswer: null,
+    localSaves: null,
     saveStatus: null,
     conflicts: [],
     error: false,
@@ -75,10 +85,12 @@ export const RomMGameInfoPanel: FC<RomMGameInfoPanelProps> = ({ appId }) => {
     languages: [],
   });
   const romIdRef = useRef<number | null>(null);
-  // Tracks the panel's own platform so the broadcast `bios` data-changed
-  // handler can reject events for other platforms without a stale closure
-  // (mirrors romIdRef). bios events fan out to every mounted panel (#1082).
+  // Tracks the panel's own platform's slug so the broadcast `bios` data-changed
+  // handler can reject events for other slugs without a stale closure (mirrors
+  // romIdRef). bios events fan out to every mounted panel (#1082).
   const platformSlugRef = useRef<string>("");
+  // The folder RomM keeps that platform in, for the `core_changed` handler.
+  const platformFolderRef = useRef<string>("");
   // The same platform for the render, which the BIOS tab acts on.
   const [platformSlug, setPlatformSlug] = useState("");
   // Load-once gate for the lazy SAVES tab data; the rule it enforces is stated
@@ -87,7 +99,15 @@ export const RomMGameInfoPanel: FC<RomMGameInfoPanelProps> = ({ appId }) => {
   // Read sequences ordering two answers about the same ROM; the rule they
   // enforce is stated at `takeReadTicket`. They live here because the loads, the
   // event lane and the lazy slots lane take tickets from the same counters.
-  const readSeqs = useRef<PanelReadSeqs>({ detail: 0, saveStatus: 0, slots: 0, slotTracking: 0, bios: 0 });
+  const readSeqs = useRef<PanelReadSeqs>({
+    detail: 0,
+    saveStatus: 0,
+    slots: 0,
+    slotTracking: 0,
+    saveSync: 0,
+    localSaves: 0,
+    bios: 0,
+  });
   // The event lane's context for the appId shown, which a press on the BIOS tab
   // reads the tab's answer through — bound and ordered like the lane's own reads.
   const eventContext = useRef<PanelEventContext | null>(null);
@@ -97,33 +117,37 @@ export const RomMGameInfoPanel: FC<RomMGameInfoPanelProps> = ({ appId }) => {
     const ctx = eventContext.current;
     await Promise.all([ctx === null ? undefined : rereadBiosAnswer(ctx), refreshBiosStatus(appId)]);
   }, [appId]);
-  const announceBios = useCallback((slug: string) => {
+  const announceBios = useCallback((slug: string, folder: string) => {
     const ctx = eventContext.current;
-    if (ctx === null) announceBiosChange(slug);
-    else announceOwnBiosChange(ctx, slug);
+    if (ctx === null) announceBiosChange(slug, folder);
+    else announceOwnBiosChange(ctx, slug, folder);
   }, []);
   const migration = useMigrationStatus();
   const settingsReset = useSettingsResetState();
   const stranded = useStrandedAnswer() !== null;
 
-  useEffect(() => {
-    refreshMigrationState()
-      .then(({ retrodeck }) => {
-        setMigrationStatus(retrodeck);
-      })
-      .catch((e) => logError(`Failed to refresh migration state: ${e}`));
-  }, [appId]);
+  useMigrationRefresh(appId);
 
   useEffect(() => {
     let cancelled = false;
 
-    detach(loadData(appId, () => cancelled, romIdRef, platformSlugRef, readSeqs, setState, setPlatformSlug));
+    detach(
+      loadData(
+        appId,
+        () => cancelled,
+        { romId: romIdRef, platformSlug: platformSlugRef, platformFolder: platformFolderRef },
+        readSeqs,
+        setState,
+        setPlatformSlug,
+      ),
+    );
 
     const ctx: PanelEventContext = {
       appId,
       cancelled: () => cancelled,
       romIdRef,
       platformSlugRef,
+      platformFolderRef,
       slotsLoadedRef,
       readSeqs,
       setState,
@@ -140,11 +164,26 @@ export const RomMGameInfoPanel: FC<RomMGameInfoPanelProps> = ({ appId }) => {
   }, [appId]);
 
   useSaveSlotsLoad(state, slotsLoadedRef, readSeqs, setState);
+  const savesShown = state.activeTab === "saves" && state.saveSyncEnabled;
+  useEffect(() => {
+    const ctx = eventContext.current;
+    if (savesShown && ctx !== null) detach(rereadSaveSyncOnTabOpen(ctx));
+  }, [savesShown]);
+  const localSavesShown = state.activeTab === "saves" && !state.saveSyncEnabled;
+  const shownRomId = state.romId;
+  const shownInstalled = state.installed;
+  // `shownInstalled` is a dependency so that a download or an uninstall under the
+  // open tab reads the files again.
+  useEffect(() => {
+    const ctx = eventContext.current;
+    if (localSavesShown && shownRomId !== null && ctx !== null) detach(rereadLocalSavesOnTabOpen(ctx));
+  }, [localSavesShown, shownRomId, shownInstalled]);
   const achievements = useAchievements(state.romId, state.raId, state.activeTab === "achievements");
   const bios = useBiosTab({
     biosStatus: state.biosStatus,
     platformName: state.platformName,
     platformSlug,
+    platformFolder: state.platformFolder,
     romId: state.romId,
     onReread: rereadBios,
     onAnnounce: announceBios,
@@ -194,7 +233,9 @@ export const RomMGameInfoPanel: FC<RomMGameInfoPanelProps> = ({ appId }) => {
   if (state.loading) {
     return (
       <div data-romm="true" className="romm-panel-container" style={{ minHeight: "500px" }}>
-        <div className="romm-panel-loading">Loading...</div>
+        <div className="romm-panel-loading">
+          <ThrobberLabel busy>Loading...</ThrobberLabel>
+        </div>
       </div>
     );
   }

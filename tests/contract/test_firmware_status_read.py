@@ -25,7 +25,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from domain.platform_system import PLATFORM_IDS_KEY, PlatformIds, encode_platform_ids
+from domain.platform_system import PLATFORM_IDS_KEY, KeptPlatform, encode_platform_ids
 
 from ._seed import seed_es_systems, seed_rom
 
@@ -49,6 +49,7 @@ _ENTRY_KEYS = {
     "emulators",
     "emulator_data_available",
     "emulator_data_reason",
+    "emulator_data_system",
     "emulator_source",
     "platform_system",
     "deletable_count",
@@ -110,6 +111,9 @@ _ROW_KEYS = {
     "one_of",
     "fetch_for_required",
     "missing_configured_image",
+    # Not in a5777746: a core option naming a file in a declared folder that
+    # the core does not offer (#2644 D7).
+    "configured_image_not_offered",
     "supplied_by",
     "satisfied",
     "declared_kind",
@@ -151,7 +155,7 @@ async def _compose(harness) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     overview = await harness.endpoints.get_firmware_status()
     entries: list[dict[str, Any]] = []
     for platform in listed["platforms"]:
-        answer = await harness.endpoints.get_platform_firmware_status(platform["slug"])
+        answer = await harness.endpoints.get_platform_firmware_status(platform["slug"], platform["fs_slug"])
         assert answer["success"] is True
         entry = answer["platform"]
         assert entry["platform_slug"] == platform["slug"]
@@ -162,7 +166,8 @@ async def _compose(harness) -> tuple[dict[str, Any], list[dict[str, Any]]]:
 def _list_platforms(harness, *slugs: str) -> None:
     """RomM's platforms, each holding a ROM so the page lists it."""
     harness.romm.platforms = [
-        {"id": index, "name": slug, "slug": slug, "rom_count": 1} for index, slug in enumerate(slugs, start=1)
+        {"id": index, "name": slug, "slug": slug, "fs_slug": slug, "rom_count": 1}
+        for index, slug in enumerate(slugs, start=1)
     ]
 
 
@@ -214,7 +219,10 @@ async def test_the_listing_is_fetched_once_for_the_whole_walk(harness):
     # The platforms' ids were kept by an earlier reading, so the platform list
     # is read by the page's own list and by the firmware listing alone.
     with harness.uow_factory() as uow:
-        uow.kv_config.set(PLATFORM_IDS_KEY, encode_platform_ids({"dc": PlatformIds(), "gba": PlatformIds()}))
+        uow.kv_config.set(
+            PLATFORM_IDS_KEY,
+            encode_platform_ids({slug: KeptPlatform(slug=slug, fs_slug=slug) for slug in ("dc", "gba")}),
+        )
 
     _, entries = await _compose(harness)
 

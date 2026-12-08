@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, vi } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { render, fireEvent, act } from "@testing-library/react";
 import { createElement } from "react";
 import { SlotPanel } from "./SlotPanel";
@@ -79,6 +79,9 @@ function makeStatus(overrides: Partial<SaveStatus> = {}): SaveStatus {
   };
 }
 
+/** The line the panel hands an active slot with no save. */
+const NO_SAVE_LINE = "the no-save line the panel hands the slot";
+
 function defaultProps(overrides: Partial<React.ComponentProps<typeof SlotPanel>> = {}) {
   return {
     romId: 1,
@@ -87,6 +90,7 @@ function defaultProps(overrides: Partial<React.ComponentProps<typeof SlotPanel>>
     defaultExpanded: false,
     saveStatus: null,
     conflicts: [],
+    noSaveLine: NO_SAVE_LINE,
     isOffline: false,
     onSlotSwitched: vi.fn(),
     onVersionRestored: vi.fn(),
@@ -156,7 +160,8 @@ describe("SlotPanel", () => {
       expect(vi.mocked(backend.getSlotSaves)).not.toHaveBeenCalled();
     });
 
-    it("falls back to an empty list when getSlotSaves returns success=false", async () => {
+    it("says the saves could not be read, not that the slot is empty, when getSlotSaves answers success=false", async () => {
+      const logWarn = vi.spyOn(backend, "logWarn");
       vi.mocked(backend.getSlotSaves).mockResolvedValue({
         success: false,
         reason: "server_unreachable",
@@ -165,15 +170,135 @@ describe("SlotPanel", () => {
       const { container } = render(<SlotPanel {...defaultProps()} />);
       fireEvent.click(container.querySelector("button")!);
       await flushAsync();
-      expect(container.textContent).toContain("No saves in this slot");
+      expect(container.textContent).toContain(
+        "Couldn't load this slot's saves: Server unreachable — check your URL and ensure RomM is running",
+      );
+      expect(container.textContent).not.toContain("No saves in this slot");
+      expect(logWarn).toHaveBeenCalledExactlyOnceWith(
+        "SavesTab: slot 'default' saves could not be read: Server unreachable — check your URL and ensure RomM is running",
+      );
+      logWarn.mockRestore();
     });
 
-    it("falls back to an empty list when getSlotSaves throws", async () => {
+    it("says the saves could not be read, not that the slot is empty, when getSlotSaves throws", async () => {
+      const logWarn = vi.spyOn(backend, "logWarn");
       vi.mocked(backend.getSlotSaves).mockRejectedValue(new Error("network"));
       const { container } = render(<SlotPanel {...defaultProps()} />);
       fireEvent.click(container.querySelector("button")!);
       await flushAsync();
-      expect(container.textContent).toContain("No saves in this slot");
+      expect(container.textContent).toContain("Couldn't load this slot's saves.");
+      expect(container.textContent).not.toContain("No saves in this slot");
+      expect(logWarn).toHaveBeenCalledExactlyOnceWith(
+        "SavesTab: slot 'default' saves could not be read: Error: network",
+      );
+      logWarn.mockRestore();
+    });
+
+    describe("two overlapping reads", () => {
+      type SlotSavesAnswer = Awaited<ReturnType<typeof backend.getSlotSaves>>;
+      const files = [{ filename: "zelda.srm", id: 90, size: 10, updated_at: "2025-06-14T10:00:00Z", emulator: "" }];
+
+      function deferredRead() {
+        let resolve!: (r: SlotSavesAnswer) => void;
+        let reject!: (e: unknown) => void;
+        const promise = new Promise<SlotSavesAnswer>((res, rej) => {
+          resolve = res;
+          reject = rej;
+        });
+        return { promise, resolve, reject };
+      }
+
+      // An answer queued for a read that never happened must not reach the next test.
+      afterEach(() => {
+        vi.mocked(backend.getSlotSaves).mockReset();
+      });
+
+      /** Expand, collapse and expand again while the first read is under way, so two reads overlap. */
+      async function overlap() {
+        const first = deferredRead();
+        const second = deferredRead();
+        vi.mocked(backend.getSlotSaves).mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+        const { container } = render(<SlotPanel {...defaultProps()} />);
+        const header = container.querySelector("button");
+        if (!header) throw new Error("no header");
+        fireEvent.click(header);
+        fireEvent.click(header);
+        fireEvent.click(header);
+        await flushAsync();
+        expect(vi.mocked(backend.getSlotSaves)).toHaveBeenCalledTimes(2);
+        return { container, header, first, second };
+      }
+
+      it.each([
+        ["throws", (first: ReturnType<typeof deferredRead>) => first.reject(new Error("network"))],
+        [
+          "answers a failure",
+          (first: ReturnType<typeof deferredRead>) =>
+            first.resolve({ success: false, reason: "server_unreachable", message: "Server unreachable" }),
+        ],
+      ])("shows the newer read's files when the older read %s after it", async (_how, failOlder) => {
+        const { container, first, second } = await overlap();
+        second.resolve({ success: true, slot: "default", saves: files });
+        await flushAsync();
+        failOlder(first);
+        await flushAsync();
+
+        expect(container.textContent).toContain("zelda.srm");
+        expect(container.textContent).not.toContain("Couldn't load this slot's saves");
+      });
+
+      it("stays loading while the newer read is under way when the older one answers first", async () => {
+        const { container, first, second } = await overlap();
+        first.resolve({ success: true, slot: "default", saves: files });
+        await flushAsync();
+
+        expect(container.textContent).toContain("Loading...");
+        expect(container.textContent).not.toContain("zelda.srm");
+
+        second.resolve({ success: true, slot: "default", saves: files });
+        await flushAsync();
+        expect(container.textContent).toContain("zelda.srm");
+      });
+
+      it("shows the newer read's failure, and reads again on the next expand, when the older read succeeds after it", async () => {
+        const { container, header, first, second } = await overlap();
+        second.reject(new Error("network"));
+        await flushAsync();
+        first.resolve({ success: true, slot: "default", saves: files });
+        await flushAsync();
+
+        expect(container.textContent).toContain("Couldn't load this slot's saves.");
+        expect(container.textContent).not.toContain("zelda.srm");
+
+        vi.mocked(backend.getSlotSaves).mockResolvedValueOnce({ success: true, slot: "default", saves: files });
+        fireEvent.click(header); // collapse
+        fireEvent.click(header); // expand again
+        await flushAsync();
+        expect(vi.mocked(backend.getSlotSaves)).toHaveBeenCalledTimes(3);
+        expect(container.textContent).toContain("zelda.srm");
+      });
+    });
+
+    it("reads the saves again on the next expand after a read that failed, and shows them", async () => {
+      vi.mocked(backend.getSlotSaves)
+        .mockRejectedValueOnce(new Error("network"))
+        .mockResolvedValueOnce({
+          success: true,
+          slot: "default",
+          saves: [{ filename: "zelda.srm", id: 90, size: 10, updated_at: "2025-06-14T10:00:00Z", emulator: "" }],
+        });
+      const { container } = render(<SlotPanel {...defaultProps()} />);
+      const header = container.querySelector("button");
+      if (!header) throw new Error("no header");
+      fireEvent.click(header);
+      await flushAsync();
+      fireEvent.click(header); // collapse
+      fireEvent.click(header); // expand again
+      await flushAsync();
+
+      expect(vi.mocked(backend.getSlotSaves)).toHaveBeenCalledTimes(2);
+      expect(container.textContent).toContain("zelda.srm");
+      expect(container.textContent).not.toContain("Couldn't load this slot's saves");
     });
   });
 
@@ -315,7 +440,7 @@ describe("SlotPanel", () => {
       expect(queryByTestId("vhp-rally.bkr")).toBeNull();
     });
 
-    it("shows 'No save files tracked yet' when active slot has no files", () => {
+    it("shows the no-save line once when the active slot has no files", () => {
       const { container } = render(
         <SlotPanel
           {...defaultProps({
@@ -325,7 +450,7 @@ describe("SlotPanel", () => {
           })}
         />,
       );
-      expect(container.textContent).toContain("No save files tracked yet");
+      expect(container.textContent.split(NO_SAVE_LINE)).toHaveLength(2);
     });
 
     it("forwards isOffline to VersionHistoryPanel for each file", () => {
@@ -661,6 +786,51 @@ describe("SlotPanel", () => {
     });
   });
 
+  describe("a switch that stopped partway", () => {
+    it.each([
+      {
+        answer: {
+          success: false as const,
+          reason: "switch_stopped" as const,
+          message: "Could not move pokemon.rtc into .romm-backup.",
+          set_aside: ["pokemon.srm"],
+        },
+        shown: "The slot wasn't switched: a save couldn't be moved to .romm-backup. Already moved there: pokemon.srm.",
+      },
+      {
+        answer: {
+          success: false as const,
+          reason: "switch_incomplete" as const,
+          message: "Switched to slot but 1 save(s) failed to download — retry",
+        },
+        shown: "Switched slots, but not every save of the new slot downloaded. Sync Save Files to finish.",
+      },
+    ])("toasts its own sentence for $answer.reason and reloads the SAVES tab", async ({ answer, shown }) => {
+      vi.mocked(backend.getSlotSaves).mockResolvedValue({ success: true, slot: "default", saves: [] });
+      vi.mocked(backend.switchSlot).mockResolvedValue(answer);
+      const details: unknown[] = [];
+      const listener = (e: Event) => details.push((e as CustomEvent).detail);
+      globalThis.addEventListener("romm_data_changed", listener);
+      try {
+        const onSlotSwitched = vi.fn();
+        const { container, getByText } = render(<SlotPanel {...defaultProps({ onSlotSwitched })} />);
+        fireEvent.click(container.querySelector("button")!);
+        await flushAsync();
+        fireEvent.click(getByText("Activate Slot"));
+        await flushAsync();
+        await flushAsync();
+
+        expect(vi.mocked(toaster.toast)).toHaveBeenCalledWith(expect.objectContaining({ body: shown }));
+        expect(container.textContent).not.toContain(shown);
+        expect(container.textContent).not.toContain("Failed to switch slot");
+        expect(onSlotSwitched).not.toHaveBeenCalled();
+      } finally {
+        globalThis.removeEventListener("romm_data_changed", listener);
+      }
+      expect(details).toEqual([{ type: "save_sync", rom_id: defaultProps().romId }]);
+    });
+  });
+
   describe("handleDelete", () => {
     it("toasts the failure reason and skips the confirm modal when getSlotDeleteInfo returns !success", async () => {
       vi.mocked(backend.getSlotSaves).mockResolvedValue({
@@ -888,6 +1058,23 @@ describe("SlotPanel", () => {
       expect((getByText("Delete Slot") as HTMLButtonElement).disabled).toBe(false);
     });
 
+    it("switches nothing while a delete is running", async () => {
+      vi.mocked(backend.getSlotSaves).mockResolvedValue({ success: true, slot: "default", saves: [] });
+      vi.mocked(backend.getSlotDeleteInfo).mockReturnValue(new Promise(() => {}));
+
+      const { container, getByText } = render(<SlotPanel {...defaultProps()} />);
+      fireEvent.click(container.querySelector("button")!);
+      await flushAsync();
+      fireEvent.click(getByText("Delete Slot"));
+      await flushAsync();
+      fireEvent.click(getByText("Activate Slot"));
+      await flushAsync();
+      await flushAsync();
+
+      expect(backend.switchSlot).not.toHaveBeenCalled();
+      expect(getByText("Activate Slot")).toBeTruthy();
+    });
+
     it("ends 'Deleting...' when the info call answers a failure", async () => {
       vi.mocked(backend.getSlotSaves).mockResolvedValue({ success: true, slot: "default", saves: [] });
       vi.mocked(backend.getSlotDeleteInfo).mockResolvedValueOnce({
@@ -969,11 +1156,11 @@ describe("SlotPanel", () => {
       // Inactive: no summary line
       const { container, rerender } = render(<SlotPanel {...defaultProps()} />);
       expect(container.querySelector(".romm-slot-sync-summary")).toBeNull();
-      // Active with empty files: "No saves found" text appears
+      // Active with empty files: the no-save line appears
       rerender(<SlotPanel {...defaultProps({ isActive: true, saveStatus: makeStatus() })} />);
       const summary = container.querySelector(".romm-slot-sync-summary");
       expect(summary).not.toBeNull();
-      expect(summary?.textContent).toBe("No saves found");
+      expect(summary?.textContent).toBe(NO_SAVE_LINE);
     });
 
     it("renders the slot count using slot.count when inactive and no slot files loaded", () => {
@@ -1119,6 +1306,95 @@ describe("SlotPanel", () => {
       } finally {
         errorSpy.mockRestore();
       }
+    });
+  });
+
+  describe("an active slot with no save (#2149 D3)", () => {
+    const line = "No save yet — mGBA's saves for this game sync with RomM once it writes one.";
+
+    it("reads the line it is handed once, on its summary line", () => {
+      const { container } = render(
+        <SlotPanel
+          {...defaultProps({ isActive: true, defaultExpanded: true, saveStatus: makeStatus({ files: [] }) })}
+          noSaveLine={line}
+        />,
+      );
+
+      expect(container.querySelector(".romm-slot-sync-summary")?.textContent).toBe(line);
+      expect(container.textContent.split(line)).toHaveLength(2);
+      expect(container.textContent).not.toContain("No save files tracked yet");
+    });
+
+    it("says nothing under the slot while no status is held (#2149 D10)", () => {
+      const { container } = render(
+        <SlotPanel {...defaultProps({ isActive: true, defaultExpanded: true, saveStatus: null })} noSaveLine={line} />,
+      );
+
+      expect(container.querySelector(".romm-slot-sync-summary")).toBeNull();
+      expect(container.querySelector(".romm-slot-body")?.textContent).toBe("");
+    });
+
+    it("speaks only for this device where RomM could not be asked (#2149 D10)", () => {
+      const { container } = render(
+        <SlotPanel
+          {...defaultProps({
+            isActive: true,
+            defaultExpanded: true,
+            saveStatus: makeStatus({ files: [], server_query_failed: true, server_query_reason: "server_unreachable" }),
+          })}
+          noSaveLine={line}
+        />,
+      );
+
+      expect(container.querySelector(".romm-slot-sync-summary")?.textContent).toBe("Server unreachable");
+      expect(container.querySelector(".romm-slot-body")?.textContent).toBe("No save on this device.");
+      expect(container.textContent).not.toContain(line);
+    });
+
+    it("leaves an inactive slot's empty list as it was", () => {
+      const { container } = render(<SlotPanel {...defaultProps({ isActive: false })} noSaveLine={line} />);
+
+      expect(container.textContent).not.toContain(line);
+    });
+  });
+
+  describe("in-place romId updates on inactive panels", () => {
+    it("queries the updated romId when an inactive collapsed panel rerenders for another ROM before expanding", async () => {
+      vi.mocked(backend.getSlotSaves).mockResolvedValue({
+        success: true,
+        slot: "default",
+        saves: [],
+      });
+
+      const { container, rerender } = render(<SlotPanel {...defaultProps({ romId: 1, isActive: false })} />);
+      rerender(<SlotPanel {...defaultProps({ romId: 2, isActive: false })} />);
+
+      fireEvent.click(container.querySelector("button")!);
+      await flushAsync();
+      expect(vi.mocked(backend.getSlotSaves)).toHaveBeenCalledWith(2, "default");
+    });
+
+    it("still invokes onSlotSwitched when unmounted before switchSlot resolves", async () => {
+      vi.mocked(backend.getSlotSaves).mockResolvedValue({ success: true, slot: "default", saves: [] });
+      let resolveSwitch!: (v: backend.SwitchSlotResult) => void;
+      vi.mocked(backend.switchSlot).mockImplementationOnce(
+        () =>
+          new Promise((res) => {
+            resolveSwitch = res;
+          }),
+      );
+      const onSlotSwitched = vi.fn();
+      const { container, getByText, unmount } = render(<SlotPanel {...defaultProps({ onSlotSwitched })} />);
+      fireEvent.click(container.querySelector("button")!);
+      await flushAsync();
+      fireEvent.click(getByText("Activate Slot"));
+
+      unmount();
+      const status = makeStatus();
+      resolveSwitch({ success: true, save_status: status });
+      await flushAsync();
+
+      expect(onSlotSwitched).toHaveBeenCalledWith("default", status);
     });
   });
 });

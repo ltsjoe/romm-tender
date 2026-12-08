@@ -13,11 +13,12 @@ import * as backend from "../api/backend";
 import type { LocalDriftAnswer } from "../api/backend";
 import type { SyncConflict } from "../types";
 
-// Only the local-save check is replaced: the offline branch below runs the
-// real op that reads its answer.
+// Only the local-save check and the sync before a start are replaced: the
+// branches below that use them run the real ops that read their answers.
 vi.mock("../api/backend", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../api/backend")>()),
   checkLocalDrift: vi.fn(),
+  preLaunchSync: vi.fn(),
 }));
 
 function conflict(overrides: Partial<SyncConflict> = {}): SyncConflict {
@@ -43,7 +44,6 @@ function makeOps(overrides: Partial<LaunchGateOps> = {}): LaunchGateOps {
   const okSync: PreLaunchSyncOutcome = { success: true, message: "" };
   return {
     migrationPending: vi.fn(() => false),
-    hasLaunchTarget: vi.fn(async () => true),
     readStartingSource: vi.fn(async (): Promise<StartingSourceAnswer> => ({ checked: true, switchedOff: null })),
     confirmUncheckedStartingSource: vi.fn(async () => true),
     ensureTrackingConfigured: vi.fn(async (): Promise<"proceed" | "abort"> => "proceed"),
@@ -63,22 +63,8 @@ describe("runLaunchGate — verdict branches", () => {
       reason: "migration_pending",
     });
     // Later steps must not run once migration blocks.
-    expect(ops.hasLaunchTarget).not.toHaveBeenCalled();
+    expect(ops.readStartingSource).not.toHaveBeenCalled();
     expect(ops.ensureTrackingConfigured).not.toHaveBeenCalled();
-    expect(ops.checkReachability).not.toHaveBeenCalled();
-  });
-
-  it("blocks with no_launch_target when the ROM has no launch target", async () => {
-    const ops = makeOps({ hasLaunchTarget: vi.fn(async () => false) });
-    await expect(runLaunchGate(100, 42, ops)).resolves.toEqual({
-      decision: "block",
-      reason: "no_launch_target",
-    });
-    // The save-sync work must not run: there is no session for a synced save to
-    // belong to, and a pre-launch upload before a launch that never happens is
-    // pure risk.
-    expect(ops.ensureTrackingConfigured).not.toHaveBeenCalled();
-    expect(ops.preLaunchSync).not.toHaveBeenCalled();
     expect(ops.checkReachability).not.toHaveBeenCalled();
   });
 
@@ -100,12 +86,6 @@ describe("runLaunchGate — verdict branches", () => {
     expect(ops.checkReachability).not.toHaveBeenCalled();
     expect(ops.preLaunchSync).not.toHaveBeenCalled();
     expect(ops.checkLocalDrift).not.toHaveBeenCalled();
-  });
-
-  it("does not ask about the source for a ROM with no launch target", async () => {
-    const ops = makeOps({ hasLaunchTarget: vi.fn(async () => false) });
-    await runLaunchGate(100, 42, ops);
-    expect(ops.readStartingSource).not.toHaveBeenCalled();
   });
 
   it("proceeds past the source step while the source is switched on", async () => {
@@ -138,13 +118,6 @@ describe("runLaunchGate — verdict branches", () => {
     const ops = makeOps();
     await runLaunchGate(100, 42, ops);
     expect(ops.confirmUncheckedStartingSource).not.toHaveBeenCalled();
-  });
-
-  it("proceeds past the launch-target step when the ROM has one", async () => {
-    const ops = makeOps({ hasLaunchTarget: vi.fn(async () => true) });
-    await expect(runLaunchGate(100, 42, ops)).resolves.toEqual({ decision: "allow" });
-    expect(ops.hasLaunchTarget).toHaveBeenCalled();
-    expect(ops.ensureTrackingConfigured).toHaveBeenCalled();
   });
 
   it("aborts when tracking setup returns abort", async () => {
@@ -182,6 +155,27 @@ describe("runLaunchGate — verdict branches", () => {
     });
   });
 
+  it("asks with RomM's sentence when the sync refuses because RomM no longer has the game", async () => {
+    const gone = "RomM no longer has this game — its saves stay on this device";
+    vi.mocked(backend.preLaunchSync).mockResolvedValueOnce({
+      success: false,
+      reason: "gone_from_romm",
+      message: gone,
+      synced: 0,
+    });
+    const real = makeLaunchGateOps(42, {
+      tag: "LaunchGateTest",
+      toastSyncResult: false,
+      ensureTrackingConfigured: vi.fn(async (): Promise<"proceed" | "abort"> => "proceed"),
+      confirmCoreChange: vi.fn(async () => true),
+      confirmUncheckedStartingSource: vi.fn(async () => true),
+      askSyncWait: vi.fn(),
+    });
+    const ops = makeOps({ checkReachability: vi.fn(async () => true), preLaunchSync: real.preLaunchSync });
+
+    await expect(runLaunchGate(100, 42, ops)).resolves.toEqual({ decision: "sync_failed", message: gone });
+  });
+
   it("allows when online sync succeeds with no conflicts", async () => {
     const ops = makeOps({
       checkReachability: vi.fn(async () => true),
@@ -190,6 +184,25 @@ describe("runLaunchGate — verdict branches", () => {
     await expect(runLaunchGate(100, 42, ops)).resolves.toEqual({ decision: "allow" });
     expect(ops.checkLocalDrift).not.toHaveBeenCalled();
   });
+
+  it("aborts when the user cancelled the start while the pre-launch sync ran past its limit", async () => {
+    const ops = makeOps({
+      checkReachability: vi.fn(async () => true),
+      preLaunchSync: vi.fn(async () => ({ chose: "cancel" as const })),
+    });
+    await expect(runLaunchGate(100, 42, ops)).resolves.toEqual({ decision: "abort" });
+  });
+
+  it.each([true, false])(
+    "plays anyway when the user chose to while the pre-launch sync ran past its limit (no answer: %s)",
+    async (noAnswer) => {
+      const ops = makeOps({
+        checkReachability: vi.fn(async () => true),
+        preLaunchSync: vi.fn(async () => ({ chose: "play_anyway" as const, noAnswer })),
+      });
+      await expect(runLaunchGate(100, 42, ops)).resolves.toEqual({ decision: "play_anyway", noAnswer });
+    },
+  );
 
   it("returns offline_drift when offline and the local save has drifted", async () => {
     const ops = makeOps({
@@ -237,7 +250,6 @@ describe("runLaunchGate — a step that gets no answer in time", () => {
   };
 
   it.each([
-    ["the launch-target read", { hasLaunchTarget: noAnswer }],
     ["the tracking setup", { ensureTrackingConfigured: noAnswer }],
     ["the core-change check", { checkCoreChange: noAnswer }],
     ["the reachability probe", { checkReachability: noAnswer }],
@@ -329,6 +341,7 @@ describe("runLaunchGate — offline, over the local-save check's answer", () => 
       ensureTrackingConfigured: vi.fn(async (): Promise<"proceed" | "abort"> => "proceed"),
       confirmCoreChange: vi.fn(async () => true),
       confirmUncheckedStartingSource: vi.fn(async () => true),
+      askSyncWait: vi.fn(),
     });
     return makeOps({ checkReachability: vi.fn(async () => false), checkLocalDrift: real.checkLocalDrift });
   }

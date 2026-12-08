@@ -22,8 +22,8 @@ nothing.
 
 ## RomM Save API
 
-Requires RomM >= 5.3.0 (release or higher core). Pre-releases at the exact floor (`5.3.0-beta.1`, `5.3.0-alpha.1`) rank
-below `5.3.0` and are rejected; a higher core with a suffix (`5.3.1-beta`) passes. Tender rejects servers below the
+Requires RomM >= 5.4.1 (release or higher core). Pre-releases at the exact floor (`5.4.1-beta.1`, `5.4.1-alpha.1`) rank
+below `5.4.1` and are rejected; a higher core with a suffix (`5.4.2-beta`) passes. Tender rejects servers below the
 floor with `reason: "version_error"`.
 
 | Endpoint                                                 | Method | Notes                                                                                                                                                                                                                                                                                                  |
@@ -106,12 +106,15 @@ byte-identical to that server save?" — is answered by a two-route disjunction,
 
 The baseline pair is written together at the recorded-baseline writer sites (`RomSaveSyncState.record_transfer` on
 upload/download; `RomSaveSyncState.adopt_head` for the adopt of an identical head — in the sync, the status read and
-keep_local's adopt without an upload; and copy to slot's `upload_failed` baseline in `SaveCopyService`) with honest
-provenance per flow — the upload response's `content_hash` (RomM hashed the bytes it received), the adopted server
-save's `content_hash` on download or adopt — recording `None` when a response/save carries none rather than fabricating
-one from a local recomputation, so a stored server hash always truthfully pairs with its `last_sync_hash`. The negotiate
-inventory (`build_save_inventory`) still sends the locally-computed `content_hash`: echoing the stored hash buys nothing
-while the computed hash already is RomM's scheme (#1457), and it stays the client's own statement of local content.
+keep_local's adopt without an upload; `RomSaveSyncState.adopt_head_with_local_change` for copy to slot's
+`upload_failed`) with honest provenance per flow — the upload response's `content_hash` (RomM hashed the bytes it
+received), the adopted server save's `content_hash` on download or adopt, and for a failed copy upload the target slot
+head's `content_hash` as both hashes. Where a response or save carries none, `record_transfer` and `adopt_head` record
+`None` and `adopt_head_with_local_change` drops the file's tracking — never a hash fabricated from a local recomputation
+— so a stored server hash always truthfully pairs with its `last_sync_hash`. The negotiate inventory
+(`NegotiateEnvelope.build_inventory`) still sends the locally-computed `content_hash`: echoing the stored hash buys
+nothing while the computed hash already is RomM's scheme (#1457), and it stays the client's own statement of local
+content.
 
 Every local hash that reaches this comparison — the matrix's `local_hash`, the post-op baseline (`last_sync_hash`), the
 drift check, the slot-switch pending-changes check, and the keep_local adopt-without-upload probe — is computed with
@@ -123,10 +126,11 @@ The hash comes from `SaveFileStore.measure`, which opens the file once for its h
 the matrix, the baseline write); `SaveFileStore.hash_memo_scope` memoizes the measure keyed by `(path, mtime_ns, size)`
 so it is read once, bounded to that run and discarded on exit.
 
-### Negotiate inventory builder (`SaveService.build_save_inventory`)
+### Negotiate inventory builder (`NegotiateEnvelope.build_inventory`)
 
-The negotiate POST sends this device's local save inventory; `SaveService.build_save_inventory()` assembles it as a
-`list[ClientSaveState]`. It walks the `rom_save_sync_states` aggregate and keeps only ROMs **in scope** —
+The negotiate POST sends this device's local save inventory; `NegotiateEnvelope.build_inventory()`
+(`services/saves/sync_engine/negotiate.py`, the module that opens and closes the session it is sent in) assembles it as
+a `list[ClientSaveState]`. It walks the `rom_save_sync_states` aggregate and keeps only ROMs **in scope** —
 `slot_confirmed` is true **and** `active_slot` is a real (truthy) slot, which excludes both the unset `None` and the
 legacy `""` slot. For each in-scope ROM it enumerates the local save files via `RomInfoService.find_save_files` and
 emits **one `ClientSaveState` per file** (per-file granularity): a confirmed ROM with no local files contributes
@@ -135,10 +139,10 @@ nothing, and a ROM with several local files yields one entry each. Per entry, `c
 `updated_at` is the local file's mtime rendered as a UTC ISO-8601 string (`domain.iso_time.epoch_to_iso`, the round-trip
 inverse of `parse_iso_to_epoch`).
 
-`build_save_inventory(rom_id=None)` builds the whole-device inventory (the bulk `sync_all_saves` pre-negotiate); a
-concrete `rom_id` scopes it to that one ROM (the single-ROM negotiate trigger). The in-scope predicate is identical
-either way. The builder feeds the negotiate transport below (#1234 / ADR-0017). It is single-file-first; the
-multi-file-per-slot collision case (several local files mapping to one slot) is a Phase 4 concern tracked in #1235.
+`build_inventory(rom_id=None)` builds the whole-device inventory (the bulk `sync_all_saves` pre-negotiate); a concrete
+`rom_id` scopes it to that one ROM (the single-ROM negotiate trigger). The in-scope predicate is identical either way.
+The builder feeds the negotiate transport below (#1234 / ADR-0017). It is single-file-first; the multi-file-per-slot
+collision case (several local files mapping to one slot) is a Phase 4 concern tracked in #1235.
 
 ### Negotiate as transport; one decision kernel
 
@@ -161,9 +165,9 @@ fails is not reported — and raises the download's own failure. A server copy f
 records no baseline, and removes its file the same way when the fetch fails.
 
 There is **no** op→action fork any more: the client's kernel is the sole authority, and `StatusService` (the read-only
-SAVES-tab path) runs the identical kernel, so the sync run and the game-detail status can never disagree. The wizard
-gate still holds — an unconfirmed ROM never syncs automatically — so the "user decides on ambiguity" invariant is
-unchanged.
+path, [Get save status](#get-save-status-read-only)) runs the identical kernel, so the sync run and the game-detail
+status can never disagree. The `slot_confirmed` gate still holds — an unconfirmed ROM never syncs automatically — so the
+"user decides on ambiguity" invariant is unchanged.
 
 **`negotiate` is the transport, not the brain.** When a ROM has a confirmed non-legacy slot, `_run_rom_sync` opens a
 negotiate session around the kernel run and closes it in a `finally`. The session buys two things and only two:
@@ -177,17 +181,17 @@ unconfirmed-slot ROMs), so it ingests through the standalone `/api/play-sessions
 aside of ADR-0016/0017). The server's returned `operations` are **discarded** — detection is the client's
 `compute_sync_action`. The request names the ROMs it is about as `rom_ids` — the one ROM, or the distinct ROMs of the
 whole-device inventory — at most 500; above that the scope is left off and the server evaluates the whole library.
-Opening the session is best-effort: a `negotiate` **transport** failure is non-fatal, the run simply proceeds
-**without** a session (the kernel still syncs). The **one** exception is RomM's per-device `sync_enabled` switch —
-`negotiate` is the only API-mode endpoint that enforces it, answering a 400 with detail
-`"Sync is disabled for this device"` when the user has disabled sync for this device server-side. That specific 400 is
-translated to `RommSyncDisabledError` and **stops** the run with `reason: device_sync_disabled` (a visible policy stop,
-not a silent sessionless degrade); pre-launch treats it like the local save-sync toggle being off and skips silently so
-the launch always proceeds (#1489). Scope limit: legacy/unconfirmed ROMs never open a session, so a library with no
-confirmed named-slot ROM never reaches the switch. Legacy `slot:null` ROMs open no session at all (RomM cannot address
-`slot:null` through the negotiate inventory param) but take the identical kernel path. The `complete` close is likewise
-**non-fatal** — a session the server never hears closed times out and is cancelled by the next `negotiate`, so a failed
-`complete` never fails the run.
+Opening the session is best-effort: a failure to build its inventory or of the `negotiate` **transport** is non-fatal,
+for one ROM's session and the whole-device one alike, and the run simply proceeds **without** a session (the kernel
+still syncs). The **one** exception is RomM's per-device `sync_enabled` switch — `negotiate` is the only API-mode
+endpoint that enforces it, answering a 400 with detail `"Sync is disabled for this device"` when the user has disabled
+sync for this device server-side. That specific 400 is translated to `RommSyncDisabledError` and **stops** the run with
+`reason: device_sync_disabled` (a visible policy stop, not a silent sessionless degrade); pre-launch treats it like the
+local save-sync toggle being off and skips silently so the launch always proceeds (#1489). Scope limit:
+legacy/unconfirmed ROMs never open a session, so a library with no confirmed named-slot ROM never reaches the switch.
+Legacy `slot:null` ROMs open no session at all (RomM cannot address `slot:null` through the negotiate inventory param)
+but take the identical kernel path. The `complete` close is likewise **non-fatal** — a session the server never hears
+closed times out and is cancelled by the next `negotiate`, so a failed `complete` never fails the run.
 
 **Cross-device pulls come from `list_saves`, not an op.** A confirmed ROM with a save on the server but **no local file
 here** is picked up by the matrix directly: `list_saves` returns the server save, it is grouped by its canonical local
@@ -246,29 +250,80 @@ would carry, no un-uploaded local changes on tracked files, server reachable —
 a failure answer, `pending_uploads` names the changed files in `files`, and a RomM error from the fetch answers
 `classify_error`'s reason rather than a refusal):
 
-1. The active slot is flipped in memory.
-2. Every local save file the target slot does **not** provide is backed up into `.romm-backup` (never deleted outright)
-   and dropped from tracking — so no stale extension (e.g. a `.rtc` left behind when the new slot holds only `.srm`)
-   lingers to upload into the new slot, and a never-synced local save is always recoverable (#965, #1058).
+1. Every local save file, the ones the target slot provides included, is backed up into `.romm-backup` (never deleted
+   outright) and dropped from tracking. A file the target slot does not provide would otherwise linger to upload into it
+   (e.g. a `.rtc` left behind when the new slot holds only `.srm`), and a never-synced local save is always recoverable
+   (#965, #1058). A file the target slot provides would otherwise keep the previous slot's bytes under the previous
+   slot's baseline wherever its download does not happen. The decision core is not given the save id a baseline was
+   recorded against (`_Bookkeeping` in `adapters/gavel_native.py`), so on a device current on the new slot's head from
+   an earlier sync of that slot such a file reads as in sync (row 7), and the previous slot's save would stay as the new
+   slot's. Before the first move the save backup checks that the folder can take backups
+   (`SaveBackup.prepare_save_backup_folder`: not a link, inside the saves directory, created if missing, listable); a
+   switch with no local save file neither checks nor creates it. A file loses its tracking only once it was moved; once
+   every backup went through, every tracked name loses its tracking too. The local files are those of the save answer
+   the switch took at its start, as for the pending-changes check: one switch never reads two save answers.
+2. Only then is the active slot flipped — a file the backup could not move would otherwise sit under the new slot, and
+   the next sync would upload the previous slot's save into it. The save state is written with the new slot active
+   before the first download.
 3. For each canonical local target the new slot **does** provide, the **newest** server save by `updated_at` is
    downloaded. Two server saves mapping to one target collapse to the newest, so the on-disk result and
-   `tracked_save_id` are deterministic, not server-list-order dependent (#1058). The download backs up the file it
-   overwrites through the same save backup.
-4. The flipped slot + tracking are persisted once, **regardless of partial download failure**: a failed leg still
-   persists this coherent state and answers the partial failure `SlotSwitchIncomplete` (`reason="switch_incomplete"`) so
-   the caller can retry — the completed targets are already correct, and a failed target re-resolves as `Download` on
-   the next sync. Saves are never carried between slots; the switch only downloads or backs up, never uploads.
+   `tracked_save_id` are deterministic, not server-list-order dependent (#1058). The download backs up any file it finds
+   at its target's name through the same save backup. A download succeeds once its file is placed, acknowledged
+   ([A download is acknowledged once placed, never marked at the GET](#a-download-is-acknowledged-once-placed-never-marked-at-the-get))
+   and recorded with its new baseline, and after each one that succeeds the state is written again, before the next
+   download starts. A download that fails, its acknowledgement included, writes nothing new.
+4. The state is written a last time with the sync evaluation recorded, whatever the downloads answered: a failed leg
+   answers the partial failure `SlotSwitchIncomplete` (`reason="switch_incomplete"`) so the caller can retry — the
+   completed targets are already correct. A target whose download failed has no baseline; until the next sync the game
+   finds no save at its name unless the failure came at the acknowledgement, which leaves the file in place. On the next
+   sync a target with no local file is downloaded from the new slot whether or not this device is current there (rows 4
+   and 5), and one whose acknowledgement failed has no baseline and holds the head's bytes, so it is adopted:
+   acknowledged where this device is not current on that head (row 11a), as is, with nothing acknowledged, where it
+   already is — from an earlier sync of that slot, or an acknowledgement RomM took whose answer was lost (row 8a). Saves
+   are never carried between slots; the switch only downloads or backs up, never uploads.
+
+A backup that fails in step 1 ends the switch there, with the previous slot still active and nothing downloaded. Where
+nothing was moved yet it refuses, and the state is not written: with `backup_folder_unusable`
+(`SlotSwitchBackupFolderUnusable`) when the folder check failed, and with `backup_failed` (`SlotSwitchBackupFailed`)
+when the first move did. Where some files were already moved, those stop being tracked, the state is persisted with the
+previous slot active, and the answer is the partial failure `SlotSwitchStopped` (`reason="switch_stopped"`), whose
+`set_aside` names the files now in `.romm-backup`. Nothing is put back: a move back could overwrite what an emulator
+wrote in between, and one that failed would leave this answer anyway. The previous slot's next sync finds a moved file
+missing with no baseline and downloads it from that slot where RomM holds it there (rows 4 and 5); a moved file RomM
+does not hold stays in `.romm-backup` only.
+
+Once step 2's write has gone through, a switch that stops — a later state write that fails, or the backend going away
+while the downloads run — leaves the new slot active in the database, and the next sync settles the folder against the
+new slot alone: a file whose download succeeded and whose state write went through is in sync (row 7); one not yet
+downloaded is missing and is downloaded from the new slot (rows 4 and 5); and one placed whose state write did not go
+through, acknowledged or not, has no baseline and holds the head's bytes, so it is adopted — acknowledged where this
+device is not current on that head (row 11a), and with nothing acknowledged where it already is (row 8a). Nothing is
+uploaded into either slot. Where step 2's write itself fails, or the write that ends a backup that stopped, the database
+still holds the previous slot with the baselines it had before the switch, and that slot's next sync downloads again
+from it every file step 1 moved that RomM holds there (rows 4 and 5); the rest stay in `.romm-backup` only.
 
 A **named** target slot with no server saves is just the case where step 3 is a no-op: every local file is backed up,
 tracking is cleared, and the slot starts fresh — with every prior save recoverable under `.romm-backup`. (An empty /
 whitespace / `None` slot **name** is a different thing entirely: it is rejected up front with
 `reason="invalid_slot_name"` — the slot-less legacy bucket is no longer a switch target, see below.)
 
-On the SAVES tab every slot is a collapsible panel, and the active slot's panel starts open. When the active slot
-changes — **Activate Slot**, or a copy that makes its target active — the new active slot's panel opens and the old
-one's closes, reading its files again when it is reopened. Every other panel keeps its state. Activate Slot and New Slot
-both switch through `executeSlotSwitch` in `frontend/src/utils/saveSlotFlow.ts`, which answers the new save status or
-the sentence the tab shows.
+On both save surfaces — Big Picture's SAVES tab (`frontend/src/bigpicture/SavesTab.tsx`,
+`frontend/src/bigpicture/saves/SlotPanel.tsx`) and the desktop dev build's Saves card
+(`frontend/src/desktop/gameview/SaveManagementCard.tsx`, with `frontend/src/desktop/gameview/DesktopSlotPanel.tsx` and
+`frontend/src/desktop/gameview/DesktopVersionHistory.tsx`, backed by `frontend/src/utils/useSlotPanelState.ts` and
+`frontend/src/utils/useFileVersionHistory.ts`) — every slot is a collapsible panel, and the active slot's panel starts
+open. An inactive slot reads its server saves (`get_slot_saves`) the first time it is opened. Where that read fails or
+answers a failure, the panel says "Couldn't load this slot's saves: …" with the endpoint's message (or "Couldn't load
+this slot's saves." where the call threw) in place of the list, never "No saves in this slot", logs the failure as a
+warning, and reads again the next time it is opened. The desktop card also reads an inactive slot again on the ROM's
+`save_sync`: a closed panel on its next opening, and an open one at once, keeping the saves it shows through the read
+and replacing them only with a successful answer, so a failed re-read leaves the list it had. When the active slot
+changes — **Activate Slot**, **New Slot**, or a copy that makes its target active — the new active slot's panel opens
+and the old one's closes, reading its files again when it is reopened. Every other panel keeps its state. Activate Slot
+and New Slot both switch through `executeSlotSwitch` in `frontend/src/utils/saveSlotFlow.ts`, which answers the new save
+status or the sentence the surface shows. On either partial answer, `switch_incomplete` or `switch_stopped`, it also
+announces the ROM's save sync, so the surface reads back the slot and the files the backend saved, and the surface shows
+the sentence as a toast rather than inline.
 
 #### Inside `.romm-backup` — naming and retention
 
@@ -282,7 +337,9 @@ file (`BACKUP_RETENTION`, which every `back_up_save_file` caller passes as `keep
 bounding disk use on the Deck while keeping a deep-enough recovery net. The cap is per save file — backups of a
 different save file in the same folder are never pruned by another file's backup. One deliberate exception: the backup a
 call just wrote is never pruned in that same call, so under sustained same-second churn the folder may briefly hold one
-extra copy (11) — honouring the cap by deleting the just-saved file would defeat the backup.
+extra copy (11) — honouring the cap by deleting the just-saved file would defeat the backup. A removal of an older copy
+that fails is logged as a warning and leaves that copy in place: the file was moved, so the backup still answers moved
+to every caller, which would otherwise treat a file already in `.romm-backup` as not moved.
 
 #### Removed-game cleanup and save recovery
 
@@ -325,13 +382,15 @@ deleted after the lock is released.
   whitespace / `None` slot name returns `{success: false, reason: "invalid_slot_name", …}` before any lock or I/O, so a
   ROM can never be switched _into_ legacy mode through the slot switcher, and the slot-less bucket — a manual upload or
   an older web player's save — can never be torn down from Tender
-  ([#1478](https://github.com/danielcopper/romm-tender/issues/1478)). The SAVES-tab UI matches this: it no longer offers
-  a "Use Legacy Mode?" action, and the legacy bucket's panel is **fully read-only** — its saves stay listable and
-  expandable, but it has neither an "Activate Slot" nor a "Delete Slot" button. The panel is also visually **demoted**:
-  muted styling, sorted last (below every named slot, just above "+ New Slot"), labelled **Manual archive** and a note
-  reading "Saves uploaded to RomM without a slot. RomM keeps them as a manual archive and never syncs them between
-  devices." Only the _entry_ is closed, not existing state — a ROM already in legacy mode keeps syncing until migration
-  `005` re-opens the wizard.
+  ([#1478](https://github.com/danielcopper/romm-tender/issues/1478)). Both save surfaces
+  (`frontend/src/bigpicture/saves/SlotPanel.tsx` and `frontend/src/desktop/gameview/DesktopSlotPanel.tsx`) match this:
+  neither offers a "Use Legacy Mode?" action, and the legacy bucket's panel is **fully read-only** — its saves stay
+  listable and expandable, but it has neither an "Activate Slot" nor a "Delete Slot" button. The panel is also visually
+  **demoted**: muted styling, sorted last (`sortSaveSlots` in `frontend/src/utils/saveHelpers.ts`, below every named
+  slot — just above "+ New Slot" on the SAVES tab, while the desktop Saves card places "+ New Slot" in the card header),
+  labelled **Manual archive** (`displaySlot` in `frontend/src/utils/saveHelpers.ts`) with a note reading "Saves uploaded
+  to RomM without a slot. RomM keeps them as a manual archive and never syncs them between devices." Only the _entry_ is
+  closed, not existing state — a ROM already in legacy mode keeps syncing until migration `005` re-opens the wizard.
 - **Migration `005`** (`005_unconfirm_legacy_slot_confirmations.sql`) un-confirms any ROM previously confirmed in legacy
   mode — `UPDATE rom_save_states SET slot_confirmed=0 WHERE active_slot IS NULL AND slot_confirmed=1` (the pre-rename
   table name migration `005` targets; migration `018` later renames it to `rom_save_sync_states`). No save data is
@@ -446,6 +505,13 @@ The wizard confirms a slot through `confirm_slot_choice(rom_id, chosen_slot, mig
   `migrate_from_slot` (`null` = the legacy `slot:null` **source**) is copied into the named `chosen_slot`, as "Migrating
   legacy saves into a named slot" above describes; no server save is deleted from the source. This is how legacy saves
   reach a named slot now that legacy is no longer a confirmable target.
+- **A game whose saves no sync carries is never confirmed**, with or without a migration. Under the ROM's `rom_lock`,
+  before anything is confirmed, the call takes one live reading of the save answer and refuses with the refusal a sync
+  of that game raises (`refuse_unsyncable`, `services/saves/sync_engine/_shape_refusal.py`): `savefiles_in_content_dir`,
+  `save_shape_unsupported` or `saves_root_missing`. A save written beside the game file has no exception: the plain
+  confirm writes no file, but a slot set up for a sync that never runs is the thing refused
+  ([#2153](https://github.com/danielcopper/romm-tender/issues/2153)). A game already marked as set up keeps its mark;
+  every sync refuses it by the live answer, and the slot choice is still there once the emulator's setting changes back.
 
 ### Not yet implemented
 
@@ -523,9 +589,9 @@ covered by cases and vectors.
   whether the emulator writes the file at a fixed size (battery-backed SRAM, memory card images), taken from the save
   answer: the resolver states it per group of files, and each synced file carries its group's claim
   (`SaveComponent.size_fixed`). A file is probed in the answer's own directory and takes the claim of the synced file of
-  that name there. Where the resolver states none, no group in that directory lists the file, or two groups listing the
-  same directory and file name disagree, Tender leaves it out, which the core reads as unknown. The sync and the save
-  status's preview both read the name and the claim off the same synced files, so they decide a file alike.
+  that name there. Where the resolver states none, or no group in that directory lists the file, Tender leaves it out,
+  which the core reads as unknown. The sync and the save status's preview both read the name and the claim off the same
+  synced files, so they decide a file alike.
 - **`server_saves_in_slot`** — RomM save dicts already filtered to the active slot.
 - **`files_state`** — the per-filename baseline from the ROM's save state — the `FileSyncState` value object on the
   `RomSaveSyncState` aggregate (persisted in the `rom_save_files` table), may be empty for a never-synced file. Carries
@@ -615,13 +681,15 @@ for an adopt that needs no acknowledgement) measures the file and runs the steps
 Keep Local alike. No core is recorded: an adopt transfers nothing, so which core wrote the bytes is unknown, and the one
 the last upload recorded stays for the core-change warning to compare against. An adopt is recorded only if the file
 still hashes to what the decision saw; one that no longer does is neither acknowledged nor recorded. An adopt that must
-be acknowledged then sends `POST /api/saves/{id}/downloaded` with the device id, through the retry strategy every RomM
-request in the sync uses, and records the baseline from that measure only after that succeeded: without it RomM keeps
-this device not current on the head, and the next local edit would read as one under a head that moved past it — a
-conflict nobody caused. Where the acknowledgement still fails, nothing is recorded, the file is reported as an error of
-that sync with its reason — not a conflict — and the next sync decides the same way again.
+be acknowledged then sends `POST /api/saves/{id}/downloaded` with the device id and the local file's content hash
+([A download is acknowledged once placed, never marked at the GET](#a-download-is-acknowledged-once-placed-never-marked-at-the-get)),
+through the retry strategy every RomM request in the sync uses, and records the baseline from that measure only after
+that succeeded: without it RomM keeps this device not current on the head, and the next local edit would read as one
+under a head that moved past it — a conflict nobody caused. Where the acknowledgement still fails, nothing is recorded,
+the file is reported as an error of that sync with its reason — not a conflict — and the next sync decides the same way
+again.
 
-The mutating sync path (`SyncEngine.do_sync_rom_saves`) records every adopt. The read-only status path
+The mutating sync path (`MatrixExecutor.sync_rom_saves`) records every adopt. The read-only status path
 (`StatusService._get_save_status_io`) records only one that needs no acknowledgement, and leaves the other to the next
 sync: showing a page never writes to RomM, and the read runs with save sync off too. The alternative — only writing the
 baseline from the mutating path — would leave the adopts that need no acknowledgement incomplete forever for users who
@@ -636,15 +704,15 @@ marshalling and the no-fallback posture). It answers in the `SyncAction` datacla
 `backend/domain/sync_action.py` — which is all that module holds, the decision itself living nowhere in Python. The
 `SaveService` aggregate (`backend/services/saves/`) calls the seam from two sub-services:
 
-- `SyncEngine.do_sync_rom_saves` (`services/saves/sync_engine/`) iterates local files and server-only-in-slot groups,
+- `MatrixExecutor.sync_rom_saves` (`services/saves/sync_engine/`) iterates local files and server-only-in-slot groups,
   dispatching each action via the matrix executor's `_dispatch_sync_action` (the in-place PUT is retired on this path,
   #1276).
 - `StatusService._get_save_status_io` (`services/saves/status/`) runs the same decisions read-only and folds them into
   the `SaveStatus.files[*].status` strings the frontend renders. The only allowed mutation is recording an adopt that
   needs no acknowledgement — pure state hygiene with no network traffic.
 
-What an action moves is not the matrix's. Two building blocks in `services/saves/`, built once by `SaveService` and
-handed to every save service that needs them, carry it out:
+What an action moves is not the matrix's. Two building blocks in `services/saves/`, built once by `bootstrap/saves.py`
+and handed to every save service that needs them, carry it out:
 
 - `SaveBackup` (`save_backup.py`) moves a local save file into the `.romm-backup` folder beside it before Tender itself
   replaces or removes it — every download over a local file (`SaveTransfer.download_save_file`, whichever flow calls
@@ -963,11 +1031,67 @@ Before save sync can operate for a game, the user must choose which slot to trac
 | D        | --        | --                        | Manual slot switch in game detail              |
 | E        | Has saves | Has saves in default slot | Wizard: track default or use different slot    |
 
+A game whose saves no sync carries has no slot to set up, wherever its saves are. `get_save_setup_info` takes one live
+reading of the save answer and asks it through the refusal every sync uses (`refuse_unsyncable`); where that refuses, it
+answers `recommended_action: "sync_unavailable"` with the refusal's `reason` and `message` — and its finding, source
+kind and emulator label where it carries them, so the panel words it as it does a press on the same game — and asks RomM
+nothing: no device registration, no listing. A game that syncs answers by the table above, its local probe reading that
+same answer ([#2153](https://github.com/danielcopper/romm-tender/issues/2153)). `get_save_sync_availability` asks the
+same refusal alone, with no device registration and no save listing: `available`, with those fields where it is false
+and `short_message`, the same refusal in a few words for a surface with no room for the sentence (`save_refusal_label`);
+`installed`, since a game that is not downloaded is asked about the path it would be downloaded to (the save answer's
+own `content_installed`, `RomInfoService._uninstalled_answer`); `established`, false where that reading established
+nothing — no path could be formed, or the emulator's answer could not be established — so a refusal there says nothing
+of whether the saves would sync; and `emulator_label`, the label of the entry the game starts with as the emulator menu
+shows it, `None` where the game has no entry. The game's emulator is resolved once per read: the label comes from that
+resolution, and so does the answer wherever a path can be asked about (`RomInfoService.save_answer_and_start_label`). It
+is what the SAVES tab (and, in the desktop dev build, the Saves card) says of a game's saves
+([#2149](https://github.com/danielcopper/romm-tender/issues/2149)), and the setup's question while the panel holds RomM
+as unreachable. One edge asks RomM: the would-be path needs the platform's system, and for a platform whose ids are not
+kept RomM's platform list is read once (`PlatformSystems.platform_system`).
+
 ### Where the check happens
 
-- **Game detail page (SAVES tab):** shows wizard instead of save list when `slot_confirmed=false`
-- **Play button:** checks before launch. If not configured and server has saves, redirects to SAVES tab. If no server
-  saves, auto-configures with default.
+- **Game detail page (SAVES tab and desktop Saves card):** the panel reads `get_save_sync_availability` when the page
+  opens, bound to the ROM it was read for and ordered by its own read sequence (`refreshSaveSyncAnswer`,
+  `frontend/src/bigpicture/panelState.ts`, and `useSaveSurfaceAnswers` in
+  `frontend/src/desktop/gameview/SaveManagementCard.tsx`), and again after a version switch, an emulator change, save
+  sync switched on, a download, an uninstall, and (on Big Picture) each time the SAVES tab is opened; on Big Picture an
+  answer already shown stays until the new one lands (`frontend/src/bigpicture/panelState.ts`), whereas the desktop
+  Saves card keeps its shown answer across same-ROM event re-reads (`romm_data_changed`, `detail.installed`), clears it
+  when `detail.saveSyncEnabled` toggles, and remounts on a version switch via `key={detail.romId}`. While no answer is
+  held the surface marks nothing and shows the slots or the setup as for a game that syncs. A downloaded game it refuses
+  gets a warning mark beside the SAVES tab's title on Big Picture (`renderTabAddon`), hides header slot controls
+  (`Sync now`, `+ New Slot`, `Delete Local Saves`) and slots on the desktop Saves card, and shows the sentence the sync
+  refuses with under the title "Save Sync" on Big Picture (`SaveSyncRefusal`,
+  `frontend/src/bigpicture/saves/SaveSyncRefusal.tsx`) or the inline refusal notice on desktop (`RefusalBox` in
+  `frontend/src/desktop/gameview/SaveManagementCard.tsx`, subtitle `save sync unavailable`), whether or not its slot is
+  confirmed; its set-up mark and its slots on RomM stay untouched. For `savefiles_in_content_dir` RetroArch's setting
+  stands under the sentence. When `slot_confirmed=false`, any other game shows `SlotSetupWizard`
+  (`frontend/src/bigpicture/SlotSetupWizard.tsx`) instead of the save list on Big Picture, whereas the desktop Saves
+  card keeps rendering the slot/save list alongside its inline active-slot confirmation prompt (and adds an
+  unconfirmed-slot banner when `active_slot` is non-null and saves exist). Otherwise Big Picture shows the save list
+  too. A game not downloaded reads a line above them: whose saves will sync once it is, that they will not and why, or —
+  where `established` is false — that whether they will sync could not be established. An active slot holding no save,
+  read from this device and from RomM, reads "No save yet — _label_'s saves for this game sync with RomM once it writes
+  one." where the answer says the downloaded game syncs ("…this game's saves sync with RomM once its emulator writes
+  one." without a label), and "No save yet." where it does not say so; where RomM could not be asked it reads "No save
+  on this device.", and with no status read it reads no line. The wizard still takes its own setup info: a refusal there
+  asked RomM nothing, so it does not feed the shared connection state either. Where the panel already holds RomM as
+  unreachable, the wizard skips the setup info, whose retry ladder would only wait the outage out, and asks
+  `get_save_sync_availability` instead: a downloaded game that cannot sync shows its reason the same way, and any other
+  keeps the unreachable notice and its Retry.
+- **Play button:** `frontend/src/bigpicture/CustomPlayButton.tsx` (`ensureTrackingConfiguredBigPicture`) and
+  `frontend/src/desktop/gameview/usePlayLaunch.ts` (`ensureTrackingConfiguredDesktop`, both via
+  `frontend/src/utils/launchGateOps.ts`) check before launch. If not configured and server has saves, Big Picture
+  redirects to the SAVES tab and desktop toasts and dispatches `romm_tab_switch` (`{ tab: "saves" }`) so
+  `SaveManagementCard` scrolls into view. If no server saves, auto-configures with default. A game whose saves no sync
+  carries starts with no setup step and no toast, also where RomM holds saves for it: the sync before the start passes
+  it over, or asks first where the saves folder is missing. The launch watcher's cold start confirms nothing for it
+  either.
+- **SAVE SYNC badge (`frontend/src/desktop/gameview/PlayButtonBadges.tsx`, dev build only):** reads
+  `get_save_sync_availability` for an installed game; see
+  [How the desktop surface adapts Steam's game page](desktop-dom-architecture.md).
 
 ## Save File Discovery
 
@@ -994,10 +1118,16 @@ first. Any answer a sync would not carry — no emulator resolved, nothing the r
 even where its directory is known, a save inside the content file, one written beside it, a missing saves root, a place
 not read from the emulator's own settings — gives no directory to sync in (`SaveAnswer.sync_directory` is empty), and
 none is supplied by a guess: the sync backstop, the status probe and the prune projection skip, and copy-to-slot,
-rollback, slot switch, the slot-choice migration and conflict resolution refuse — with `savefiles_in_content_dir` for an
-answer beside the content (next section), otherwise with `save_shape_unsupported` and the answer's own explanation. A
-place not read from the settings also carries the resolver's finding, the source's kind and the emulator's label, which
-the panel words the refusal from ([The seven save states](save-sync-coverage.md#the-seven-save-states)).
+rollback, slot switch and conflict resolution refuse — with `savefiles_in_content_dir` for an answer beside the content
+(next section), otherwise with `save_shape_unsupported` and the answer's own explanation. The slot choice, with or
+without a migration, refuses as a sync of the game does, a missing saves root with `saves_root_missing`
+([Confirming a slot](#confirming-a-slot-confirm_slot_choice)). A place not read from the settings also carries the
+resolver's finding, the source's kind and the emulator's label, which the panel words the refusal from
+([The seven save states](save-sync-coverage.md#the-seven-save-states)). Two notes the resolver states change nothing
+here: `redirect-outranked`, since Tender reads no redirect route and moves no save by a launch's flags, environment or
+working directory, and `save-files-shared-with-core`, which stands beside a card folder the two PlayStation 2 libretro
+cores share and so on an answer already refused as shared
+([#2644](https://github.com/danielcopper/romm-tender/issues/2644) D2).
 
 ### Saves written next to the content (`savefiles_in_content_dir`)
 
@@ -1010,14 +1140,15 @@ not make. Every other answer anchored there (a save **inside** the content file 
 writes discarded, nothing named) is not this case: `SaveAnswer.in_content_directory` reads the syncable rule itself, so
 such an answer gets its own save-shape refusal and its own explanation on the status read. The single-ROM sync entry
 points refuse with the benign skip (`{success: false, reason: "savefiles_in_content_dir", …}` — the game still launches,
-no error); the whole-library sweep passes such a ROM over inside its run and, where every ROM it read saves beside its
-content, refuses with the same skip, or otherwise counts the ROMs it held back in its message. A sweep that read no ROM
-at all, because none has a confirmed slot, asks the resolver about the first installed ROM (in `rom_id` order) that
-launches with a RetroArch core, and refuses with the skip where that one saves beside its content; with no such ROM it
-reports as before. The secondary write endpoints (rollback, slot switch, conflict resolve, slot-choice migration, copy
-to slot) refuse with the same reason. `get_save_status` carries the additive `savefiles_in_content_dir: true` flag, so
-the game-detail play section shows a banner saying the saves are written beside the game file, and naming RetroArch's
-setting only as the usual cause — only while save sync is enabled, since the banner is about getting save sync to work.
+no error); the whole-library sweep, which reads every installed ROM's answer whether its slot is confirmed or not,
+passes such a ROM over inside its run and, where every ROM it read saves beside its content, refuses with the same skip,
+or otherwise counts the ROMs it held back in its message ([Manual sync all](#manual-sync-all)). The secondary write
+endpoints (rollback, slot switch, conflict resolve, the slot choice with or without a migration, copy to slot) refuse
+with the same reason. The game's SAVES tab (and, in the desktop dev build, the Saves card) says so like every other
+refusal — marked beside the SAVES tab title on Big Picture — and names RetroArch's setting under the sentence, only as
+the usual cause ([#2149](https://github.com/danielcopper/romm-tender/issues/2149) D2); nothing above the play row says
+it. `get_save_status` carries the additive `savefiles_in_content_dir` flag, which only `saveSyncBadge`
+(`frontend/src/utils/saveSyncBadge.ts`, desktop dev build) reads.
 
 **Why this is easy to confuse**: "Write Saves to **Content Directory**" controls the **destination** (next to the ROM vs
 the saves directory), while "Sort Saves **Into Folders by Content Directory**" controls the **layout within** the saves
@@ -1063,10 +1194,10 @@ verdict over them:
 Two kinds of caller read different fields, because "nothing recorded" answers their questions in opposite ways. Play
 while RomM is unreachable ([Pre-launch sync](#pre-launch-sync), step 8) asks whether a later sync could overwrite a
 local change, and reads `drifted` alone: a save with no recorded sync has nothing to overwrite, and an unknown counts as
-no change, since a false warning there is worse than none. The version switch, the removed-game cleanup and the Saves
-tab's reminder ask whether a save exists anywhere but here, and read `stranding` alone; each words `unchecked` as Tender
-not having been able to check rather than as saves never uploaded. On the Saves tab a check call that rejects, or gets
-no answer within `LOCAL_CALL_LIMIT_MS`, counts as `unchecked` too.
+no change, since a false warning there is worse than none. The version switch, the removed-game cleanup and the game
+page's save-surface reminder ask whether a save exists anywhere but here, and read `stranding` alone; each words
+`unchecked` as Tender not having been able to check rather than as saves never uploaded. On the SAVES tab and desktop
+Saves card a check call that rejects, or gets no answer within `LOCAL_CALL_LIMIT_MS`, counts as `unchecked` too.
 
 The check follows a moved save directory first ([below](#following-a-moved-save-directory)), and so holds the ROM's
 `rom_lock` and waits for any other holder of it.
@@ -1097,17 +1228,24 @@ live reading the caller already took, before the caller looks at any local file:
   `count_platform_saves` and `get_save_status` (for an installed ROM) — so a delete after a sort flip takes the old
   folder's files too, and nothing is carried back in by the next path that follows;
 - by [the local-save check](#the-local-save-check), `check_local_drift` (for an installed ROM), so the version switch,
-  the removed-game cleanup and the Saves tab's reminder do not find the new directory empty while the saves still lie in
-  the old one.
+  the removed-game cleanup and the save-surface reminder do not find the new directory empty while the saves still lie
+  in the old one;
+- by [the read with save sync off](#this-devices-save-files-save-sync-off), `get_local_save_files` (for an installed ROM
+  whose saves a sync would carry), which the save surfaces ask only while save sync is off — so there it follows
+  nothing, by the rule below.
 
 The follow belongs to the sync, so it does nothing while save sync is off; a sorting change made meanwhile is followed
 once save sync is on again, for a game whose directory was recorded. It does nothing while an update of Tender is being
 installed, since the installer stops the backend without waiting for a move, and says so in the debug log. It also does
 nothing while a RetroDECK home migration is pending or still running, its re-record included: `follow_save_directory`
 checks that itself, so the gate holds for every caller — the status and count reads among them, which the migration rule
-does not otherwise stop — and the files stay the migration's to move until it has finished. (Other things move save
-files regardless of the setting: the RetroDECK home migration and the adoption rename.) A failure — a listing refused,
-the database busy — is logged and leaves the record as it was; the operation that called it goes on. Against the record:
+does not otherwise stop — and the files stay the migration's to move until it has finished. And it does nothing while
+the ROM's game is running ([A game that is running](#a-game-that-is-running)), except where the caller passes
+`while_running`: the sync before a start and a conflict resolved before a start run before the game starts, and the sync
+after a game after it, while Steam may still list the game as starting or exiting; the sweep asked a moment before,
+under the same lock. The next caller after the game follows. (Other things move save files regardless of the setting:
+the RetroDECK home migration and the adoption rename.) A failure — a listing refused, the database busy — is logged and
+leaves the record as it was; the operation that called it goes on. Against the record:
 
 - an answer with no directory, one anchored in the content's own directory (beside the content file or inside it), one
   whose directory was not read from the emulator's own settings, or one whose directory still holds a hole (`<cwd>/…`,
@@ -1168,18 +1306,18 @@ frontend ones through the `refresh_migration_state` endpoint, the post-exit one 
 directly, and backend start by calling it as a start-up step. Running on every trigger is cheap: it has an early-return
 guard that exits when the home has not changed since the last call.
 
-| When             | Where (code location)                                                  | Why                                                                                    |
-| ---------------- | ---------------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
-| Backend start    | `Application.run_startup_repairs` in `bootstrap/application.py`        | Catches changes that occurred while the backend was not running                        |
-| QAM open         | `MainPage.tsx` mount `useEffect`                                       | User navigating via QAM sees current state when Settings is one tap away               |
-| Game-detail open | `RomMGameInfoPanel.tsx` `useEffect([appId])`                           | Per-game navigation refreshes state when the user browses without launching            |
-| Pre-game-launch  | `launchInterceptor.ts`                                                 | Catches a home moved since the prior session, before the launch it would affect        |
-| Post-game-exit   | `SessionLifecycleService.finalize` (backend, after the post-exit sync) | Refreshes the pending state after every session; the payload rides the finalize result |
+| When             | Where (code location)                                                          | Why                                                                                    |
+| ---------------- | ------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------- |
+| Backend start    | `Application.run_startup_repairs` in `bootstrap/application.py`                | Catches changes that occurred while the backend was not running                        |
+| QAM open         | `MainPage.tsx` mount `useEffect`                                               | User navigating via QAM sees current state when Settings is one tap away               |
+| Game-detail open | `useMigrationRefresh` in `frontend/src/utils/migrationRefresh.ts`, per `appId` | Per-game navigation refreshes state when the user browses without launching            |
+| Pre-game-launch  | `launchInterceptor.ts`                                                         | Catches a home moved since the prior session, before the launch it would affect        |
+| Post-game-exit   | `SessionLifecycleService.finalize` (backend, after the post-exit sync)         | Refreshes the pending state after every session; the payload rides the finalize result |
 
 ## Slot Deletion
 
-Users can delete save slots from the game detail SAVES tab. Deletion removes the slot from local state and bulk-deletes
-all server saves in the slot.
+Users can delete save slots from the game detail SAVES tab (and, in the desktop dev build, the Saves card). Deletion
+removes the slot from local state and bulk-deletes all server saves in the slot.
 
 ### How it works
 
@@ -1202,8 +1340,9 @@ all server saves in the slot.
 
 ### Frontend
 
-The delete button appears in inactive slot bodies alongside "Activate Slot". It is hidden on the active slot. Gamepad
-navigation between the buttons uses `Focusable` with `flow-children="right"` for proper DPad left/right traversal.
+The delete button appears in inactive slot bodies alongside "Activate Slot". It is hidden on the active slot. The two
+buttons are one `Focusable` with `flow-children="row"`, so the D-pad steps between them left and right (the values a
+focus group takes: [QAM panel, Focus groups](qam-panel.md#focus-groups)).
 
 A surface reaches steps 1 and 3 through `loadSlotDeleteInfo` and `executeSlotDelete` in
 `frontend/src/utils/saveSlotFlow.ts`: the first toasts a failure, the second its answer either way, and the surface
@@ -1245,8 +1384,8 @@ row side by side, each with size and timestamp. Three actions:
   conflict.
 
 On a successful resolution the modal closes and surfaces a branch-specific confirmation toast — **Keep Local** confirms
-the local save was uploaded to the server, **Use Server** confirms the server save is now in use and the prior local
-save was backed up to `.romm-backup`. Failure and stale branches stay inline in the modal instead (no toast).
+the local save was kept, **Use Server** confirms the server save is now in use and the prior local save was backed up to
+`.romm-backup`. Failure and stale branches stay inline in the modal instead (no toast).
 
 The dialog draws and asks; what it says and what a resolution does live in `frontend/src/utils/saveConflictFlow.ts`, for
 any surface that shows a conflict:
@@ -1265,12 +1404,27 @@ any surface that shows a conflict:
   `gamepadLaunchPrompts.resolveConflicts`), and through `resolveKnownConflicts` when the user resolves the conflict the
   button is already showing.
 - The launch watcher (`frontend/src/utils/launchInterceptor.ts`), through `handleConflicts` — on a `conflict` verdict
-  for a start it caught. It does not import the modal: `index.tsx` hands it `gamepadLaunchPrompts`
-  (`frontend/src/shared/launchPrompts.ts`), whose `resolveConflicts` is `handleConflicts`.
-- `VersionHistoryPanel.handleRestore` (in `SavesTab`), through `showSyncConflictModal` for the first conflict — when a
-  version-restore pre-flight returns `conflict_blocked`.
-- `useCopyToSlot` (the Saves tab's "Copy to slot…"), through `showSyncConflictModal` for the first conflict — when a
-  copy returns `conflict_blocked`.
+  for a start whose questions go to the gamepad modals. It does not import the modal: `index.tsx` hands it
+  `gamepadLaunchPrompts` (`frontend/src/shared/launchPrompts.ts`), whose `resolveConflicts` is `handleConflicts`, as the
+  fallback of `launchPromptsForThisStart` ([Pre-launch sync](#pre-launch-sync)).
+- `VersionHistoryPanel` (`frontend/src/bigpicture/saves/VersionHistoryPanel.tsx`, backed by
+  `frontend/src/utils/useFileVersionHistory.ts`'s `handleRestore` and `executeVersionRestore` in
+  `frontend/src/utils/saveSlotFlow.ts`), through `showSyncConflictModal` for the first conflict — when a version-restore
+  pre-flight returns `conflict_blocked`.
+- `useCopyToSlot` (`frontend/src/bigpicture/saves/useCopyToSlot.tsx`, the Saves tab's "Copy to slot…", through
+  `executeCopySaveToSlot` in `frontend/src/utils/saveSlotFlow.ts`), through `showSyncConflictModal` for the first
+  conflict — when a copy returns `conflict_blocked`.
+- In the desktop dev build, `SaveManagementCard` (`frontend/src/desktop/gameview/SaveManagementCard.tsx`, via
+  `executeCopySaveToSlot` in `frontend/src/utils/saveSlotFlow.ts`) and `DesktopVersionHistory`
+  (`frontend/src/desktop/gameview/DesktopVersionHistory.tsx`, backed by `frontend/src/utils/useFileVersionHistory.ts`
+  and `executeVersionRestore` in `frontend/src/utils/saveSlotFlow.ts`) reach `DesktopSaveConflictDialog`
+  (`frontend/src/desktop/gameview/dialogs/DesktopSaveConflictDialog.tsx`) through `desktopSlotConflictDialog`
+  (`frontend/src/desktop/gameview/dialogs/desktopDialogs.tsx`, `beforeStart=false`) for both copy and restore flows,
+  while `usePlayLaunch` (`frontend/src/desktop/gameview/usePlayLaunch.ts`) and `launchPromptHost`
+  (`frontend/src/desktop/launchPromptHost.tsx`) use `desktopLaunchPrompts`
+  (`frontend/src/desktop/gameview/dialogs/desktopDialogs.tsx`, `beforeStart=true`) for launch-gate conflicts and
+  `usePlayLaunch` uses `desktopResolveConflicts` (`frontend/src/desktop/gameview/dialogs/desktopDialogs.tsx`,
+  `beforeStart=false`) for Resolve Conflict outside a start.
 
 After post-exit sync, `sessionManager` only fires a toast — the conflict re-surfaces in the modal at the next
 pre-launch.
@@ -1296,20 +1450,33 @@ endpoint calls. The façade delegates to `SyncEngine.resolve_sync_conflict`, who
      through the retry strategy), then recorded with the sync boundary and without re-uploading — after the user
      resolved the conflict this device must be current on the head. A file that no longer hashes as it did by the time
      the adopt measures it again is uploaded instead, as one that differs is; recording nothing would bring the resolved
-     conflict back. Otherwise the local file is POSTed as a new version with `overwrite=true` — the user's deliberate
-     overwrite bypasses the 409 gate (#1276). The POST's own `device_save_sync` upsert leaves us `is_current=true`, so
-     the redundant `confirm_download` ack is skipped (#1458). The comparison only spares an upload: a server copy this
+     conflict back. Where RomM does not take that acknowledgement but the local file holds the head's bytes (by its
+     `content_hash`, as for Use Server below), the resolution answers success all the same, with a warning logged and
+     nothing recorded: the device already holds the head, and the next sync adopts and acknowledges it
+     ([#2664](https://github.com/danielcopper/romm-tender/issues/2664) D9); a head without a `content_hash` answers the
+     error. Otherwise the local file is POSTed as a new version with `overwrite=true` — the user's deliberate overwrite
+     bypasses the 409 gate (#1276). The POST's own `device_save_sync` upsert leaves us `is_current=true`, so the
+     redundant `confirm_download` ack is skipped (#1458). The comparison only spares an upload: a server copy this
      device cannot write (a full disk) is logged as a warning and any other failure to fetch it passed over, and either
      way the local file is uploaded.
-   - `use_server` → `_resolve_conflict_use_server` downloads the picked save and writes it to the local path.
+   - `use_server` → `_resolve_conflict_use_server` downloads the picked save, writes it to the local path and
+     acknowledges it once it is in place
+     ([A download is acknowledged once placed, never marked at the GET](#a-download-is-acknowledged-once-placed-never-marked-at-the-get)).
+     Where the file is in place but RomM did not take the acknowledgement, the resolution answers success all the same,
+     with a warning logged and nothing recorded for the file: the choice is carried out on this device, and the next
+     sync adopts and acknowledges the file ([#2664](https://github.com/danielcopper/romm-tender/issues/2664) D7). Kept
+     open with the error, the dialog would offer Keep Local, which would claim to keep and upload a local save the
+     device no longer holds. The file counts as in place when it hashes to the picked save's `content_hash`; a save
+     without one answers the error.
 
 The modal only accepts `keep_local` or `use_server`; `cancel` never reaches the backend. A wrong action string is
 refused before the server is asked anything.
 
 Before it lists, the resolution takes its device id from `SyncEngine.live_device_id` and refuses as it does
-(`device_not_registered` or `server_unreachable`). A RomM error from fetching the list, from the transfer or from that
-acknowledgement answers `classify_error`'s reason and message. An `OSError` on the local side — a local save missing at
-the canonical path among them — refuses with `resolve_failed`. Anything else is a transport error.
+(`device_not_registered` or `server_unreachable`). A RomM error from fetching the list, from the transfer or from an
+acknowledgement answers `classify_error`'s reason and message — but for Use Server's and Keep Local's acknowledgement
+once the file holds the head's bytes, above. An `OSError` on the local side — a local save missing at the canonical path
+among them — refuses with `resolve_failed`. Anything else is a transport error.
 
 ### Why no defer state
 
@@ -1343,10 +1510,11 @@ uploads, all under the lock. The lock is held as well by `SaveCopyService.copy_s
 ROM its save inventory names, taken in ascending id order), deleting a ROM's or a platform's local saves and counting a
 platform's (`SaveService._delete_saves_for_roms`, `SaveService.count_platform_saves`), the passes that record each
 installed ROM's save directory (`SyncEngine._record_each_installed_rom`), and the local-save check
-(`StatusService.check_local_drift`) — the count, the record passes and the check hold it for the directory follow, not
-for a write of the save state; following a moved save directory (`SyncEngine.follow_save_directory`) runs inside the
-lock of whichever holder calls it. Different rom_ids have independent locks, so cross-game concurrency (e.g. Sync All
-Saves running concurrently with a resolve on one specific rom) is unaffected. The lock is created lazily on first access
+(`StatusService.check_local_drift`) and the save-surface read with save sync off (`LocalSaveFiles.get_local_save_files`)
+— the count, the record passes, the check and that read hold it for the directory follow, not for a write of the save
+state; following a moved save directory (`SyncEngine.follow_save_directory`) runs inside the lock of whichever holder
+calls it. Different rom_ids have independent locks, so cross-game concurrency (e.g. Sync All Saves running concurrently
+with a resolve on one specific rom) is unaffected. The lock is created lazily on first access
 (`SyncEngine.rom_lock(rom_id)`).
 
 The lock is **not reentrant** (plain `asyncio.Lock`), so a critical section must never call a peer that re-acquires the
@@ -1382,8 +1550,9 @@ content is opaque bytes — so writing to anything else would leave the save inv
 
 The shared helper is `_local_save_target(server_save, rom_name)` in `backend/services/saves/_helpers.py` (wrapping
 `domain.save_path.compute_local_save_target`). It requires a non-None `rom_name`; there is no fallback to server-derived
-names. If a ROM is not installed (`RomInfoService.get_rom_save_info` returns `None`) the saves tab shows no entry for it
-and sync is a no-op for that ROM — by design, rather than guessing a path that may or may not match what RetroArch uses.
+names. If a ROM is not installed (`RomInfoService.get_rom_save_info` returns `None`) the save surface shows no entry for
+it and sync is a no-op for that ROM — by design, rather than guessing a path that may or may not match what RetroArch
+uses.
 
 This matches the convention used by the official RomM clients [Argosy](https://github.com/rommapp/argosy-launcher) and
 [Grout](https://github.com/rommapp/grout).
@@ -1397,8 +1566,8 @@ load the versions: …" rather than blaming the connection.
 
 ## Version Switch Flow (rollback)
 
-Users can switch the active save to a chosen older version via the Previous Versions dropdown in the SAVES tab. The flow
-is more involved than a simple download because it must:
+Users can switch the active save to a chosen older version via the Previous Versions dropdown in the SAVES tab (and, in
+the desktop dev build, the Saves card). The flow is more involved than a simple download because it must:
 
 1. Capture any local changes server-side first (otherwise the destructive overwrite would lose them).
 2. Make the chosen save authoritative cross-device — other devices that already have the latest save tracked must end up
@@ -1419,8 +1588,10 @@ version history + rollback** for them:
 - `get_save_status` carries `multi_file: bool`, `component_files: list[str]` (the N filenames, sorted), and
   `rollback_supported: bool`. Detection counts the distinct canonical target filenames the active slot resolves to
   (across the matrix outcomes); more than one ⇒ multi-file.
-- The SAVES tab replaces the Previous-Versions dropdown for a multi-file slot with a read-only **"Files in this save
-  (N)"** component list plus a short note that per-version rollback isn't available yet.
+- The SAVES tab (and the desktop dev build's slot panel, `frontend/src/desktop/gameview/DesktopSlotPanel.tsx`) replaces
+  the Previous-Versions dropdown for a multi-file slot with a read-only **"Files in this save (N)"** component list plus
+  a short note that per-version rollback isn't available yet (`multiFileSaveHeading` / `multiFileSaveNote` in
+  `frontend/src/utils/saveSlotWording.ts`).
 - `list_file_versions` short-circuits to `{"status": "multi_file_unsupported", "versions": []}` and
   `rollback_to_version` refuses with `{"status": "unsupported"}` before any preflight or destructive I/O. Both backstops
   detect multi-file from the **local** save files on disk (a rollback target is always installed), so they add no extra
@@ -1441,7 +1612,7 @@ other save in the slot.
 ### Matrix pre-flight
 
 Before the destructive switch starts, `rollback_to_version` runs a full `compute_sync_action` pre-flight on the
-currently-tracked save (via `do_sync_rom_saves`):
+currently-tracked save (via `MatrixExecutor.sync_rom_saves`):
 
 | Pre-flight outcome                           | What happens                                                                                                                                                                                                |
 | -------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -1462,7 +1633,8 @@ the actual file/server writes go through `SaveTransfer`:
 
 1. **Download target**: GET the chosen older save's content and overwrite local. `download_save_file` updates
    `tracked_save_id` and `last_sync_hash` to the target version, so even if step 2 fails the local view is consistent
-   with the target.
+   with the target. The download is not acknowledged: step 2 records this device on RomM
+   ([A download is acknowledged once placed, never marked at the GET](#a-download-is-acknowledged-once-placed-never-marked-at-the-get)).
 2. **PUT to bump `updated_at`**: re-upload local content via `upload_save_file(server_save=target_save)`. This issues a
    PUT against the target save id with byte-identical content. RomM fires the SQLAlchemy `onupdate=utc_now` hook on
    every PUT regardless of whether the content changed, so `save.updated_at` becomes NOW; the same request also upserts
@@ -1488,12 +1660,12 @@ rollback API.
   `server_unreachable`, a definitive 404 `not_found`, and any other RomM answer `romm_refused` with `classify_error`'s
   message, which the panel words "Couldn't restore the save: …".
 - **Step 1 (download) fails**: state is not mutated. Local file unchanged, except where the failure came after it was
-  moved into `.romm-backup` (the move into place or the backup's pruning failing): it stays there, and the next sync
-  downloads the slot's newest save (row 4). The `.tmp` is handled as
-  [Negotiate as transport](#negotiate-as-transport-one-decision-kernel) describes. A RomM error is not caught here: the
-  endpoint answers the shared failure shape (`success: false`) with `classify_error`'s reason and message. Where this
-  device cannot write the download (`DeviceWriteError`, a full disk among them) the status is `write_failed`, its
-  message naming the system's words for the fault, and the panel words it "Couldn't restore the save: …".
+  moved into `.romm-backup` (the move into place failing): it stays there, and the next sync downloads the slot's newest
+  save (row 4). The `.tmp` is handled as [Negotiate as transport](#negotiate-as-transport-one-decision-kernel)
+  describes. A RomM error is not caught here: the endpoint answers the shared failure shape (`success: false`) with
+  `classify_error`'s reason and message. Where this device cannot write the download (`DeviceWriteError`, a full disk
+  among them) the status is `write_failed`, its message naming the system's words for the fault, and the panel words it
+  "Couldn't restore the save: …".
 - **Step 1 (download) succeeds, step 2 (PUT) fails**: state mutation from the download is persisted. Status:
   `put_failed`. Local file and local state both point at the target. Cross-device propagation is incomplete — other
   devices still see the original newest save. Calling `rollback_to_version` again is safe and idempotent: step 1 is
@@ -1506,6 +1678,16 @@ The panel words both failure-shape answers "Couldn't restore the save: …", fol
 restore that went through (`ok` or `put_failed`) only the restored file's Previous Versions closes, and it reads its
 list again when reopened; every other panel on the tab keeps its state, and an open version list re-reads itself on the
 `romm_data_changed` the restore dispatches.
+
+## The Saves tab across a game-version switch
+
+A switch to another of the game's versions binds its shortcut to another ROM
+([Managing Games → Versions](../user-guide/managing-games.md#versions)) — not to be confused with restoring an older
+save version above. The SAVES tab stays mounted and is handed the new ROM, so the slot panels and their version lists
+take the ROM into their keys (`SavesTab.tsx`, `SlotPanel.tsx`): each is mounted anew for it. The active slot opens on
+the game version now bound, an open inactive slot or Previous Versions list closes, and a slot or version read still
+under way for the previous ROM lands in a panel that is gone. Opened again, each reads for the ROM now bound, and a
+Restore sends a version id from that ROM's list only.
 
 ## Copy a save to another slot
 
@@ -1534,8 +1716,9 @@ neither in place):
    `unsupported` (the latter two carry the `savefiles_in_content_dir` and `save_shape_unsupported` reasons), exactly as
    rollback refuses them — copying one component of an N-file set would produce an incoherent save, and the other two
    have nowhere the sync writes to.
-4. A **matrix pre-flight** (`do_sync_rom_saves`) runs unconditionally on the _current_ slot, protecting its dirty local
-   before the copy overwrites it: `conflict_blocked` / `preflight_failed` on a bad pre-flight (same shapes as rollback).
+4. A **matrix pre-flight** (`MatrixExecutor.sync_rom_saves`) runs unconditionally on the _current_ slot, protecting its
+   dirty local before the copy overwrites it: `conflict_blocked` / `preflight_failed` on a bad pre-flight (same shapes
+   as rollback).
 5. `list_saves` with **no slot filter** (the chosen save may live in any slot) locates the save by id; a missing id is
    `version_deleted`. A call that could not reach RomM is `server_unreachable`, a definitive 404 `not_found`, and any
    other RomM answer `copy_failed` with `classify_error`'s message — a 429 is RomM rate-limiting, not RomM gone.
@@ -1544,26 +1727,39 @@ neither in place):
    make-current, so nothing churns (the frontend toasts "already in slot … as `#<id>`" and does not refresh). It fires
    only when `content_hash` is populated (RomM 5.0.0+); an absent hash falls through to the copy and RomM's own
    server-side dedup. This is what stops a repeat-copy of already-present content from re-pointing the tracked save.
-7. `SaveCopyService._copy_save_to_slot_io` then: `SaveTransfer.download_save_file` (the chosen content onto the
-   canonical local file, backing the current local file up first, #965; a local file this device cannot write is
-   `copy_failed`, and a RomM error is not caught here — either way the active slot stays as it was) →
-   `confirm_slot(target)` (creates the slot if new, switches active + confirms) →
-   `upload_save_file(server_save=None, overwrite=False)` — a POST into the now-active target slot. A **409** is
-   `target_slot_busy` (the target has newer changes from another device — sync it first, then retry); any other upload
-   error is `upload_failed`: as with a restore's `put_failed`, the copy is complete on this device and its state is
-   persisted, and the target slot stays active. The download recorded the source save as the file's baseline, which the
-   copy matches, so where this device is current on the target slot's newest save, the next sync would find nothing
-   changed (row 7) and never upload it. `upload_failed` therefore records the target slot's newest save for that file —
-   its id, its `content_hash` and its size — as the baseline, and the next sync reads the copy as a local change: row 9
-   uploads it as a new version superseding that save, where this device is current on it. Row 9b still applies — a copy
-   under half that save's size, or for a file the save answer states fixed-size, any copy shorter than it, is a
-   conflict, not an upload — and so is a save there this device is not current on: row 12b, whether it never synced that
-   save or another device moved it on since. That baseline is recorded from the save's size alone and carries no
-   [content size](#the-content-size), so row 9b judges the copy by raw size. A new slot has no save to record, and the
-   next sync uploads the copy as its first save (row 2). Where the newest save carries no `content_hash` or no id, there
-   is no baseline to record from it, and the file's tracking is dropped instead: with no baseline beside a head it
-   cannot prove the copy identical to, the next sync answers a conflict — row 8b where this device is current on that
-   save, row 11b where it is not.
+7. **Busy-slot pre-check**: where RomM would refuse the copy's POST, the copy is `target_slot_busy` with **no**
+   download, backup or make-current — the previous slot stays active, the local file and its baseline stay as they were,
+   and the panel does not refresh. The check is RomM's [409-gate](#the-add_save-post-409-gate), read off the step-5
+   listing by `domain/add_save_gate.py::slot_refuses_new_save`. An empty slot passes, and a slot whose newest save
+   cannot be established (a time that does not parse, or a tie with a save that has no id) is left to RomM's 409. The
+   toast tells the user to activate that slot — which syncs it — and copy again.
+8. `SaveCopyService._copy_save_to_slot_io` then: `SaveTransfer.download_save_file` (the chosen content onto the
+   canonical local file, backing the current local file up first, #965, and not acknowledged, since the POST records
+   this device; a local file this device cannot write is `copy_failed`, and a RomM error is not caught here — either way
+   the active slot stays as it was) → `confirm_slot(target)` (creates the slot if new, switches active + confirms) →
+   `upload_save_file(server_save=None, overwrite=False)` — a POST into the now-active target slot. Any upload error is
+   `upload_failed`, a **409** included — another device's upload landed in the target slot between the step-7 check and
+   the POST, or the check could not establish the slot's newest save — and undoing the download and the slot change
+   would need a put-back that never overwrites: as with a restore's `put_failed`, the copy is complete on this device
+   and its state is persisted, and the target slot stays active. So `target_slot_busy` always means that nothing
+   changed. The download recorded the source save as the file's baseline, which the copy matches, so where this device
+   is current on the target slot's newest save, the next sync would find nothing changed (row 7) and never upload it.
+   `upload_failed` therefore records the target slot's newest save for that file — its id, its `content_hash` and its
+   size — as the baseline, and the next sync reads the copy as a local change: row 9 uploads it as a new version
+   superseding that save, where this device is current on it. Row 9b still applies — a copy under half that save's size,
+   or for a file the save answer states fixed-size, any copy shorter than it, is a conflict, not an upload — and so is a
+   save there this device is not current on: row 12b, whether it never synced that save or another device moved it on
+   since. That baseline is recorded from the save's size alone and carries no [content size](#the-content-size), so row
+   9b judges the copy by raw size. A new slot has no save to record, and the next sync uploads the copy as its first
+   save (row 2) — unless the upload was a 409 and the slot then holds a save of this file the step-5 listing did not:
+   the file's tracking is dropped, and the next sync asks which to keep (row 11b) rather than download that save over
+   the copy. Where the save RomM refused on is of another file, the copy's upload reaches the next sync's 409 backstop
+   with nothing to reconcile and is reported as an error for the copied file. Where the newest save carries no
+   `content_hash` or no id, there is no baseline to record from it, and the file's tracking is dropped instead: with no
+   baseline beside a head it cannot prove the copy identical to, the next sync answers a conflict — row 8b where this
+   device is current on that save, row 11b where it is not. Neither alternative holds: a hash made up to differ from the
+   copy would claim a sync that never happened, and keeping the download's baseline, which the copy matches, would let a
+   next sync on a head this device is not current on download that head over the copy.
 
 The status union mirrors `RollbackStatus`:
 `ok | not_configured | invalid_slot_name | rom_not_installed | version_deleted | unsupported{reason?, message?} |
@@ -1571,12 +1767,13 @@ server_unreachable{message} | not_found{message} | conflict_blocked{conflicts} |
 target_slot_busy{message} | already_present{existing_id} | copy_failed{message} | upload_failed{message}`.
 On `ok` and `upload_failed` the frontend dispatches `romm_data_changed` so the parent re-fetches — refreshing both the
 source and the target slot views; the `upload_failed` toast says the save is copied on this device but not uploaded to
-RomM yet, and names the two outcomes the next sync has outside the missing-hash case step 7 names: it uploads the copy,
-or asks which to keep. Outside the union the endpoint answers the shared failure shape (`success: false`) in two cases:
-when the conflict rules' hold in `SaveService.copy_save_to_slot` refuses, as for a restore, and on a RomM error at the
-step-7 download, with `classify_error`'s reason and message. The panel words it "Couldn't copy the save: …", followed by
-the endpoint's message, and refreshes nothing. The source slot is excluded from the target picker (a same-slot copy is
-just a rollback) and the legacy `""` bucket is excluded as a target (it stays a read-only source).
+RomM yet, and names the two outcomes the next sync has outside the missing-hash case and the other file's 409 that step
+8 names: it uploads the copy, or asks which to keep. Outside the union the endpoint answers the shared failure shape
+(`success: false`) in two cases: when the conflict rules' hold in `SaveService.copy_save_to_slot` refuses, as for a
+restore, and on a RomM error at the step-8 download, with `classify_error`'s reason and message. The panel words it
+"Couldn't copy the save: …", followed by the endpoint's message, and refreshes nothing. The source slot is excluded from
+the target picker (a same-slot copy is just a rollback) and the legacy `""` bucket is excluded as a target (it stays a
+read-only source).
 
 ## RomM Save Sync API Behaviour
 
@@ -1603,6 +1800,15 @@ the answer by `_build_save_schema`, and depends on whether the request names a d
   synced reads as not current.
 - **Without `device_id`** — `device_syncs` is empty, whatever rows are stored.
 
+The sync decision reads the placeholder, so the RomM adapter keeps it. What the SAVES tab and desktop
+`SaveManagementCard` (`frontend/src/desktop/gameview/SaveManagementCard.tsx`) are shown does not: a save row's and each
+version's `device_syncs` leave out the entry that names this device with the placeholder's shape — `is_current` false
+while `last_synced_at` is at or after the save's `updated_at`, which RomM's own `is_current` rule never answers for a
+stored row (`domain/save_status_builders.py::shown_device_syncs`). Without that, the placeholder, listed first and
+stamped with the same time as the row of the device that really uploaded the save, would be the one the "last synced by"
+name is taken from, and name this device on a save it never synced. A save row's `is_current` is still read off RomM's
+list as it came, so a save this device never synced still reads as not current.
+
 The rows that make a save current for a device are written only by:
 
 - an upload, a download, and the `POST /api/saves/{id}/downloaded` ack — see the sections below;
@@ -1620,27 +1826,35 @@ Which decision rows a `list_saves` without a device id reaches is under
 
 ```text
 if device_id and slot and not overwrite:
-    latest = max(saves_in_slot, key=lambda s: s.updated_at)   # newest save in the slot
-    sync   = get_device_sync(device_id, latest.id)            # our sync row for it, if any
+    latest = first of saves_in_slot by updated_at desc, Save.id desc   # newest save in the slot (_saves_query)
+    sync   = get_device_sync(device_id, latest.id)                      # our sync row for it, if any
     if sync is None or sync.last_synced_at < latest.updated_at:
-        raise HTTP 409                                        # not current (or never synced) → refuse
+        raise HTTP 409                                                  # not current (or never synced) → refuse
 ```
 
-Two branches raise: a device whose `last_synced_at` is behind the slot's newest `updated_at` (stale), **and** a device
-that has **never** synced the slot (`sync is None`). The second branch is easy to miss — a brand-new device POSTing into
-a slot that already has saves gets a 409, not a silent second version. Tender relies on this as the server-side backstop
+Read in RomM's source at 5.3.0 and unchanged through 5.4.1. The slot's saves are taken over every file name. Two
+branches raise: a device whose `last_synced_at` is behind the slot's newest `updated_at` (stale), **and** a device that
+has **never** synced the slot (`sync is None`). The second branch is easy to miss — a brand-new device POSTing into a
+slot that already has saves gets a 409, not a silent second version. Tender relies on this as the server-side backstop
 for its automatic-upload conflict path (see
 [Upload-time conflicts (the 409 backstop)](#upload-time-conflicts-the-409-backstop)); an explicit `keep_local` sets
 `overwrite=true`, which skips the gate entirely.
+
+A listing taken with this device's id carries the same comparison: the device's `device_syncs` entry on a save has
+`is_current = last_synced_at >= updated_at`, and a device with no sync row gets a placeholder entry with `is_current`
+false (`_build_save_schema`). So a copy reads the gate off its listing before it writes anything
+([Copy a save to another slot](#copy-a-save-to-another-slot), step 7).
 
 ### POST and PUT both upsert the calling device's sync row
 
 Read in RomM's source at 5.3.0: both `POST /api/saves` (`add_save`) and `PUT /api/saves/{id}` (`update_save`) bump
 `save.updated_at` to the server's NOW **and**, for a request that names a device — every upload Tender sends does —
-upsert the calling device's `device_save_sync.last_synced_at = updated_at`. Both build their response **after** that
-upsert, so the body's `device_syncs` shows us `is_current = true` (equality counts) the moment it returns. The skip
-logic is fail-open regardless: a response that proves us current skips the ack, anything else (including a bare body)
-still sends the idempotent ack.
+upsert the calling device's `device_save_sync.last_synced_at = updated_at`. From 5.4 that row also holds the
+`content_hash` the request names, which every upload Tender sends carries
+([A download is acknowledged once placed, never marked at the GET](#a-download-is-acknowledged-once-placed-never-marked-at-the-get)).
+Both build their response **after** that upsert, so the body's `device_syncs` shows us `is_current = true` (equality
+counts) the moment it returns. The skip logic is fail-open regardless: a response that proves us current skips the ack,
+anything else (including a bare body) still sends the idempotent ack.
 
 This makes the dedicated `POST /api/saves/{id}/downloaded` ack **redundant on the normal upload path** — the upload
 skips it when the upload response already shows this device `is_current` (`SaveTransfer.upload_save_file`, #1458),
@@ -1661,24 +1875,67 @@ legacy saves into a slot. There a dedup onto an older save is acked when it answ
 writer of this device's sync row on that save. The ack stays best-effort — failures are logged at debug and never fail
 the upload.
 
-### GET `/content?optimistic=true` auto-upserts the sync row
+### A download is acknowledged once placed, never marked at the GET
 
-`GET /api/saves/{id}/content?device_id=X&optimistic=true` (default `true`) is the canonical download endpoint. It
-auto-upserts `device_save_sync` for the calling device with `last_synced_at = save.updated_at`. After a successful
-download our `is_current` evaluates `true` without an extra round-trip.
+`GET /api/saves/{id}/content?device_id=X&optimistic=true` (`optimistic` defaults to `true`) upserts `device_save_sync`
+for the calling device with `last_synced_at = save.updated_at` when it answers the GET, before the file is anywhere on
+this device, recording the save's hash as the row's server hash and no device hash. `POST /api/saves/{id}/downloaded`
+writes the row by the `content_hash` its body names (RomM 5.4.0 and 5.4.1, `confirm_download`; RomM 5.3 reads no hash
+and always stamps `updated_at`). A row that holds a server hash and no device hash — what an optimistic GET leaves, and
+what every upload an older Tender sent without a hash left — keeps its own `last_synced_at` and server hash and takes
+the named hash, so the device stays exactly as current as that row was. Any other row, and a device with none, is
+stamped with `updated_at`: with both hashes where the named one equals the save's own, with neither where it does not.
 
-`download_save_content` in `adapters/romm/romm_api.py` always passes `device_id` and `optimistic=true`. The
-non-optimistic legacy `download_save(save_id, dest_path)` is retained for use cases that must not touch sync state but
-is not used by the sync flow.
+`download_save_content` in `adapters/romm/romm_api.py` always passes `device_id`, and every download passes
+`optimistic=false` (`SaveTransfer.download_save_file`). The mark at the GET records this device current before the file
+is placed, so a file that then is not placed — a backup or a rename that fails, a full disk, a stop — would leave RomM
+holding this device current on a save the disk does not hold. The next sync would read the old local file as in step
+with the newer head (`Skip(synced)`) and, once the game is played on it, upload over the other device's newer save
+without a 409; after Use Server it would upload the local save the user chose to discard. So a download is acknowledged
+with `POST /api/saves/{id}/downloaded`, through the retry strategy, only once the file is in place — one more request
+per download ([#2664](https://github.com/danielcopper/romm-tender/issues/2664) D1, D2). Two downloads send no
+acknowledgement: a version restore's and a copy to a slot's, whose upload right after records this device on RomM
+itself. There an acknowledgement could only add a failure: their callers catch only a local `OSError` from the download,
+so one that failed would end the operation before that upload, and the next sync would upload the downloaded save into
+the slot still active.
+
+Every acknowledgement names the content hash of the file this device holds — the download it placed, the local file an
+adopt records, the file an upload sent — computed as RomM computes a save's `content_hash`
+(`SaveFileStore.content_hash`: the MD5 of the bytes, or of a zip's entries)
+([#2664](https://github.com/danielcopper/romm-tender/issues/2664) D4). Every upload and in-place update names the hash
+of the file it sends as the `content_hash` query parameter, which RomM records as the row's device hash (D5), so a row
+Tender leaves no longer has the shape above. A row an older Tender left still takes the first acknowledgement without
+moving its sync time, so where RomM's answer to an acknowledgement still shows this device not current,
+`SaveTransfer._acknowledge` sends exactly one more, which RomM then records (D6) — but only where that answer states the
+save still holds the hash Tender named: a client that replaced the save between the download and the acknowledgement
+would otherwise have the second one mark this device current on bytes it does not hold, so there the acknowledgement
+counts as not taken; an answer that does not name the device says nothing either way and is taken as it is. Measured on
+RomM 5.4.1, after another client replaced a save in place: a download and one acknowledgement with the hash leave this
+device current where its upload carried the hash, and a second acknowledgement is needed where it did not.
+
+An acknowledgement that fails — a RomM error, a first answer that shows this device not current and names other bytes,
+or a second answer that still shows this device not current (`RommAcknowledgementNotTaken`, which `classify_error`
+answers `server_error`) — raises with the file in place, its backup kept and nothing recorded
+([#2184](https://github.com/danielcopper/romm-tender/issues/2184) D8): the sync reports the file as an error, a slot
+switch counts it among the downloads that failed (`switch_incomplete`), and Use Server and Keep Local's adopt count as
+done where the file holds the head's bytes ([resolve_sync_conflict endpoint](#resolve_sync_conflict-endpoint)). The next
+sync finds the file identical to the head, and where this device is not current on that head it adopts and acknowledges
+it (rows 11a and 12a). A slot switch's file has no baseline, so where this device is already current on that head — from
+an earlier sync of that slot, or an acknowledgement RomM took whose answer was lost — it is adopted with nothing
+acknowledged (row 8a). Where another client replaced the head meanwhile, the sync decides against that newer head as any
+sync does.
+
+`download_save_content(save_id, dest_path)` without a `device_id` names no device: it fetches a server copy to compare
+(`SaveTransfer.fetch_server_copy`) and records nothing.
 
 ### Implication for the sync algorithm
 
 Because `is_current` is computed and the only ways Tender makes it `true` are a PUT/POST (which upserts the uploader's
-sync row directly), a `GET /content?optimistic=true`, or the `POST /api/saves/{id}/downloaded` ack — the other writers
-are listed under [`GET /api/saves` writes no sync row](#get-apisaves-writes-no-sync-row) — the algorithm can trust
-`is_current` as authoritative about the server side without further hashing. It is no statement about the local file:
-row 8 (no baseline yet, `is_current=true`, local exists) adopts the local file as the baseline only where it is the
-head's bytes (8a), and asks the user otherwise (8b) — see
+sync row directly) or the `POST /api/saves/{id}/downloaded` ack — the other writers are listed under
+[`GET /api/saves` writes no sync row](#get-apisaves-writes-no-sync-row) — the algorithm can trust `is_current` as
+authoritative about the server side without further hashing. It is no statement about the local file: row 8 (no baseline
+yet, `is_current=true`, local exists) adopts the local file as the baseline only where it is the head's bytes (8a), and
+asks the user otherwise (8b) — see
 [Why row 8 splits into adopt (8a) vs conflict (8b)](#why-row-8-splits-into-adopt-8a-vs-conflict-8b).
 
 ## Sync Flows
@@ -1697,35 +1954,44 @@ rather than staying silent; the automatic surfaces (pre-launch, post-exit) keep 
 in exactly one place: the frontend helper `saveSyncToastBody` (`frontend/src/utils/saveSyncToast.ts`), which every
 surface renders through — pre-launch (`runPreLaunchSync`, for a start from the Play button), post-exit
 (`sessionManager`, from the counts on the `finalize_game_session` payload), and the manual per-game sync
-(`RomMPlaySection`, through `frontend/src/utils/manualSaveSync.ts`). The backend delivers the counts as data, never the
-directional copy (#1481); the offline/failure body it still owns rides a separate `failure_toast` field on
-`SessionFinalizeSyncResult`.
+(`RomMPlaySection`, `frontend/src/bigpicture/RomMPlaySection.tsx`, and `SaveManagementCard`,
+`frontend/src/desktop/gameview/SaveManagementCard.tsx`, in the desktop dev build, through
+`frontend/src/utils/manualSaveSync.ts`). The backend delivers the counts as data, never the directional copy (#1481);
+the offline/failure body it still owns rides a separate `failure_toast` field on `SessionFinalizeSyncResult`.
 
 ### Pre-launch sync
 
 Runs before a RomM game starts (if `sync_before_launch` is enabled), through one of two funnels that share
-`runLaunchGate` (`frontend/src/utils/launchGate.ts`). Tender's Play button runs it from `CustomPlayButton.handlePlay()`
-before it starts the game itself; the launch watcher (`frontend/src/utils/launchInterceptor.ts`) gates the starts that
-do not come through the Play button — Steam's own Play and a `steam://rungameid` link. Pre-launch sync is **not**
-triggered via `RegisterForAppLifetimeNotifications`. A start the gate refuses before the save work — a ROM with no
-launch target, or the source that would start it switched off
-([Which emulator source answers](core-emulator-selection.md#which-emulator-source-answers)) — runs no sync at all.
+`runLaunchGate` (`frontend/src/utils/launchGate.ts`). One is Tender's Play button, which runs it before it starts the
+game itself: Big Picture's from `CustomPlayButton.handlePlay()`, and in the desktop dev build the desktop client's
+(`usePlayLaunch`, `frontend/src/desktop/gameview/usePlayLaunch.ts`). The other is the launch watcher
+(`frontend/src/utils/launchInterceptor.ts`), which gates the starts that do not come through a Play button — Steam's own
+Play and a `steam://rungameid` link. Pre-launch sync is **not** triggered via `RegisterForAppLifetimeNotifications`. A
+start the gate refuses before the save work — the source that would start it switched off
+([Which emulator source answers](core-emulator-selection.md#which-emulator-source-answers)) — runs no sync at all, and
+nor does a start refused before the gate, where the game's file does not start with its emulator
+([Launch-target validation](backend-architecture.md#launch-target-validation)).
 
 Every launch path builds the gate's inputs with `makeLaunchGateOps` (`frontend/src/utils/launchGateOps.ts`) and acts on
 its verdict with `runGateLoop` (`frontend/src/utils/launchVerdict.ts`), which runs the gate, hands the verdict to
 `actOnGateVerdict` and runs the gate again for as long as the user picks Retry on the offline-drift prompt. The shared
-parts are the migration check, the launch-target check, the starting-source check, a fresh reachability probe, the drift
-check, the pre-launch sync itself (`runPreLaunchSync`) and what each verdict means: a missing launch target or a
-switched-off source toasts, resolved conflicts announce the save change to the page and then launch. A path supplies
-only what is its own:
+parts are the migration check, the starting-source check, a fresh reachability probe, the drift check, the pre-launch
+sync itself (`runPreLaunchSync`) and what each verdict means: a switched-off source toasts, resolved conflicts announce
+the save change to the page and then launch. A path supplies only what is its own:
 
-| Supplied by the path               | Play button                                                                                                                      | Launch watcher                                        |
-| ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
-| Prompts (`LaunchPrompts`)          | `gamepadLaunchPrompts` (`frontend/src/shared/launchPrompts.ts`)                                                                  | `gamepadLaunchPrompts`, from `frontend/src/index.tsx` |
-| Tracking setup                     | `ensureTrackingConfiguredBigPicture` — an answer it cannot settle aborts and opens the Saves tab (`applyLaunchGateSetupOutcome`) | adopts a default silently and always proceeds         |
-| Toast for a sync that moved saves  | yes                                                                                                                              | no                                                    |
-| A start that ends without a launch | the trigger returns to Play, or to Resolve Conflict after a cancelled conflict                                                   | nothing of its own; a pending migration is toasted    |
-| Acting on a verdict throws         | the trigger returns to Play                                                                                                      | fails open: the game starts (bare relaunch)           |
+| Supplied by the path               | Big Picture's Play button                                                                                                        | Launch watcher                                                                     | Desktop Play button (dev build only)                                                                                                                               |
+| ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Prompts (`LaunchPrompts`)          | `gamepadLaunchPrompts` (`frontend/src/shared/launchPrompts.ts`)                                                                  | chosen once per start (below)                                                      | `desktopLaunchPrompts` (`frontend/src/desktop/gameview/dialogs/desktopDialogs.tsx`)                                                                                |
+| Tracking setup                     | `ensureTrackingConfiguredBigPicture` — an answer it cannot settle aborts and opens the Saves tab (`applyLaunchGateSetupOutcome`) | `ensureTrackingConfiguredSilently` — adopts a default silently and always proceeds | `ensureTrackingConfiguredDesktop` — an answer it cannot settle aborts, toasts naming "Saves", and scrolls the Saves card into view (`applyLaunchGateSetupOutcome`) |
+| Toast for a sync that moved saves  | yes                                                                                                                              | no                                                                                 | yes                                                                                                                                                                |
+| A start that ends without a launch | the trigger returns to Play, or to Resolve Conflict after a cancelled conflict                                                   | nothing of its own; a pending migration is toasted                                 | the button returns to Play, or to Resolve Conflict after a cancelled conflict                                                                                      |
+| Acting on a verdict throws         | the trigger returns to Play                                                                                                      | the start is refused, toasted in the error's own words                             | the button returns to Play                                                                                                                                         |
+
+The watcher has no surface of its own, so `index.tsx` hands it a function rather than a set of prompts:
+`() => launchPromptsForThisStart(gamepadLaunchPrompts)` (`frontend/src/utils/launchPromptRouter.ts`), which it calls
+once per start, as that start's gate begins, so every question one start puts comes from the same surface. Which surface
+that is:
+[How the desktop surface adapts Steam's game page](desktop-dom-architecture.md#dialogs-for-a-start-the-launch-watcher-catches).
 
 The watcher listens on `SteamClient.Apps.RegisterForGameActionStart`, which reports a start with `action` `"LaunchApp"`
 before Steam creates the game's process. Its second argument is **not the appId but the 64-bit game ID** in decimal: for
@@ -1740,29 +2006,73 @@ reported by a value that fits in 32 bits, the shortcut's game ID from Steam's ap
 The start is cancelled before the watcher asks the backend anything, and an endpoint call has no timeout: it waits for a
 backend that is away, and one uninstalled while Steam keeps running never comes back. So the watcher's first backend
 contact — the map refresh below, when one is needed, and the installed check — races `FIRST_CONTACT_DEADLINE_MS` (5 s).
-Past it the watcher fails open: it starts the game again without the pre-launch sync, shows "Tender isn't responding —
-started without syncing saves." and logs it. An answer that arrives after the deadline is abandoned and starts nothing
-more. The later steps are not bounded by this deadline but by limits of their own, which both funnels share (below).
+Past it the start is refused: nothing can be handed to the launcher without the backend
+([#2221](https://github.com/danielcopper/romm-tender/issues/2221) D19), so the watcher shows "Tender isn't responding —
+couldn't start the game." and logs it. An answer that arrives after the deadline is abandoned and starts nothing more.
+The later steps are not bounded by this deadline but by limits of their own, which both funnels share (below).
 
 Neither funnel waits for the backend without end. Every backend call the gate makes has a limit: `LOCAL_CALL_LIMIT_MS`
-(5 s) for the calls that stay on this machine — `get_installed_rom`, `check_start_source`,
-`is_save_tracking_configured`, `confirm_slot_choice`, `check_core_change` and `check_local_drift` — and for
-`probe_reachability`, whose single heartbeat to RomM gives up after about 3 s on its own; `SERVER_CALL_LIMIT_MS` (15 s)
-for the two that read or sync the server's saves, `get_save_setup_info` and `pre_launch_sync`. Both live in
-`frontend/src/utils/launchGate.ts`; the session manager bounds with them too the backend calls it waits for while
-handling Steam's start and stop notifications (see [Post-exit sync](#post-exit-sync)). A limit is a ceiling, not a
-delay. A step's own fallback answers a call that **failed** — a launch-target read that throws lets the launch through,
-a probe that throws counts as offline — but never one that got **no answer**: that ends the check in the "Save Sync
-Unavailable" dialog, reading "Couldn't check your saves in time — launch with local saves?". The limit can expire on a
-slow RomM while Tender itself is fine, and `check_local_drift`'s while another holder keeps the game's `rom_lock` (step
-8 below), which is why the dialog does not blame either. "Launch Anyway" starts the game on the local save without
-re-confirming the launch options, because that re-confirm asks the same backend and its own timeout stops a start;
-"Cancel" leaves the game unstarted — the Play button back on Play, the watcher's start still cancelled. An answer that
-arrives after the dialog appeared starts nothing more. The one exception is `check_start_source`, whose every unanswered
-case — no answer, a failed call, a failed detection — asks a question of its own instead of opening that dialog
+(5 s) for the calls that stay on this machine — `check_start_source`, `is_save_tracking_configured`,
+`confirm_slot_choice`, `check_core_change` and `check_local_drift` — and for `probe_reachability`, whose single
+heartbeat to RomM gives up after about 3 s on its own; `SERVER_CALL_LIMIT_MS` (15 s) for the two that read or sync the
+server's saves, `get_save_setup_info` and `pre_launch_sync` — though the pre-launch sync goes on past its limit, and the
+start does not without the user (below). Both live in `frontend/src/utils/launchGate.ts`; the session manager bounds
+with them too the backend calls it waits for while handling Steam's start and stop notifications (see
+[Post-exit sync](#post-exit-sync)). A limit is a ceiling, not a delay. A step's own fallback answers a call that
+**failed** — a probe that throws counts as offline — but never one that got **no answer**: that ends the check in the
+"Save Sync Unavailable" dialog, reading "Couldn't check your saves in time — launch with local saves?". The limit can
+expire on a slow RomM while Tender itself is fine, and `check_local_drift`'s while another holder keeps the game's
+`rom_lock` (step 8 below), which is why the dialog does not blame either. "Launch Anyway" starts the game on the local
+save, its start prepared as every start is (step 9 below) — a backend that is still silent refuses it there, with
+"Tender isn't responding — couldn't start the game." (#2221 D19); "Cancel" leaves the game unstarted — the Play button
+back on Play, the watcher's start still cancelled. An answer that arrives after the dialog appeared starts nothing more.
+The one exception is `check_start_source`, whose every unanswered case — no answer, a failed call, a failed detection —
+asks a question of its own instead of opening that dialog
 ([Which emulator source answers](core-emulator-selection.md#which-emulator-source-answers)). A wait on the user's answer
 in a dialog is never bounded. One wait has no limit: once an action is picked in the conflict dialog, the dialog waits
 for `resolve_sync_conflict` with its Cancel disabled ([#2176](https://github.com/danielcopper/romm-tender/issues/2176)).
+
+**The pre-launch sync goes on past its limit, and no start goes past it without the user.** The backend gives it no time
+limit of its own: `SyncEngine.pre_launch_sync` waits for the device gate and for the game's `rom_lock` until each is
+free ([#2184](https://github.com/danielcopper/romm-tender/issues/2184) D1). When it has not answered within
+`SERVER_CALL_LIMIT_MS`, `runPreLaunchSync` (`frontend/src/utils/launchGateOps.ts`) asks `pre_launch_sync_state` what it
+is doing — within `LOCAL_CALL_LIMIT_MS`, where no answer, like a failed read, is "Tender is not answering" — and puts
+the "Waiting for Save Sync" question (`LaunchPrompts.askSyncWait`, drawn by the start's prompts —
+`frontend/src/shared/SyncWaitModal.tsx` on the gamepad surface). It names the reason: another save sync holds the device
+(Sync All Saves Now, the sync after a game, a manual sync, or the sync of another start; `GateHolder`,
+`services/saves/sync_engine/_gate.py`), something else is busy with this game's saves (its `rom_lock`), this game's own
+sync is running, or Tender is not answering. Its three answers:
+
+- **Wait** waits `SYNC_WAIT_MORE_MS` (15 s) more. A sync that answers within it is acted on as one that answered within
+  the first limit — the game starts, or the conflict or fallback dialog asks. One that does not brings the question
+  back, with its reason read again.
+- **Play Anyway** calls `stop_pre_launch_sync`, waits for its answer within `LOCAL_CALL_LIMIT_MS`, and starts the game,
+  its start prepared (step 9 below). After "Tender is not answering" the stop is sent without waiting for it; the start
+  is still prepared, and refused if that gets no answer either.
+- **Cancel** starts nothing — the Play button back on Play, the watcher's start still cancelled. The sync runs to its
+  end, since no game is running; its late answer tells the game's page to re-read its saves, and on the Play button a
+  sync that moved saves is toasted as an answered one is.
+
+A sync that answers while the question is open and nothing was pressed turns it into "Saves Ready", with Play and
+Cancel: the game never starts by itself. One whose answer needs acting on first — a conflict, a failure — closes the
+question, and the answer is acted on as above.
+
+**The stop.** `stop_pre_launch_sync(rom_id)` stops every sync before a start of that ROM — a cancelled start leaves its
+sync running, and the next start of the game calls again (`services/saves/sync_engine/_pre_launch.py`) — and a Sync All
+Saves Now's or a Sync Saves' sync of the same ROM, since that game is about to start
+([A game that is running](#a-game-that-is-running)); no sync of another ROM. A sync before a start still waiting for the
+gate or the lock stops at once and writes nothing; a Sync Saves still waiting ends at its first check once it holds
+them, before it follows a moved save directory. One that runs checks its stop (`SyncStop`,
+`services/saves/_sync_stop.py`) at three points: before it follows a moved save directory, before each file, and between
+a finished download and putting it in place. A download finished after the stop is discarded with its `.tmp`, and the
+local file is neither backed up nor replaced; what was placed before the stop stays placed and is recorded, since
+`write_save_state` still runs. A download is acknowledged only once in place, so a discarded download leaves RomM's
+record of this device unchanged and the exit sync still sees the conflict
+([A download is acknowledged once placed, never marked at the GET](#a-download-is-acknowledged-once-placed-never-marked-at-the-get)).
+A file whose placing began before the stop is still placed, and none begins after it; a transfer already under way in
+the executor runs to its end, which is why the stop is a check inside the sync rather than a cancellation message in the
+socket protocol, which could not reach that transfer either. The stopped call is refused with `pre_launch_sync_stopped`,
+its details carrying what it moved; the panel, which has gone on to start the game, only reads it as a late answer.
 
 The romId comes from `sessionManager`'s appId → romId map, re-read at the moments
 [App ID to ROM ID mapping](#app-id-to-rom-id-mapping) lists, while `rommAppIds` learns a shortcut as soon as a sync
@@ -1777,17 +2087,41 @@ is stated at the skip set in `frontend/src/utils/launchGate.ts`.
 The Play button's path:
 
 1. User presses Play on the game detail page. A game that is already running is brought forward without the check.
-   Otherwise the button switches at once to a disabled "Checking saves..." throbber, so a second press starts no second
-   check; every outcome below leaves that state.
+   Otherwise the button switches at once to a disabled "Preparing..." throbber, so a second press starts no second
+   check; every outcome below leaves that state. The label names no step: the check covers more than saves, and it reads
+   the same whether save sync is on or off.
 2. Migration: a pending RetroDECK migration blocks the start, and the button returns to Play; the page already says why.
-3. Launch target: `get_installed_rom`. A download with nothing the system can boot is blocked with a toast.
-4. Save tracking: `is_save_tracking_configured`. When it is not set up, `get_save_setup_info` decides between an
-   automatic slot pick (`confirm_slot_choice`) and a toast with a switch to the Saves tab, which ends the press.
+3. Starting source: `check_start_source`. A source switched off blocks the start; where the source could not be checked,
+   the user decides, and Cancel ends the press. Whether the game's file starts with its emulator is not a step of the
+   check: the page has already decided whether Play can be pressed
+   ([#2195](https://github.com/danielcopper/romm-tender/issues/2195) D32), and where the page's own check failed, the
+   press asks again before the gate runs ([Launch-target validation](backend-architecture.md#launch-target-validation)).
+4. Save tracking: `is_save_tracking_configured`. Its `setup_needed` decides whether there is a setup at all: true only
+   while save sync is on and no slot is set up. With save sync off it is false whatever `configured` says, so the press
+   goes on with no `get_save_setup_info`, no toast and no slot confirmed, whether RomM can be reached or holds slots for
+   the game ([#2527](https://github.com/danielcopper/romm-tender/issues/2527) D2, D4); the launch watcher acts on the
+   same answer through `ensureTrackingConfiguredSilently`, and in the desktop dev build the desktop Play button acts on
+   it through `ensureTrackingConfiguredDesktop`. Where a setup is needed, `get_save_setup_info`
+   (`resolveSaveSetupOutcome` and `applyLaunchGateSetupOutcome` in `frontend/src/utils/saveSetup.ts`) decides between an
+   automatic slot pick (`confirm_slot_choice`) and a toast with a switch to the Saves tab (or, on the desktop Play
+   button, a toast naming "Saves" that scrolls the Saves card into view), which ends the press — or, for a game whose
+   saves no sync carries (`sync_unavailable`), neither: the press goes on with nothing set up.
 5. Core change: `check_core_change`. A changed core asks the user in the core-change dialog; Cancel ends the press.
 6. Reachability: `probe_reachability` decides between steps 7 and 8.
-7. Online: `pre_launch_sync`, with the button on "Syncing saves...". The backend fetches server saves and runs
-   `do_sync_rom_saves`, which iterates files and dispatches every `compute_sync_action` outcome. If a `Conflict` was
-   returned for any file, the result includes a `conflicts` list, and `actOnGateVerdict` puts each conflict through
+7. Online: `pre_launch_sync` — past its limit, the "Waiting for Save Sync" question above. The button turns into
+   "Syncing saves..." only on the backend's `pre_launch_sync_started` event for this ROM. The sync sends it once it has
+   passed "Sync before launch", the refusal of a game whose saves cannot sync and its own reachability check
+   (`heartbeat`), and once its first request that RomM can refuse for this device has passed without that refusal: the
+   `negotiate` session it opens for a confirmed slot, whatever else that request answers, or, where it opens none, just
+   before the sync itself. Before that request Tender cannot know whether RomM has save sync switched off for this
+   device. With save sync off, "Sync before launch" off, a game whose saves the sync refuses, or RomM's save sync
+   switched off for this device, no event comes, and the button never reads "Syncing saves...": it goes from
+   "Preparing..." to "Launching...", or, for a missing saves folder, to the "Save Sync Unavailable" question below. No
+   other sync sends it — not Sync Saves, not Sync All Saves Now, not the sync after a game. The panel listens for it,
+   for its own ROM, only until its pre-launch step answers, so an event that arrives after that — Cancel or Play Anyway
+   past the limit included — changes nothing. The backend fetches server saves and runs `MatrixExecutor.sync_rom_saves`,
+   which iterates files and dispatches every `compute_sync_action` outcome. If a `Conflict` was returned for any file,
+   the result includes a `conflicts` list, and `actOnGateVerdict` puts each conflict through
    `LaunchPrompts.resolveConflicts` in turn — `handleConflicts` (see [The modal](#the-modal)): once all are resolved it
    notifies siblings and goes on; on the first Cancel the button switches to `conflict` and nothing launches. A sync
    that fails never launches unconditionally: the "Save Sync Unavailable" dialog asks first, and Cancel returns the
@@ -1804,12 +2138,18 @@ The Play button's path:
    waits while another holder — a sync of the same game, say — keeps the lock; held past `LOCAL_CALL_LIMIT_MS`, Play
    gets the "Save Sync Unavailable" dialog ("Couldn't check your saves in time", Launch Anyway offered) instead of
    starting at once.
-9. Re-confirm: `get_rom_relaunch_options`, bounded at 3 s, heals the shortcut's launch options. A timeout stops the
-   launch and the button returns to Play. A start chosen in the dialog after a check that got no answer skips this step.
+9. Prepare the start: `prepare_game_start`, bounded at 3 s, hands the resolver's command to the launcher for this start
+   and answers the shortcut's launch options, its appId, which are confirm-set back onto it
+   ([Core and Emulator Selection](core-emulator-selection.md#the-start-one-command-handed-over-for-one-start)). A
+   refusal, a failed call and no answer in time each stop the start with a toast saying why, and the button returns to
+   Play (#2221 D19); a Steam write that fails does not. Every start goes through it — one chosen in a dialog after a
+   check that got no answer included — except a press that brings a game already running to the front, which starts
+   nothing.
 10. `SteamClient.Apps.RunGame`, with the button on "Launching...".
 
 Every backend call in steps 3–8 has the limit stated above, and one that expires ends in the "Save Sync Unavailable"
-dialog — except the conflict dialog's `resolve_sync_conflict`, which has none (above).
+dialog — except the pre-launch sync, whose limit opens the "Waiting for Save Sync" question, and the conflict dialog's
+`resolve_sync_conflict`, which has none (above).
 
 ### Post-exit sync
 
@@ -1827,9 +2167,9 @@ Triggered automatically when a game stops (if save sync and `sync_after_exit` ar
    not skipped. While a removed-game cleanup runs the call is refused (`prune_active`) and none of those steps runs: the
    panel logs the refusal and says in a toast that the session's playtime and saves were not synced. Any other refusal
    is logged and shown in its own message.
-3. Backend runs `do_sync_rom_saves`. For most rows the local file's hash will differ from `last_sync_hash` (the user
-   just played), so the typical action is `Upload` — matrix row 9 — POSTed as a new version (`overwrite=false`,
-   409-backstopped).
+3. Backend runs `MatrixExecutor.sync_rom_saves`. For most rows the local file's hash will differ from `last_sync_hash`
+   (the user just played), so the typical action is `Upload` — matrix row 9 — POSTed as a new version
+   (`overwrite=false`, 409-backstopped).
 4. If a `Conflict` is returned, a toast notifies the user. The modal is **not** opened post-exit — the conflict re-fires
    at the next pre-launch sync, where the user resolves it via Keep Local / Use Server before launch.
 5. Toast notification shown on success or conflict — the per-direction completion toast above (uploaded / downloaded /
@@ -1859,23 +2199,152 @@ chain, is not bounded this way.
 User-initiated from the "Sync All Saves Now" button in Save Sync settings.
 
 1. Iterates all installed ROMs from the backend registry.
-2. For each ROM **whose slot the user has confirmed** (`slot_confirmed`): runs `do_sync_rom_saves`. A never-configured
-   ROM — one the user has not yet set up save sync for — is **skipped**, so its possibly-stale local save can't be
-   auto-uploaded into the default slot and overwrite another device's newer progress (#1055). The single-ROM paths
-   (pre-launch / post-exit / per-game manual sync) stay ungated — those are the user's explicit per-ROM actions and the
-   first-sync auto-seed path, where the user decides.
-3. Per-rom asyncio.Lock prevents collision with concurrent pre-launch / post-exit syncs.
-4. Reports total synced count and number of pending conflicts. Conflicts surface via the modal individually at each
-   game's next pre-launch sync. Skipped (unconfirmed) ROMs contribute zero synced / zero conflicts; `roms_checked` stays
-   the count of installed ROMs iterated.
+2. For each ROM **whose slot the user has confirmed** (`slot_confirmed`): runs `MatrixExecutor.sync_rom_saves`. A
+   never-configured ROM — one the user has not yet set up save sync for — is **skipped**, so its possibly-stale local
+   save can't be auto-uploaded into the default slot and overwrite another device's newer progress (#1055). The
+   single-ROM paths (pre-launch / post-exit / per-game manual sync) stay ungated — those are the user's explicit per-ROM
+   actions and the first-sync auto-seed path, where the user decides.
+3. Per-rom asyncio.Lock prevents collision with concurrent pre-launch / post-exit syncs. Under it, a confirmed ROM whose
+   game is running is passed over and named ([A game that is running](#a-game-that-is-running)).
+4. Every other ROM's save answer is read live, the never-configured ones' too, and asked through the refusal every sync
+   uses (`refuse_unsyncable`); a ROM it refuses is passed over before anything is asked of RomM, and counted by the
+   refusal's reason (`SweepTally`, `services/saves/sync_engine/_shape_refusal.py`), never by a list of save states. A
+   never-configured ROM the refusal lets through counts as not set up; one it refuses counts by its reason, since it can
+   no longer be set up ([#2153](https://github.com/danielcopper/romm-tender/issues/2153)). A never-configured ROM is
+   neither asked about Steam nor followed into a moved save directory.
+5. Reports total synced count and number of pending conflicts. Conflicts surface via the modal individually at each
+   game's next pre-launch sync. The line's "across N ROM(s)" counts the ROMs whose saves were compared with RomM, those
+   already in step included; a ROM passed over is not counted, nor is one whose start stopped its comparison (it is
+   named as running). After it, one clause per reason that occurred, in this order, each with its count: "N game(s) not
+   set up for save sync", "N game(s) skipped — their saves cannot be synced" (`save_shape_unsupported`), one "N game(s)
+   skipped — the saves folder _path_ does not exist" per missing saves root (`saves_root_missing`), "N game(s) skipped —
+   their saves are written beside the game file" (`savefiles_in_content_dir`), then the games RomM no longer has by name
+   ([A game RomM no longer has](#a-game-romm-no-longer-has)), then the running games by name. A missing saves root fails
+   the run (`success: false`), as it fails a single game's sync, and so would any other refusal that is no benign skip,
+   counted among the games whose saves cannot be synced; every other skip is benign
+   ([#2151](https://github.com/danielcopper/romm-tender/issues/2151)), and so is a game RomM no longer has, which counts
+   neither among the games compared nor as an error. `roms_checked` is the count of installed ROMs iterated; the panel
+   does not read it.
+
+### A game that is running
+
+No save path but the sync before a start, the sync after a game and a conflict resolved before a start changes the save
+of a game Steam lists as running, the RetroDECK home migration excepted (below)
+([#2620](https://github.com/danielcopper/romm-tender/issues/2620)). An emulator that rewrites its save by path writes
+over a save swapped under it, and the next sync then uploads that over the other device's newer save without a conflict;
+one that keeps the file open writes the session into the copy moved to `.romm-backup`. Whether a ROM's game runs is read
+afresh at each check, under the ROM's `rom_lock` (`RunningGameGuard`, `services/saves/sync_engine/_running_game.py`,
+over `RunningRomIdsFn`; what counts as running, and how long a reading may take, is under
+[Is the game running](#is-the-game-running)):
+
+- **Sync All Saves Now** asks for each confirmed ROM when it reaches it, before it follows a moved save directory, and
+  passes a running game over: nothing of it is listed, moved or written. Its follow takes no second reading
+  (`while_running`): it asked a moment before, under the same lock, and a start since is the stop's (below). The rest
+  sync, `success` is decided by their errors and by whether a saves folder was missing
+  ([Manual sync all](#manual-sync-all)), and the answer names the games passed over — in `message`, "_\<game\>_ was
+  skipped because it is running", and in `skipped_running` (`[{rom_id, name}]`). A ROM the sweep would not sync anyway,
+  one whose slot is not confirmed, is not named. The partial answer of a sweep the server stops partway names them in
+  its `message` only, since a partial failure's extras are what was done.
+- **A press on the running game's page is refused** with `game_running`, whose message names the game ("_\<game\>_ is
+  running. Quit it first."): Sync Saves (with `synced=0`), a slot switch, a copy to a slot, a version restore, a slot
+  delete, Delete Local Saves, a conflict resolution, and the setup wizard's migration of legacy saves. Each asks before
+  it follows a moved save directory or touches a file, so a refused press writes nothing. A slot confirmation without a
+  migration writes no save and is not refused while the game runs. The launch check's conflict dialog resolves before
+  the start and says so (`before_start`, from the launch prompts' `resolveConflicts`: `gamepadLaunchPrompts`', or in the
+  desktop dev build `desktopLaunchPrompts`'), so it is not refused where Steam still lists a start the launch watcher
+  cancelled for the check; a conflict resolved anywhere else — the Play button's Resolve, a copy or a restore — is. A
+  version switch's sync before the switch is a Sync Saves and is refused the same way; the panel shows its message.
+- **Deleting all local saves of a platform** leaves a running game's saves and record alone, deletes the rest, and names
+  it in `message` and `skipped_running`; its `N ROM(s)` leaves the ROMs it passed over out. `count_platform_saves` still
+  counts the running game's files, so the button's number is what the delete removes once the game has been quit.
+- **The removed-game cleanup** leaves a running removed game out:
+  [A game that is running](removed-game-cleanup.md#a-game-that-is-running).
+- **The follow of a moved save directory** does nothing for a running game
+  ([Following a Moved Save Directory](#following-a-moved-save-directory)) — on the game page's status read, the
+  local-save check and the platform count among its callers.
+- **A start stops the other syncs of its game.** Play Anyway's `stop_pre_launch_sync` reaches a sweep's sync of that ROM
+  and a Sync Saves of it under way at the press, through a `SyncStop` each registers per ROM (`RomSyncStops`). Each
+  checks it before it follows a moved save directory and wherever the sync before a start does (above). The sweep goes
+  on with the next ROM and names the stopped one as running; a stopped Sync Saves is refused with `game_running`, its
+  details carrying what it moved, and a download it discarded leaves RomM's record of this device unchanged
+  ([A download is acknowledged once placed, never marked at the GET](#a-download-is-acknowledged-once-placed-never-marked-at-the-get)).
+  Without it a game started with Play Anyway while a sweep was on it could have its save swapped seconds after its
+  start.
+
+The RetroDECK home migration does not wait for a running game;
+[#2226](https://github.com/danielcopper/romm-tender/issues/2226) decided to remove it. A game Steam does not list yet —
+between a start and its listing, a window that has not been measured — counts as not running. For a start through Play
+Anyway the stop above covers a sync of that game under way at the press, not a sweep that reaches the game after the
+press and before Steam lists it.
+
+### A game RomM no longer has
+
+An installed game can outlive its ROM on RomM: a library sync marks a ROM gone only for a platform it read, and the save
+sync walks every installed ROM with a confirmed slot whatever that mark says. RomM's save listing of such a ROM answers
+no saves rather than a refusal, so every local save file is planned as an upload, and RomM refuses the upload with an
+entity 404 naming the ROM ([#2837](https://github.com/danielcopper/romm-tender/issues/2837)).
+
+The sync knows the ROM is gone only from that 404 confirmed by the ROM's own lookup: `MatrixExecutor._dispatch_upload`
+(`services/saves/sync_engine/matrix.py`) asks `get_rom` when an upload raises `RommNotFoundError`, and only the lookup's
+own `RommNotFoundError` is the proof
+([what makes a 404 an entity verdict](backend-architecture.md#rommhttpadapter-notes-what-makes-a-404-an-entity-verdict)).
+An answer, or any other error, leaves the upload's 404 that file's error; the run asks at most once, and the verdict
+holds for its other files. The `roms.gone_from_romm` mark is not read for this: it is absent for a platform the library
+sync did not read, and a stale one would stop the sync of a game RomM still has. No lookup runs before the listing, so a
+run pays the extra request only after an upload's entity 404: for a game that is gone, one upload and one lookup each
+time it is synced.
+
+On the proof the ROM's run ends with the `GoneFromRomm` refusal (reason `gone_from_romm`,
+`services/saves/_refusals.py`): no further file of it is uploaded or downloaded, and nothing local is moved or deleted.
+
+- **A single game's sync** — Sync Saves, the sync after a game, the sync before a start and a version switch's sync of
+  the version it leaves — is refused with `gone_from_romm` and `synced=0`, its message "RomM no longer has this game —
+  its saves stay on this device" in place of the per-file error, and the game's save state is not written. The panel
+  shows that message as it shows any refused sync: Sync Saves as a toast, the sync after a game as its failure toast,
+  the launch check in its sync-failed prompt (it still asks whether to play anyway), and a version switch in the toast
+  that ends it, as it does for a running game.
+- **Restoring a save version and copying a save to a slot** sync the game first; where that sync refuses with
+  `gone_from_romm`, they write the save state as their other bail-outs do and pass the refusal on, and the panel shows
+  the message after "Couldn't restore the save:" or "Couldn't copy the save:".
+- **Sync All Saves Now** passes the game over with nothing counted and names it in a clause of its own: "_\<game\>_ is
+  no longer on RomM — its saves stay on this device", or, for more than one, "_\<A\>_ and _\<B\>_ are no longer on RomM
+  — their saves stay on this device", the names joined as the running games' are (`GoneRoms`,
+  `services/saves/sync_engine/_gone_from_romm.py`). The game does not fail the run.
 
 ### Get save status (read-only)
 
-Triggered by the game-detail panel and SAVES tab via `getSaveStatus(romId)`. Runs `_get_save_status_io` — a read-only
-counterpart of `do_sync_rom_saves` that returns the same `compute_sync_action` decisions but performs no upload/download
-I/O. The only mutation it allows is recording the baseline of a `Skip(adopt_baseline=True)` that needs no
-acknowledgement, so future drift detection works; one that must be acknowledged is left to the next sync, and its row
-reads "synced", which is true — the bytes are identical ([Outcomes](#outcomes)).
+Triggered via `frontend/src/utils/gameDetailStore.ts` (`getSaveStatus` on detail load and `refreshSaveStatus`, feeding
+Big Picture's `frontend/src/bigpicture/RomMPlaySection.tsx` and, in the desktop dev build,
+`frontend/src/desktop/gameview/PlayButton.tsx`, `frontend/src/desktop/gameview/PlayButtonBadges.tsx`, and
+`frontend/src/desktop/gameview/SaveManagementCard.tsx`), Big Picture's `frontend/src/bigpicture/panelEvents.ts`
+(`getSaveStatus(binding.romId)`), and `frontend/src/utils/saveConflictFlow.ts`, which pulls a known conflict through it
+to resolve. Runs `_get_save_status_io` — a read-only counterpart of `MatrixExecutor.sync_rom_saves` that returns the
+same `compute_sync_action` decisions but performs no upload/download I/O. The only mutation it allows is recording the
+baseline of a `Skip(adopt_baseline=True)` that needs no acknowledgement, so future drift detection works; one that must
+be acknowledged is left to the next sync, and its row reads "synced", which is true — the bytes are identical
+([Outcomes](#outcomes)). `server_has_saves` says whether RomM's listing of the ROM's saves returned anything, in any
+slot, also for a game with no `files` row; it is false where the query failed or was never sent, with
+`server_query_failed` beside it.
+
+### This device's save files (save sync off)
+
+While save sync is off the game's save surface — Big Picture's SAVES tab and, in the desktop dev build, the Saves card —
+lists what this device holds of a game's saves instead of its slots
+([#2527](https://github.com/danielcopper/romm-tender/issues/2527) D1). `get_local_save_files` (`LocalSaveFiles`,
+`services/saves/local_saves.py`) answers it without RomM: no device registration, no save listing, no save state
+written. It takes one live reading of the save answer (`RomInfoService.save_answer`, for a game that is not installed
+about the path it would be downloaded to) under the ROM's `rom_lock`, and asks it through the refusal every sync uses
+(`sync_refusal` over `refuse_unsyncable`, `sync_engine/_shape_refusal.py`), worded as `get_save_sync_availability` words
+it. A game whose saves no sync would carry answers that refusal and no files; a game that is not installed answers no
+files; any other game calls the directory follow first
+([Following a Moved Save Directory](#following-a-moved-save-directory)), which does nothing while save sync is off, and
+lists the files a sync would look for (`find_save_files`) in the directory the answer names, with the folder each lies
+in, its size and its modification time — so saves a sorting change left in the recorded directory are not listed. Big
+Picture's panel asks it each time the SAVES tab opens with save sync off, when save sync is switched off under the open
+tab, for the version a switch shows while the tab is open, and after a download or an uninstall of the game under the
+open tab. The desktop Saves card asks it at those same moments while it is drawn, and also on a `save_sync`,
+`core_changed` or `emulator_sources` change (`changesSaveAnswers`, `frontend/src/utils/saveHelpers.ts`). Neither asks it
+while save sync is on.
 
 ### Offline queue drain
 
@@ -1929,7 +2398,8 @@ its `recommended_action`; every other operation, the slot listing among them, ra
 `get_device_id()` — no per-flow transaction. The cache is refreshed when registration writes a new id and can be dropped
 via `invalidate_device_id_cache()` for the rare case where `kv_config["device_id"]` is mutated outside the registry
 (registration is the only in-process writer, so this is currently reached only from test backdoors). The registry is
-built in the `SaveService` facade and handed to `SyncEngine` alone; no other save service holds it.
+built in `bootstrap/saves.py` with the loop and the hostname and machine-id providers it registers with, and handed to
+`SyncEngine` alone; no other save service holds it.
 
 **Every save operation takes its id from one entry.** `SyncEngine.live_device_id()` registers or heals the device
 (`ensure_device_registered`) and answers the id as a `LiveDeviceId` (`domain/live_device_id.py`), a type of its own.
@@ -1937,14 +2407,13 @@ Each save operation that reaches RomM calls it once, before its first request, a
 (pre-launch, post-exit, one ROM, all), the copy into another slot and the restore of an older version (both before their
 pre-flight sync), the conflict resolution, the slot switch, listing and deleting a slot's saves, the setup info and the
 slot-choice migration, the version list, and the save status. The slot summary (`get_save_slots`) sends no device id and
-stays outside. `RommSaveApi.list_saves`, the sync logic (`do_sync_rom_saves`, `MatrixExecutor.sync_rom_saves`) and the
-save transfer's steps that name the device (`SaveTransfer.download_save_file`, `upload_save_file`,
-`acknowledge_server_head`, `adopt_server_head`) take a `LiveDeviceId`, so the type checker refuses a caller that passes
-a stored id or `None`. The entry pays one `PUT /api/devices/{id}` per operation, reads included: a cheaper path for
-reads would be the divergence the entry exists to remove. Concurrent callers wait on one lock, taken innermost — nothing
-is taken under it, so a holder of `rom_lock` or the device gate may call the entry — and two of them never register
-twice. What keeps the rule and what those checks miss: the invariant register in `CLAUDE.md` and
-[invariants.md](invariants.md).
+stays outside. `RommSaveApi.list_saves`, the sync logic (`MatrixExecutor.sync_rom_saves`) and the save transfer's steps
+that name the device (`SaveTransfer.download_save_file`, `upload_save_file`, `acknowledge_server_head`,
+`adopt_server_head`) take a `LiveDeviceId`, so the type checker refuses a caller that passes a stored id or `None`. The
+entry pays one `PUT /api/devices/{id}` per operation, reads included: a cheaper path for reads would be the divergence
+the entry exists to remove. Concurrent callers wait on one lock, taken innermost — nothing is taken under it, so a
+holder of `rom_lock` or the device gate may call the entry — and two of them never register twice. What keeps the rule
+and what those checks miss: its entry in the invariant register ([Save-file sync](invariants/saves.md)).
 
 The cached id outside that entry is read by the play-session upload (`SaveService.get_device_id`, the
 `DeviceIdProvider`), and by the device list, which marks this device's row. Registration happens whether save sync is on
@@ -2038,14 +2507,13 @@ the second is skipped and retried at its next sync. Playtime is unaffected eithe
 runs. Per-app sync chains are a non-goal, not an oversight.
 
 The skip says what it is (#1625). A gate timeout carries `reason: "sync_busy"` — never `server_unreachable` — and no
-additive `offline` flag, on the pre-launch side as much as the post-exit one: nothing on either path ever contacted the
-server, so neither may claim it is down. The session-end toast keys on the reason and reads "Another save sync was still
-running — saves will sync next time" instead of the old "Server offline", which sent the user debugging a network that
-was fine. Pre-launch, the busy answer would come only after the gate's 30 s budget, and the launch check stops waiting
-at 15 s (`SERVER_CALL_LIMIT_MS`), so a busy gate ends the check in the fallback dialog's no-answer case instead; either
-way it never traps the Play button. The gate's offline drift warning is not involved on that path and never was: it is
-reachable only when the gate's own reachability probe says the server is down, and a busy gate means that probe already
-succeeded.
+additive `offline` flag: nothing on the path ever contacted the server, so it may not claim it is down. The session-end
+toast keys on the reason and reads "Another save sync was still running — saves will sync next time" instead of the old
+"Server offline", which sent the user debugging a network that was fine. The sync before a start has no gate timeout: it
+waits for the gate, and past the launch check's limit the user is told which sync it waits for and decides
+([Pre-launch sync](#pre-launch-sync)). The gate's offline drift warning is not involved on that path and never was: it
+is reachable only when the gate's own reachability probe says the server is down, and a sync waiting for the gate means
+that probe already succeeded.
 
 A skipped run is **not** re-queued on a delay. It is picked up by the next pre-launch or manual sync, which is why the
 copy promises exactly that. Retry-on-a-timer would need scheduling and backoff machinery around a gate that must not be
@@ -2134,6 +2602,14 @@ no session for the ROM yet, or the reconcile ran local-only) the display falls b
 regression before any server data exists. This is display-only — Tender does not write the restored value back into
 Steam's `rt_last_time_played` (#1294).
 
+A session's end on an open page is the one time Steam's value wins over a restored one. Every playtime write goes
+through `updatePlaytimeDisplay`, and the `romm_playtime_changed` signal it fires says whether the write also set
+`rt_last_time_played` to now (`lastPlayedWritten`), which only the session's end does. On such a signal the page drops
+the restored value it holds and shows Steam's, so LAST PLAYED names the session just played; on any other signal — the
+reconcile's own write, a bulk pass at load or after a sync — the restored value still wins. A session's end sets Steam's
+time and sends the signal even when the game's whole recorded total is under a minute, and then leaves the playtime as
+Steam shows it; any other write under a minute writes nothing and sends no signal.
+
 ## Save-Sync State — the `RomSaveSyncState` aggregate
 
 Per-ROM save-sync state lives in SQLite — there is no JSON file. The per-ROM scalars are the `RomSaveSyncState`
@@ -2189,49 +2665,49 @@ The `saves.<id>.*` fields are columns on the `rom_save_sync_states` table (one r
 `saves.<id>` / `files.<fn>` notation here mirrors the logical shape above — see [database-design.md](database-design.md)
 for the physical column names and constraints.
 
-| Field                                               | Type                    | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
-| --------------------------------------------------- | ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `saves`                                             | object                  | Per-ROM sync metadata, keyed by `rom_id` (string)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
-| `saves.<id>.system`                                 | string                  | RetroDECK system slug (e.g. `"gba"`, `"snes"`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| `saves.<id>.emulator`                               | string                  | Emulator tag (default `"retroarch"`); forms the RomM save-folder path `saves/{system}/{rom_id}/{emulator}/`.                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| `saves.<id>.active_slot`                            | string                  | Which RomM slot this game syncs to (e.g. `"default"`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| `saves.<id>.slot_confirmed`                         | boolean                 | Whether user has explicitly chosen their slot (see "Slot Setup Wizard")                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| `saves.<id>.last_synced_core`                       | string / null           | RetroArch core used at last sync (for core change detection, e.g. `"mgba_libretro"`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| `saves.<id>.own_upload_ids`                         | array of integer        | Save ids this device originally POSTed. Drives the `uploaded_by_us` indicator on the SAVES tab.                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
-| `saves.<id>.slots`                                  | object                  | Merged slot listing (read-model cache): per slot, its `source` / `count` / latest `updated_at`. A `get_save_slots` that could not reach the server hands this back in its own `last_known` field (`slots` / `active_slot`), but only once `slot_confirmed` is set — the QAM renders it as the state at the last contact. It carries no timestamp: nothing records when the listing was last refreshed, and `last_sync_check_at` moves independently of it (#1755).                                                                                       |
-| `saves.<id>.last_sync_check_at`                     | ISO-8601 string / null  | Timestamp of the most recent `do_sync_rom_saves` run for this rom (regardless of whether files transferred).                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| `saves.<id>.files`                                  | object                  | Per-file sync state, keyed by filename (e.g. `"game.srm"`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
-| `saves.<id>.files.<fn>.tracked_save_id`             | integer / null          | Most recent RomM save id this device tracked. Used to exclude the active save from the Previous Versions dropdown and as an uploader-attribution hint; **not** consulted by `compute_sync_action` (the algorithm picks newest by `updated_at`).                                                                                                                                                                                                                                                                                                          |
-| `saves.<id>.files.<fn>.last_sync_hash`              | content-hash hex string | RomM-parity `content_hash` of the save file at last sync (zip-aware: MD5 for a single file, per-entry combined for a zip — `SaveFileStore.content_hash`, #1457). Drift baseline used by matrix rows 6a–6e/7/8a/8b/9/9b/10a/10b/11a/11b/12a/12b.                                                                                                                                                                                                                                                                                                          |
-| `saves.<id>.files.<fn>.last_sync_at`                | ISO-8601 string         | Timestamp of last successful sync.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| `saves.<id>.files.<fn>.last_sync_server_updated_at` | ISO-8601 string         | Server's `updated_at` at last sync.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
-| `saves.<id>.files.<fn>.last_sync_server_save_id`    | integer                 | RomM save id for the most recently synced server save.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| `saves.<id>.files.<fn>.last_sync_server_size`       | integer                 | Server file size at last sync.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| `saves.<id>.files.<fn>.last_sync_local_mtime`       | float                   | Local file mtime (epoch seconds) at last sync.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| `saves.<id>.files.<fn>.last_sync_local_size`        | integer                 | Local file size (bytes) at last sync.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| `saves.<id>.files.<fn>.last_sync_content_size`      | integer / null          | Local file [content size](#the-content-size) at last sync. Null for a baseline recorded before Tender took it, until a sync records it from the file still holding that baseline, and for one recorded from the server's size alone (the copy flow).                                                                                                                                                                                                                                                                                                     |
-| `playtime`                                          | object                  | Per-ROM playtime lives in the `rom_playtime` table (the `Playtime` aggregate, with its `rom_playtime_sessions` outbox child), a separate aggregate from saves — `RomRemovalService` keeps playtime on uninstall per [ADR-0007](../adr/0007-rom-retention-identity-anchor.md). The scalar columns below (`total_seconds`, `session_count`, `last_session_start`, `last_session_start_monotonic`, `last_session_duration_sec`) are keyed by `rom_id`; the outbox rows are keyed `(rom_id, start_time)`. See [Playtime Tracking](#playtime-tracking) above. |
-| `playtime.<id>.total_seconds`                       | integer                 | Accumulated playtime in seconds.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| `playtime.<id>.session_count`                       | integer                 | Number of completed play sessions.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| `playtime.<id>.last_session_start`                  | ISO-8601 / null         | Start time of current session (null when not playing).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| `playtime.<id>.last_session_start_monotonic`        | float / null            | `Clock.monotonic()` reading captured when the session opened; its delta to session end is the awake-only span (suspend excluded, #1148). Null when idle or on a pre-migration row (→ wall-span fallback).                                                                                                                                                                                                                                                                                                                                                |
-| `playtime.<id>.last_session_duration_sec`           | integer / null          | Duration of last completed session.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| Field                                               | Type                    | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| --------------------------------------------------- | ----------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `saves`                                             | object                  | Per-ROM sync metadata, keyed by `rom_id` (string)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `saves.<id>.system`                                 | string                  | RetroDECK system slug (e.g. `"gba"`, `"snes"`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `saves.<id>.emulator`                               | string                  | Emulator tag (default `"retroarch"`); forms the RomM save-folder path `saves/{system}/{rom_id}/{emulator}/`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| `saves.<id>.active_slot`                            | string                  | Which RomM slot this game syncs to (e.g. `"default"`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `saves.<id>.slot_confirmed`                         | boolean                 | Whether user has explicitly chosen their slot (`frontend/src/bigpicture/SlotSetupWizard.tsx`, desktop inline confirmation in `frontend/src/desktop/gameview/SaveManagementCard.tsx` and `frontend/src/desktop/gameview/DesktopSlotPanel.tsx`, pre-launch auto-confirm in `frontend/src/utils/launchGateOps.ts`, or a copy into the slot, which confirms it (`backend/services/saves/copies.py`))                                                                                                                                                                                                                                          |
+| `saves.<id>.last_synced_core`                       | string / null           | RetroArch core used at last sync (for core change detection, e.g. `"mgba_libretro"`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `saves.<id>.own_upload_ids`                         | array of integer        | Save ids this device originally POSTed. Drives the `uploaded_by_us` indicator on the SAVES tab and desktop Saves card.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `saves.<id>.slots`                                  | object                  | Merged slot listing (read-model cache): per slot, its `source` / `count` / latest `updated_at`. A `get_save_slots` that could not reach the server hands this back in its own `last_known` field (`slots` / `active_slot`), but only once `slot_confirmed` is set — Big Picture's SAVES tab (`frontend/src/bigpicture/saves/LastKnownSlotList.tsx`) and desktop `SaveManagementCard` (`frontend/src/desktop/gameview/SaveManagementCard.tsx`) render it as read-only state at the last contact. It carries no timestamp: nothing records when the listing was last refreshed, and `last_sync_check_at` moves independently of it (#1755). |
+| `saves.<id>.last_sync_check_at`                     | ISO-8601 string / null  | Timestamp of the most recent `MatrixExecutor.sync_rom_saves` run for this rom (regardless of whether files transferred).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `saves.<id>.files`                                  | object                  | Per-file sync state, keyed by filename (e.g. `"game.srm"`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `saves.<id>.files.<fn>.tracked_save_id`             | integer / null          | Most recent RomM save id this device tracked. Used to exclude the active save from the Previous Versions list (`backend/services/saves/versions.py`) and as an uploader-attribution hint; **not** consulted by `compute_sync_action` (the algorithm picks newest by `updated_at`).                                                                                                                                                                                                                                                                                                                                                        |
+| `saves.<id>.files.<fn>.last_sync_hash`              | content-hash hex string | RomM-parity `content_hash` of the save file at last sync (zip-aware: MD5 for a single file, per-entry combined for a zip — `SaveFileStore.content_hash`, #1457). Drift baseline used by matrix rows 6a–6e/7/8a/8b/9/9b/10a/10b/11a/11b/12a/12b.                                                                                                                                                                                                                                                                                                                                                                                           |
+| `saves.<id>.files.<fn>.last_sync_at`                | ISO-8601 string         | Timestamp of last successful sync.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| `saves.<id>.files.<fn>.last_sync_server_updated_at` | ISO-8601 string         | Server's `updated_at` at last sync.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| `saves.<id>.files.<fn>.last_sync_server_save_id`    | integer                 | RomM save id for the most recently synced server save.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `saves.<id>.files.<fn>.last_sync_server_size`       | integer                 | Server file size at last sync.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `saves.<id>.files.<fn>.last_sync_local_mtime`       | float                   | Local file mtime (epoch seconds) at last sync.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `saves.<id>.files.<fn>.last_sync_local_size`        | integer                 | Local file size (bytes) at last sync.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `saves.<id>.files.<fn>.last_sync_content_size`      | integer / null          | Local file [content size](#the-content-size) at last sync. Null for a baseline recorded before Tender took it, until a sync records it from the file still holding that baseline, and for one recorded from the server's size alone (the copy flow).                                                                                                                                                                                                                                                                                                                                                                                      |
+| `playtime`                                          | object                  | Per-ROM playtime lives in the `rom_playtime` table (the `Playtime` aggregate, with its `rom_playtime_sessions` outbox child), a separate aggregate from saves — `RomRemovalService` keeps playtime on uninstall per [ADR-0007](../adr/0007-rom-retention-identity-anchor.md). The scalar columns below (`total_seconds`, `session_count`, `last_session_start`, `last_session_start_monotonic`, `last_session_duration_sec`) are keyed by `rom_id`; the outbox rows are keyed `(rom_id, start_time)`. See [Playtime Tracking](#playtime-tracking) above.                                                                                  |
+| `playtime.<id>.total_seconds`                       | integer                 | Accumulated playtime in seconds.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| `playtime.<id>.session_count`                       | integer                 | Number of completed play sessions.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| `playtime.<id>.last_session_start`                  | ISO-8601 / null         | Start time of current session (null when not playing).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `playtime.<id>.last_session_start_monotonic`        | float / null            | `Clock.monotonic()` reading captured when the session opened; its delta to session end is the awake-only span (suspend excluded, #1148). Null when idle or on a pre-migration row (→ wall-span fallback).                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `playtime.<id>.last_session_duration_sec`           | integer / null          | Duration of last completed session.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 
 The save-sync feature toggles (`save_sync_enabled`, `sync_before_launch`, `sync_after_exit`, `default_slot`,
 `autocleanup_limit`) and the device label (`device_name`) live in `settings.json` (ADR-0003), not in this aggregate.
 `save_sync_enabled` is the master feature toggle. When it is off, `pre_launch_sync` returns before it syncs anything, so
 the launch gate has no conflict to map. `get_save_status` returns an empty `conflicts` array as well, so no reader of
 that array — the Play button, the game page (`panelEvents.ts`, `gameDetailStore.ts`) and the `save_status_updated` push
-that `index.tsx` forwards — shows a conflict the user cannot resolve: the SAVES tab where a conflict is resolved is
-hidden while sync is disabled. A stale server-side conflict (e.g. another device moved the save) therefore can't render
-a game unplayable. `sync_before_launch` / `sync_after_exit` gate the automatic pre-launch / post-exit syncs;
-`default_slot` is the slot new games adopt (`"autosave"`, matching the official RomM clients Argosy and Grout);
-`autocleanup_limit` caps retained save versions per slot on the server (10).
+that `index.tsx` forwards — shows a conflict the user cannot resolve: while sync is disabled the save surface lists this
+device's save files and resolves no conflict. A stale server-side conflict (e.g. another device moved the save)
+therefore can't render a game unplayable. `sync_before_launch` / `sync_after_exit` gate the automatic pre-launch /
+post-exit syncs; `default_slot` is the slot new games adopt (`"autosave"`, matching the official RomM clients Argosy and
+Grout); `autocleanup_limit` caps retained save versions per slot on the server (10).
 
-Conflicts are no longer persisted. They are returned ephemerally from `do_sync_rom_saves` and `_get_save_status_io` and
-surfaced via the modal at the moment of the sync. If the user dismisses the modal (Cancel), the conflict re-fires on the
-next sync as long as the underlying state still produces one: a conflict row (12b, 6c, 6a, 11b, or 9b), or an upload the
-409 backstop resolves to a conflict.
+Conflicts are no longer persisted. They are returned ephemerally from `MatrixExecutor.sync_rom_saves` and
+`_get_save_status_io` and surfaced via the modal at the moment of the sync. If the user dismisses the modal (Cancel),
+the conflict re-fires on the next sync as long as the underlying state still produces one: a conflict row (12b, 6c, 6a,
+11b, or 9b), or an upload the 409 backstop resolves to a conflict.
 
 ### Legacy field migration
 
@@ -2285,14 +2761,17 @@ it can also keep an app listed that has already exited: [Is the game running](#i
 
 ### Is the game running
 
-Six places ask whether a game is running. Five ask one predicate in the session manager,
-`readGameRunning(appId, romId)`: the launch watcher's already-running guard, and the Play button's launch guard, its
-Resume overlay at mount, Resume and Stop. The sixth asks differently: the stranded panel's card, in Quick Access and on
-a game page (`StrandedPanelCard.tsx`), takes every app the store lists as running or starting whose status was read,
-leaves out one whose stop was observed since its last start (`isStopObserved`, the session manager's stop record), with
-no ROM and so without rule 1, and lets its own last lifetime notification per app answer first, to tell whether ANY game
-runs. At the two launch guards a wrong "running" skips the whole launch gate — the migration block, the launch target,
-tracking setup, the core-change confirmation, the offline drift check, the pre-launch sync and conflict resolution.
+Several places in the panel ask whether a game is running; the backend's save paths and the removed-game cleanup ask its
+own reading, below. All but one ask one predicate in the session manager, `readGameRunning(appId, romId)`: the launch
+watcher's already-running guard; Big Picture's Play button's launch guard, its Resume overlay as it is drawn and Resume,
+and in the desktop dev build the desktop client's Play button's launch guard and its STOP as it is drawn; and Stop
+(`executeStopRunningGame`, `frontend/src/utils/runningGame.ts`), which both buttons call. The one left asks differently:
+the stranded panel's card, in Quick Access and on a game page (`StrandedPanelCard.tsx`), takes every app the store lists
+as running or starting whose status was read, leaves out one whose stop was observed since its last start
+(`isStopObserved`, the session manager's stop record), with no ROM and so without rule 1, and lets its own last lifetime
+notification per app answer first, to tell whether ANY game runs. At the three launch guards a wrong "running" skips the
+whole launch gate — the migration block, the starting source, tracking setup, the core-change confirmation, the offline
+drift check, the pre-launch sync and conflict resolution.
 
 1. **An active session answers "running"**, whatever the store says: the store has been measured reporting nothing with
    the game still up ([Surviving a JS-context rebuild mid-session](#surviving-a-js-context-rebuild-mid-session)).
@@ -2360,10 +2839,31 @@ closes Steam and any game with it, and a game on its way in or out is one it wou
 exit reads ReadyToLaunch and does not refuse the restart that would clear it. The backend reads the list the same way —
 Launching and Terminating hold as well as Running, written out under
 [the stranded panel's reload](loading-the-panel.md#a-panel-an-earlier-backend-left-behind) — and two waits share that
-reading: the reload and an update's install
-([UpdateInstallService notes](backend-architecture.md#updateinstallservice-notes)). Each side names the values once
-(`DISPLAY_STATUSES_THAT_HOLD`, in `utils/runningApps.ts` and `backend/host/inject/recovery.py`), and
-`tests/host/inject/test_recovery.py` holds the two equal.
+reading, the reload and an update's install
+([UpdateInstallService notes](backend-architecture.md#updateinstallservice-notes)), as do the save paths and the
+removed-game cleanup, below. Each side names the values once (`DISPLAY_STATUSES_THAT_HOLD`, in `utils/runningApps.ts`
+and `backend/host/inject/recovery.py`), and `tests/host/inject/test_recovery.py` holds the two equal.
+
+**The save sync reads the backend's list too, by app id.** Each entry of `RUNNING_APPS_EXPRESSION` names its `appid`
+beside its name, `null` where the entry carries no number for it. `RunningGames.running_rom_ids`
+(`backend/services/running_games.py`) takes one reading on every call — never one kept from an earlier call — and
+answers the ROMs whose shortcut has a listed app id (`roms.shortcut_app_id`, the id the panel matches a session by). So
+a game counts as running for the save sync as it holds the backend's waits: Launching, Running or Terminating, or a
+status that cannot be read; an entry left behind after its exit, reading ReadyToLaunch, does not. A game on its way in
+or out is one whose save the emulator may be writing. Where no reading can be taken — no debugger attached, the panel
+not loaded, a reader that raised, one that did not answer within `READING_TIMEOUT_SECONDS` (2 s), or a failed read of
+the ROMs — the answer is `None`, never the empty set a reading that lists none of Tender's games answers
+([#2776](https://github.com/danielcopper/romm-tender/issues/2776) D5), and an entry without an app id matches no ROM.
+The limit is shorter than the host's 10 s per debugger command (`COMMAND_TIMEOUT_SECONDS`, `host/inject/injector.py`)
+because a renderer that is attached but does not answer would otherwise hold every save path that asks — under the
+game's `rom_lock`, and the sweep once per ROM while it holds the device gate — for that long. Each reader decides what
+no reading means for it. The save paths read it as nothing running (`RunningGameGuard.is_running`), so the save sync
+works as before rather than refusing every game; a game that runs while the reading fails can still have its saves
+written or deleted by any save path, Sync All Saves Now and a platform's delete among them. The removed-game cleanup
+leaves the group of a shortcut as it leaves a running game's
+([A game that is running](removed-game-cleanup.md#a-game-that-is-running)), and the library sync's convergence of a game
+with several shortcuts leaves every such group to a later run, at the platform unit and again before the removal, as it
+does a running one's. What the save sync does with a running game is [A game that is running](#a-game-that-is-running).
 
 An app that counts only because its status could not be read holds both waits, and only the user can tell whether it has
 closed, so the panel says what to do about it in one sentence (`utils/runningAppsWording.ts`): quit it if it is open,
@@ -2376,7 +2876,8 @@ the quit line.
 Each launch guard logs one line per decision, whether it skips the gate or runs it. The launch watcher logs at `info`
 and the Play button at `debug`, so neither line is written at the default `warn` level. The line names the signal that
 decided (`session`, `store`, `stop` or `none`) beside the session state, whether a stop was observed, and the store's
-`diagnostics` — every listed entry with its display status.
+`diagnostics` — every listed entry with its display status. The launch watcher's line for a start it gates also names
+Steam's `launchSource` for it, which nothing acts on.
 
 ### State-aware Resume button (#1313)
 
@@ -2400,55 +2901,49 @@ Detection is **reactive, not polled**: the overlay is seeded synchronously at mo
 (the interceptor and the `handlePlay` guard) stay in place as **backstops** for the render→click race, where the session
 begins between the button rendering Play and the user pressing it; they ask the same predicate.
 
+In the desktop dev build, the desktop client's Play button (`frontend/src/desktop/gameview/PlayButton.tsx`) has no
+Resume; [Desktop DOM architecture](desktop-dom-architecture.md) says what it shows while the game runs.
+
 #### Stop Game
 
 Beside Resume sits a chevron whose menu holds one destructive action: **Stop Game**. It confirms first (one line: any
 progress since the last in-game save may be lost — Tender promises nothing about the save, because it cannot), then
 calls the `stop_running_game(rom_id)` backend endpoint.
 
+In the desktop dev build, the desktop client's Play button asks the same question in a desktop dialog
+(`DesktopStopGameDialog`, `frontend/src/desktop/gameview/dialogs/DesktopStopGameDialog.tsx`).
+
 **Why Tender ends the game itself.** In Gaming Mode, Exit Game in Steam's overlay ends these games. In Desktop Mode the
-emulator runs inside Steam's process tree as well — `reaper`, then `tender-rom-launcher`, then `bwrap`, then the
-emulator — but Steam's overlay does not open over a Flatpak game there, so Stop Game is the way out; and RetroDECK can
-run more than one session at a time, of which only the one running this ROM may be ended. The kill happens backend-side,
-against the host process table.
+emulator runs inside Steam's process tree as well — `reaper`, then the `bwrap` sandbox the shortcut's command became,
+then the emulator — but Steam's overlay does not open over a Flatpak game there, so Stop Game is the way out; and more
+than one game can run at a time, in the same emulator too, of which only the one this ROM's shortcut started may be
+ended. The kill happens backend-side, against the host process table.
 
-The backend finds those processes through the **flatpak instance registry**: `/run/user/<uid>/.flatpak/<instance>/info`
-names the app (`name=<app id>`), the sibling `bwrapinfo.json` carries the instance's inner-`bwrap` host pid in
-`child-pid`, and `/proc/<pid>/task/<pid>/children` walks down to the emulator. The walk returns pids **deepest-first**
-so the emulator is reached before the shell wrappers whose exit would tear it down mid-write; `bwrap` processes are
-descended through but never signalled (killing the sandbox scaffolding collapses it under the emulator instead of
-letting it flush). Every read is fail-soft — a pid that vanishes mid-scan is a normal race and is skipped, never fatal.
-Nothing shells out: direct `/proc` reads and `os.kill` only, all as Tender's own uid, so no `flatpak kill` subprocess
-and no elevation.
+**The tree Steam started for the shortcut is the game.** Steam starts every shortcut as
+`steam-launch-wrapper … -- reaper SteamLaunch AppId=<appId> -- <exe> <launch options>`, with one `reaper` per start, so
+two games in the same emulator run in two trees. The backend reads the ROM's shortcut appId off its row
+(`roms.shortcut_app_id`), finds this user's `reaper` whose own options — those before its `--` — carry `AppId=<appId>`,
+and walks `/proc/<pid>/task/<pid>/children` down from it. That is the same whatever kind of program the shortcut
+started: a Flatpak, an AppImage or a native program all run below the `reaper`. The walk returns pids **deepest-first**
+so the emulator is reached before the shell wrappers whose exit would tear it down mid-write; the `reaper` itself is
+never returned, and the sandbox's own processes are descended through but never signalled, known by their names: `bwrap`
+(killing the sandbox scaffolding collapses it under the emulator instead of letting it flush) and `xdg-dbus-proxy`
+(below). Every read is fail-soft — a pid that vanishes mid-scan is a normal race and is skipped, never fatal. Nothing
+shells out: direct `/proc` reads and `os.kill` only, all as Tender's own uid, so no `flatpak kill` subprocess and no
+elevation.
 
-**One app id, several live instances — and only one of them is the game.** RetroDECK is a single flatpak app, so a
-second game launched from another shortcut, or ES-DE opened on its own, is another live instance of the _same_ app id.
-The registry scan therefore reports the instances **separately** (`GameInstance`: the tree's signal-target pids plus the
-`/proc/<pid>/cmdline` argv tokens read across them) rather than pooling every pid, and the service signals exactly one
-of them. Before #1619 the endpoint took no arguments and every instance was signalled, so stopping one game ended every
-RetroDECK session on the device; the `rom_id` argument is what makes the target knowable at all.
+**The sandbox's D-Bus proxy ends by itself.** `flatpak run` starts `xdg-dbus-proxy`, the filter between the sandbox and
+the session's D-Bus, beside the game in a `bwrap` of its own under the same `reaper`
+(`flatpak_run_maybe_start_dbus_proxy`, flatpak's `common/flatpak-run-dbus.c`). The emulator still talks D-Bus while it
+exits — RetroArch calls GameMode through `libdbus` — and with the proxy already gone `libdbus` aborts it (SIGABRT and a
+core dump). So neither the SIGTERM nor the SIGKILL after the grace window reaches the proxy: flatpak hands it one end of
+a pipe whose other end the game's `bwrap` holds (`--sync-fd`, `flatpak_bwrap_add_sync_fd` in `common/flatpak-bwrap.c`),
+and it exits once that closes (`--fd`, xdg-dbus-proxy's manual), which is when the game's sandbox ends. It is known by
+its name rather than by signalling only what runs inside the game's own `bwrap`: Tender would have to tell which `bwrap`
+is the game's, and an AppImage or a native program has none.
 
-The **matching rule**: the expected launch target comes from `RelaunchOptionsResolver.launch_path_for_rom` — the same
-derivation the shortcut's `launch_options` are baked from, so the comparison runs against that derivation rather than a
-second opinion of it. (It re-resolves from the current `rom_installs` row and disc pick, so a disc switch or reinstall
-since the launch yields a path that matches nothing; the failure direction is a refusal, never a wrong instance.) An
-instance matches when that exact absolute path is one of its argv tokens; failing that, when one of its tokens has the
-same **path tail** — `<parent>/<file>`, e.g. `snes/Aladdin.zip`.
-
-The tail, not the bare filename, because only the mount ROOT can differ between the host path and the sandboxed command
-line, and it is not yet verified on device whether they differ at all. Comparing the tail survives a re-rooting while
-still telling `roms/snes/Aladdin.zip` from `roms/genesis/Aladdin.zip` — one game, two platform directories, one
-filename, ordinary in a multi-platform library and fatal to match on, because in the sandbox regime **every** match is a
-fallback match. Comparison is whole-component equality, never a substring test, so `a.bin` cannot match `aaa.bin`. Two
-refusals guard the fallback since it is the weaker signal: the exact pass always wins outright, and a tail that matches
-**more than one** instance refuses rather than picking by scan order. Which discriminator matched (`path` vs
-`path-tail`) is logged at INFO precisely so an on-device run settles the open question; a log that only ever says
-`path-tail` means the sandbox path differs.
-
-The pure decision lives in `domain/game_instance.py` (`match_instance_for_launch_path`), so the "which tree" question is
-testable without a process table. **No attributable instance means signal nothing** — whether nothing matched or too
-much did, killing the wrong emulator mid-save is worse than refusing — reported as the distinct `game_not_running`
-failure below.
+**No tree means nothing to stop.** A ROM bound to no shortcut, or a shortcut with no `reaper` running, answers
+`not_running` and signals nothing — whatever else is running, since another game's tree is never this one's.
 
 **The ladder never re-sends the polite signal.** It is strictly _one SIGTERM per process → a bounded grace window
 (polled, 6 s) → SIGKILL for whatever is left_. A "retry SIGTERM a few times" loop looks like robustness and is in fact
@@ -2465,26 +2960,25 @@ again. A second concurrent call would rediscover the same still-alive pids and s
 loser is refused with `{success: false, reason: "already_stopping", message}`. It is a plain flag rather than an
 `asyncio.Lock` deliberately: a lock _queues_ the second caller and fires the repeat a few seconds late instead of never,
 whereas the needed semantic is refuse. (This mirrors the compare-and-swap shape of `LibrarySyncStateBox.try_begin_run`.)
-The claim stays **global** rather than per-ROM even though the ladder now targets one instance: two per-ROM ladders
-whose matches landed on the same tree — not excluded, since the path-tail fallback is a weaker signal than an exact hit
-— would fire exactly the repeat the claim exists to prevent. Global costs at most the grace window of a stop the user is
-already watching, and the poll returns as soon as the tree is gone, so the usual cost is one 0.25 s interval rather than
-the full 6 s; that is the cheaper side of the trade. The frontend adds its own in-flight flag on top — the Stop Game
-menu item is disabled and reads "Stopping…" while the call is outstanding — but that is a convenience, not the
-guarantee: a remount, a second game-detail page, or the retry the error toast invites all bypass component state, so the
-backend claim is the load-bearing half.
+The claim is **global** rather than per-ROM: a shortcut's binding moves between the versions of a game
+([ADR-0021](../adr/0021-sibling-group-one-shortcut-binding-active-version.md)), so a second ROM id can name the same
+tree while a ladder runs over it, and two per-ROM ladders would fire exactly the repeat the claim exists to prevent.
+Global costs at most the grace window of a stop the user is already watching, and the poll returns as soon as the tree
+is gone, so the usual cost is one 0.25 s interval rather than the full 6 s; that is the cheaper side of the trade. The
+frontend adds its own in-flight flag on top — the Stop Game menu item is disabled and reads "Stopping…" while the call
+is outstanding ([qam-panel.md](qam-panel.md#waiting) has what the throbber does meanwhile) — but that is a convenience,
+not the guarantee: a remount, a second game-detail page, or the retry the error toast invites all bypass component
+state, so the backend claim is the load-bearing half.
 
 Layering follows the usual split: `GameProcessControl` (`services/protocols/infra.py`) is the semantic seam — POSIX
-signal numbers and `/proc` never reach `services/` — `adapters/game_process.py` implements it, `RomLaunchPathReader`
-(`services/protocols/cross_service.py`) is the launch-target seam the match reads through, and `GameProcessService` owns
-the policy with an injected `Sleeper` for the grace window.
+signal numbers and `/proc` never reach `services/` — `adapters/steam_process_tree.py` implements it, and
+`GameProcessService` owns the policy with an injected `Sleeper` for the grace window.
 
-The endpoint answers `{success: true, stopped, force_killed}`, or a canonical failure: `not_running` when nothing of
-RetroDECK's is alive, `game_not_running` when it is but no instance could be attributed to this ROM (nothing was
-signalled), `already_stopping` when a ladder is in flight. The frontend treats `not_running` exactly like its own
-stale-overlay self-heal: clear the overlay (and reset a `launching` state stuck underneath it) rather than surface an
-error. `game_not_running` is deliberately **not** treated that way — the game may well still be running, only
-unidentified — so the overlay stays up, Resume stays reachable, and the backend's message is toasted.
+The endpoint answers `{success: true, stopped, force_killed}`, or a canonical failure: `not_running` when nothing runs
+under the ROM's shortcut, `already_stopping` when a ladder is in flight. The frontend treats `not_running` exactly like
+its own stale-overlay self-heal: clear the overlay (and reset a `launching` state stuck underneath it) and show Play
+again rather than surface an error. Any other failure leaves the overlay up, Resume reachable, and toasts the backend's
+message.
 
 ### App ID to ROM ID mapping
 
@@ -2496,8 +2990,8 @@ SQLite table, via `get_app_id_rom_id_map`). This map is refreshed:
 - When a library sync run ends — on every `sync_progress` frame that stops the run with a terminal stage, so a run that
   completed, was cancelled or paused, or stopped with an error alike — and when a version switch has committed, since
   each can move a shortcut's binding onto another `romId` in the running session — without it, Steam's own Play on a
-  shortcut whose binding moved would be gated, and its launch command re-confirmed, for the version it is no longer
-  bound to. A unit acknowledged only after its run ended is left to the refresh before the next start
+  shortcut whose binding moved would be gated, and its start prepared, for the version it is no longer bound to. A unit
+  acknowledged only after its run ended is left to the refresh before the next start
 
 The refresh before a start waits at most 5 s (`LOCAL_CALL_LIMIT_MS`), because the start and stop notifications are
 handled one after another and a refresh without an answer would hold them all (see [Post-exit sync](#post-exit-sync)).

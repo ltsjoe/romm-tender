@@ -7,6 +7,7 @@ import {
   scanShortcutOwnership,
   removeShortcutConfirmedOutcome,
   setLaunchOptionsConfirmed,
+  shortcutsGoneFromSteam,
 } from "./steamShortcuts";
 import type { ShortcutFileReading } from "./shortcutFile";
 import type { SyncAddItem } from "../types";
@@ -811,13 +812,12 @@ describe("getExistingRomMShortcuts", () => {
 describe("addShortcut — overview-readiness poll + empty-launch-options skip", () => {
   const EXE = "/home/deck/.local/bin/tender-rom-launcher";
 
-  function item(launchOptions: string): SyncAddItem {
+  function item(): SyncAddItem {
     return {
       rom_id: 1,
       name: "Test ROM",
       exe: EXE,
       start_dir: "/home/deck",
-      launch_options: launchOptions,
       platform_name: "PSX",
     };
   }
@@ -846,7 +846,7 @@ describe("addShortcut — overview-readiness poll + empty-launch-options skip", 
       },
     });
 
-    const promise = addShortcut(item(""));
+    const promise = addShortcut(item());
     // Advance one poll interval so the second (truthy) overview check runs.
     await vi.advanceTimersByTimeAsync(100);
     const appId = await promise;
@@ -874,7 +874,7 @@ describe("addShortcut — overview-readiness poll + empty-launch-options skip", 
       },
     });
 
-    const promise = addShortcut(item(""));
+    const promise = addShortcut(item());
     // Exhaust the 1000ms readiness budget.
     await vi.advanceTimersByTimeAsync(1000);
     const appId = await promise;
@@ -885,7 +885,7 @@ describe("addShortcut — overview-readiness poll + empty-launch-options skip", 
     expect(logInfoSpy).toHaveBeenCalledWith(expect.stringContaining("not ready"));
   });
 
-  it("skips SetAppLaunchOptions and the confirm poll for an empty launch_options (uninstalled ROM)", async () => {
+  it("writes the new shortcut's appId as its launch options, without the confirm poll", async () => {
     const setLaunchOptions = vi.fn();
     const registerForAppDetails = vi.fn(() => ({ unregister: vi.fn() }));
     // Overview ready immediately, so no timers are involved.
@@ -901,41 +901,96 @@ describe("addShortcut — overview-readiness poll + empty-launch-options skip", 
       },
     });
 
-    const appId = await addShortcut(item(""));
+    const appId = await addShortcut(item());
 
     expect(appId).toBe(9);
-    // Nothing to write or confirm for an empty command — both are skipped, so
-    // the fat-AppDetails-cache hit of the confirm poll is avoided.
-    expect(setLaunchOptions).not.toHaveBeenCalled();
+    // Every shortcut carries its own appId (#2221 D10); the confirm poll's
+    // fat-AppDetails-cache hit is left to the reconcile after the sync.
+    expect(setLaunchOptions).toHaveBeenCalledWith(9, "9");
     expect(registerForAppDetails).not.toHaveBeenCalled();
   });
+});
 
-  it("takes the confirmed-write path for a non-empty launch_options (installed ROM)", async () => {
-    const cmd = 'flatpak run net.retrodeck.retrodeck "/games/x.bin"';
-    const setLaunchOptions = vi.fn();
-    // RegisterForAppDetails reports the written value back → the confirm matches.
-    const registerForAppDetails = vi.fn((_appId: number, cb: (d: SteamAppDetails | undefined) => void) => {
-      queueMicrotask(() => cb({ strLaunchOptions: cmd }));
-      return { unregister: vi.fn() };
+describe("shortcutsGoneFromSteam (#2653)", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it("waits for the removed shortcuts to leave the store and answers every asked appId it no longer holds", async () => {
+    vi.useFakeTimers();
+    const apps = new Map<number, object>([
+      [1, {}],
+      [2, {}],
+      [3, {}],
+    ]);
+    vi.stubGlobal("collectionStore", { deckDesktopApps: { apps } });
+
+    const answer = shortcutsGoneFromSteam([1, 2, 3, 4], [1, 2]);
+    await vi.advanceTimersByTimeAsync(100);
+    apps.delete(1);
+    await vi.advanceTimersByTimeAsync(100);
+    apps.delete(2);
+    await vi.advanceTimersByTimeAsync(100);
+
+    // 4 was never listed, so it is gone too; 3 was not removed and is still there.
+    await expect(answer).resolves.toEqual([1, 2, 4]);
+  });
+
+  it("gives up on a removal Steam did not make once its time is out, and answers without it", async () => {
+    vi.useFakeTimers();
+    const apps = new Map<number, object>([
+      [1, {}],
+      [2, {}],
+    ]);
+    vi.stubGlobal("collectionStore", { deckDesktopApps: { apps } });
+    let settled = false;
+
+    const answer = shortcutsGoneFromSteam([1, 2], [1, 2], 3000).then((gone) => {
+      settled = true;
+      return gone;
     });
-    vi.stubGlobal("appStore", { GetAppOverviewByAppID: vi.fn(() => ({ appid: 55 }) as SteamAppOverview), allApps: [] });
-    vi.stubGlobal("SteamClient", {
-      Apps: {
-        AddShortcut: vi.fn().mockResolvedValue(55),
-        SetShortcutName: vi.fn(),
-        SetShortcutExe: vi.fn(),
-        SetShortcutStartDir: vi.fn(),
-        SetAppLaunchOptions: setLaunchOptions,
-        RegisterForAppDetails: registerForAppDetails,
-      },
-    });
+    apps.delete(1);
+    await vi.advanceTimersByTimeAsync(2900);
+    const settledBeforeTheDeadline = settled;
+    await vi.advanceTimersByTimeAsync(200);
 
-    const appId = await addShortcut(item(cmd));
+    expect(settledBeforeTheDeadline).toBe(false);
+    await expect(answer).resolves.toEqual([1]);
+  });
 
-    expect(appId).toBe(55);
-    // Confirmed-write path unchanged: SetAppLaunchOptions fired AND the read-back
-    // was polled via RegisterForAppDetails.
-    expect(setLaunchOptions).toHaveBeenCalledWith(55, cmd);
-    expect(registerForAppDetails).toHaveBeenCalledWith(55, expect.any(Function));
+  it("does not wait for a shortcut no removal was tried for", async () => {
+    vi.stubGlobal("collectionStore", { deckDesktopApps: { apps: new Map<number, object>([[3, {}]]) } });
+
+    await expect(shortcutsGoneFromSteam([3, 4], [])).resolves.toEqual([4]);
+  });
+
+  it("logs how many of the removed shortcuts Steam stopped listing, and after how long", async () => {
+    vi.useFakeTimers();
+    const logInfoSpy = vi.spyOn(backend, "logInfo").mockImplementation(() => {});
+    const apps = new Map<number, object>([
+      [1, {}],
+      [2, {}],
+      [3, {}],
+    ]);
+    vi.stubGlobal("collectionStore", { deckDesktopApps: { apps } });
+
+    // 4 was never listed and no removal was tried for it: it is not counted.
+    const answer = shortcutsGoneFromSteam([1, 2, 3, 4], [1, 2, 3], 3000);
+    apps.delete(1);
+    apps.delete(2);
+    await vi.advanceTimersByTimeAsync(3100);
+    await answer;
+
+    expect(logInfoSpy).toHaveBeenCalledWith(
+      "shortcutsGoneFromSteam: Steam stopped listing 2 of 3 removed shortcuts after 3.0 s",
+    );
+    logInfoSpy.mockRestore();
+  });
+
+  it("answers none when Steam's shortcut store cannot be read", async () => {
+    vi.stubGlobal("collectionStore", { deckDesktopApps: undefined });
+
+    await expect(shortcutsGoneFromSteam([1, 2], [1, 2])).resolves.toEqual([]);
   });
 });

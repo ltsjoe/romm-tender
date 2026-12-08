@@ -5,13 +5,13 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from adapters.repositories._base import BaseRepository
-from domain.rom_install import RomInstall
+from domain.rom_install import InstallOrigin, RomInstall
 
 if TYPE_CHECKING:
     import sqlite3
     from collections.abc import Iterator
 
-_COLUMNS = "rom_id, file_path, rom_dir, platform_slug, system, installed_at, launchable"
+_COLUMNS = "rom_id, file_path, rom_dir, platform_slug, system, installed_at, fetched_size_bytes, origin, folder"
 
 
 def _row_to_install(row: sqlite3.Row) -> RomInstall:
@@ -22,17 +22,13 @@ def _row_to_install(row: sqlite3.Row) -> RomInstall:
         platform_slug=row["platform_slug"],
         system=row["system"],
         installed_at=row["installed_at"],
-        launchable=bool(row["launchable"]),
+        fetched_size_bytes=row["fetched_size_bytes"],
+        origin=InstallOrigin(row["origin"]),
+        folder=row["folder"],
     )
 
 
 class SqliteRomInstallRepository(BaseRepository):
-    """Install records — present only while a ROM is downloaded; ``rom_dir`` is NULL for single-file ROMs.
-
-    ``launchable`` is a SQLite INTEGER (STRICT tables have no BOOLEAN affinity)
-    round-tripped as a Python bool.
-    """
-
     def get(self, rom_id: int) -> RomInstall | None:
         row = self._conn.execute(
             f"SELECT {_COLUMNS} FROM rom_installs WHERE rom_id = ?",
@@ -42,7 +38,7 @@ class SqliteRomInstallRepository(BaseRepository):
 
     def save(self, install: RomInstall) -> None:
         self._conn.execute(
-            f"INSERT OR REPLACE INTO rom_installs ({_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            f"INSERT OR REPLACE INTO rom_installs ({_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 install.rom_id,
                 install.file_path,
@@ -50,7 +46,9 @@ class SqliteRomInstallRepository(BaseRepository):
                 install.platform_slug,
                 install.system,
                 install.installed_at,
-                int(install.launchable),
+                install.fetched_size_bytes,
+                install.origin.value,
+                install.folder,
             ),
         )
 

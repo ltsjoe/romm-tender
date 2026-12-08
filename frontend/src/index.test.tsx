@@ -1,6 +1,6 @@
 /**
- * Exercises index.tsx's `download_complete` and `migration_relaunch_options`
- * listeners through the backend-event harness. The panel factory registers
+ * Exercises index.tsx's backend-event listeners through the backend-event
+ * harness. The panel factory registers
  * the listeners on the in-memory bus; tests dispatch events via emitHostEvent
  * and assert the launch-options confirm-poll fires for the payload's appId.
  *
@@ -15,7 +15,7 @@ import { readFileSync } from "node:fs";
 
 import "@testing-library/jest-dom/vitest";
 import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, renderHook, screen } from "@testing-library/react";
 import { createElement } from "react";
 import { recheckStranded, toaster, type PanelDefinition } from "./api/host";
 import { emitHostEvent, hostEventListenerCount } from "./test-utils/host-event-bus";
@@ -34,7 +34,7 @@ import {
   getAllPlaytime,
   getAppIdRomIdMap,
   ensureDeviceRegistered,
-  getInstalledRelaunchOptions,
+  getBoundLaunchOptions,
   invalidateCachedGameDetail,
   getMetadataCachePage,
   releasePruneConflictLease,
@@ -43,6 +43,9 @@ import {
 } from "./api/backend";
 import { registerGameDetailPatch } from "./bigpicture/patches/gameDetailPatch";
 import { registerLaunchInterceptor } from "./utils/launchInterceptor";
+import { setDesktopLaunchPrompts } from "./utils/launchPromptRouter";
+import type { LaunchPrompts } from "./utils/launchVerdict";
+import { gamepadLaunchPrompts } from "./shared/launchPrompts";
 import { getSettingsResetState, setSettingsResetState } from "./utils/settingsResetStore";
 import { getQamEntryPositionState, setQamEntryPositionState } from "./utils/qamEntryPositionStore";
 import { getUpdateNoticeState, resetUpdateNoticeStoreForTests } from "./utils/updateNoticeStore";
@@ -89,6 +92,18 @@ const everythingResolved = (): StartupReport => ({
   checked: 33,
 });
 let startupAnswer: StartupReport = everythingResolved();
+// The Steam-internals check as the factory reaches it, so a test can make it
+// fail; every other test runs the real one.
+let checkInternals: (typeof import("./boot/steamInternalsCheck"))["checkSteamInternals"] | null = null;
+vi.mock("./boot/steamInternalsCheck", async () => {
+  const actual = await vi.importActual<typeof import("./boot/steamInternalsCheck")>("./boot/steamInternalsCheck");
+  return {
+    ...actual,
+    checkSteamInternals: (...args: Parameters<typeof actual.checkSteamInternals>) =>
+      (checkInternals ?? actual.checkSteamInternals)(...args),
+  };
+});
+
 vi.mock("./boot/steamModules", async () => {
   const actual = await vi.importActual<typeof import("./boot/steamModules")>("./boot/steamModules");
   return { ...actual, checkSteamModules: () => startupAnswer };
@@ -150,9 +165,12 @@ vi.mock("./utils/collections", () => ({
 // Observe the launch-options confirm-poll.
 const setLaunchOptionsConfirmed = vi.fn().mockResolvedValue(true);
 const removeShortcut = vi.fn();
+// What Steam no longer lists after a sync's removals (#2653); by default every shortcut asked about is gone.
+const shortcutsGoneFromSteam = vi.fn((appIds: number[], _removed: number[]) => Promise.resolve(appIds));
 vi.mock("./utils/steamShortcuts", () => ({
   removeShortcut: (...args: unknown[]) => removeShortcut(...args),
   setLaunchOptionsConfirmed: (...args: unknown[]) => setLaunchOptionsConfirmed(...args),
+  shortcutsGoneFromSteam: (appIds: number[], removed: number[]) => shortcutsGoneFromSteam(appIds, removed),
 }));
 
 // Steam's globals the update announcement waits on are not stubbed here, so
@@ -162,15 +180,27 @@ vi.mock("./utils/steamReadyForToasts", async () => {
   return { ...actual, waitUntilSteamCanShowToasts: vi.fn().mockResolvedValue({ inTime: true, unmet: [] }) };
 });
 
+// The carry-over a converged removal runs first (#2645), observed here and tested beside its module.
+const carryOverShortcutState = vi.fn().mockResolvedValue(undefined);
+vi.mock("./utils/shortcutCarryOver", async () => {
+  const actual = await vi.importActual<typeof import("./utils/shortcutCarryOver")>("./utils/shortcutCarryOver");
+  return { ...actual, carryOverShortcutState: (...args: unknown[]) => carryOverShortcutState(...args) };
+});
+
 // Observe the surfaced error message (post-catch side effect).
 const logError = vi.fn();
+// Observe the warnings the start-up checks write to the backend log.
+const logWarn = vi.fn();
+const reportSyncRemovals = vi.fn().mockResolvedValue({ success: true, message: "" });
 vi.mock("./api/backend", async () => {
   const actual = await vi.importActual<typeof import("./api/backend")>("./api/backend");
   return {
     ...actual,
     invalidateCachedGameDetail: vi.fn(),
     logError: (...args: unknown[]) => logError(...args),
+    logWarn: (...args: unknown[]) => logWarn(...args),
     logInfo: vi.fn(),
+    reportSyncRemovals: (...args: unknown[]) => reportSyncRemovals(...args),
   };
 });
 
@@ -225,6 +255,11 @@ import {
   setNotificationsUnavailable,
 } from "./utils/notificationsHealth";
 import { registerRomMAppId, unregisterRomMAppId } from "./utils/rommAppIds";
+import {
+  QUICK_ACCESS_MISSING_TOAST,
+  resetStartupMissNoticeForTests,
+  useStartupMissNotice,
+} from "./utils/startupMissNotice";
 import { installQuickAccessEntry } from "./qam/installEntry";
 import { initSessionManager } from "./utils/sessionManager";
 import "./index";
@@ -268,6 +303,11 @@ beforeEach(() => {
   // appStore, so default them to no-ops here.
   vi.stubGlobal("SteamClient", { Apps: {} });
   vi.stubGlobal("appStore", { GetAppOverviewByAppID: () => null, allApps: [] });
+  // Every factory call starts the Steam-internals check, which waits until
+  // Steam's services are initialised; answered at once here, each check asks
+  // and answers inside the test that started it instead of polling for 30 s
+  // into the tests after it.
+  vi.stubGlobal("App", { GetServicesInitialized: () => true });
 });
 
 describe("index.tsx — what the factory does when a Steam search found nothing", () => {
@@ -278,24 +318,31 @@ describe("index.tsx — what the factory does when a Steam search found nothing"
     missingPackageNames: ["Focusable", "PanelSection"],
     checked: 33,
   };
-  // The refusal is logged on purpose, and the suite fails a test that emits an
-  // unexpected `console.error` — so the spy both permits it and makes the line
-  // an assertion rather than noise nobody reads.
-  let consoleError: ReturnType<typeof vi.spyOn>;
-
   beforeEach(() => {
     startupAnswer = failing;
-    consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    logWarn.mockClear();
   });
 
   afterEach(() => {
-    consoleError.mockRestore();
     startupAnswer = everythingResolved();
   });
 
-  it("mounts the fallback page instead of the panel, and names what is missing", () => {
+  it("mounts the fallback page instead of the panel, and names what is missing", async () => {
+    // The page asks for the release check once, when it appears; answered
+    // once, with no newer release, for the reason the test below gives.
+    vi.mocked(getUpdateNotice).mockResolvedValueOnce({
+      available: false,
+      newer: false,
+      latest_version: "1.1.0",
+      current_version: "1.1.0",
+      enabled: true,
+      installed_program: true,
+      toast_owed: false,
+      seen: true,
+    });
     const panel = panelFactory();
     render(createElement("div", null, panel.content));
+    await act(flush);
 
     expect(screen.getByText(/can't start right now/i)).toBeInTheDocument();
     expect(screen.getByText(/Focusable, PanelSection/)).toBeInTheDocument();
@@ -303,7 +350,7 @@ describe("index.tsx — what the factory does when a Steam search found nothing"
 
   it("puts the same names in the log, where a user with no panel can still reach them", () => {
     panelFactory();
-    expect(consoleError).toHaveBeenCalledWith(expect.stringContaining("Missing: Focusable, PanelSection"));
+    expect(logWarn).toHaveBeenCalledWith(expect.stringContaining("Focusable (panel), PanelSection (panel)"));
   });
 
   it("registers nothing at all — not the patches, not the listeners, not the relocation", () => {
@@ -368,15 +415,12 @@ describe("index.tsx — what the factory does when only a decoration was not fou
     missingPackageNames: [],
     checked: 33,
   };
-  let consoleWarn: ReturnType<typeof vi.spyOn>;
-
   beforeEach(() => {
     startupAnswer = cosmeticOnly;
-    consoleWarn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    logWarn.mockClear();
   });
 
   afterEach(() => {
-    consoleWarn.mockRestore();
     startupAnswer = everythingResolved();
   });
 
@@ -391,25 +435,27 @@ describe("index.tsx — what the factory does when only a decoration was not fou
     expect(registerGameDetailPatch).toHaveBeenCalled();
   });
 
-  it("reports it in the log, which is the only place it is reported at all", () => {
+  it("reports it in the backend log, with whose search it was and the repair", () => {
     panelFactory();
-    expect(consoleWarn).toHaveBeenCalledWith(expect.stringContaining("Missing: ControllerGlyph"));
-    expect(consoleWarn).toHaveBeenCalledWith(expect.stringContaining("a newer Tender is the repair"));
+    expect(logWarn).toHaveBeenCalledWith(
+      expect.stringContaining("ControllerGlyph (appearance: controller button icons)"),
+    );
+    expect(logWarn).toHaveBeenCalledWith(expect.stringContaining("a newer Tender is the repair"));
   });
 });
 
 describe("index.tsx — what the factory records about the toasts", () => {
-  // The notice on Main is rendered off a module store rather than a probe, so
-  // the factory is the one place the start-up check's answer reaches it. Both
-  // directions, because a flag that was never written reads as "all well" and
-  // the notice would simply never appear.
+  // What the toaster can do is recorded in a module store rather than probed,
+  // so the factory is the one place the start-up check's answer reaches it.
+  // Both directions, because a flag that was never written reads as "all well"
+  // and a toast nobody can see would be raised all the same.
   afterEach(() => {
     startupAnswer = everythingResolved();
     resetNotificationsHealthForTests();
   });
 
-  it("records that the notice is owed when a lookup a toast is raised through missed", () => {
-    const consoleWarn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  it("records that no toast can be raised when a lookup a toast is raised through missed, and logs it", () => {
+    logWarn.mockClear();
     startupAnswer = {
       everySearchAnswered: false,
       panelMayMount: true,
@@ -419,14 +465,207 @@ describe("index.tsx — what the factory records about the toasts", () => {
     };
     panelFactory();
     expect(notificationsUnavailable()).toBe(true);
-    expect(consoleWarn).toHaveBeenCalledWith(expect.stringContaining("Tender's notifications are off"));
-    consoleWarn.mockRestore();
+    expect(logWarn).toHaveBeenCalledWith(expect.stringContaining("Tender's notifications are off"));
   });
 
-  it("records nothing owed when every search answered", () => {
+  it("records that toasts can be raised when every search answered", () => {
     setNotificationsUnavailable(true);
     panelFactory();
     expect(notificationsUnavailable()).toBe(false);
+  });
+});
+
+describe("index.tsx — what the factory writes to the backend log and the notice on a miss", () => {
+  // One warning per check that missed, naming the check and every missing name
+  // with its cost (#2455 D1), whether the panel mounted over the miss or not
+  // (D2); and the losses on Main's notice for a miss the panel survives (D3).
+  const noticeMessage = (): string | undefined => {
+    const { result, unmount } = renderHook(() => useStartupMissNotice());
+    const message = result.current?.message;
+    unmount();
+    return message;
+  };
+  const linesOf = (check: string): string[] =>
+    logWarn.mock.calls.map(([line]) => String(line)).filter((line) => line.startsWith(`start-up check "${check}"`));
+
+  beforeEach(() => {
+    logWarn.mockClear();
+    resetStartupMissNoticeForTests();
+  });
+
+  afterEach(() => {
+    startupAnswer = everythingResolved();
+    resetStartupMissNoticeForTests();
+  });
+
+  it("writes one warning naming the check and every name a survived miss missed, and puts its losses on Main", () => {
+    startupAnswer = {
+      everySearchAnswered: false,
+      panelMayMount: true,
+      missing: ["ControllerGlyph", "playSectionClasses"],
+      missingPackageNames: ["playSectionClasses"],
+      checked: 33,
+    };
+    panelFactory();
+    const lines = linesOf("Steam's module registry");
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain(
+      'start-up check "Steam\'s module registry": missed — ControllerGlyph (appearance: controller button icons), ' +
+        "playSectionClasses (diagnostic). 2 of 33 searches into Steam's interface found nothing.",
+    );
+    expect(lines[0]!.split("2 of 33")).toHaveLength(2);
+    expect(noticeMessage()).toContain("Not working: controller button icons.");
+  });
+
+  it("writes the same warning where the fallback page stands in the panel's place, and nothing on Main", () => {
+    startupAnswer = {
+      everySearchAnswered: false,
+      panelMayMount: false,
+      missing: ["Focusable", "ToastRenderer"],
+      missingPackageNames: ["Focusable"],
+      checked: 33,
+    };
+    panelFactory();
+    expect(linesOf("Steam's module registry")).toEqual([
+      expect.stringContaining("2 of 33 missed — Focusable (panel), ToastRenderer (feature: Tender's notifications)."),
+    ]);
+    expect(noticeMessage()).toBeUndefined();
+  });
+
+  it("asks after the Steam internals once Steam is ready, logs what is missing with what it costs, and mounts the panel", async () => {
+    vi.stubGlobal("SteamClient", { Apps: { AddShortcut: 42 } });
+    const panel = panelFactory();
+    render(createElement("div", null, panel.content));
+
+    await vi.waitFor(() => expect(linesOf("Steam internals")).toHaveLength(1));
+    const [line] = linesOf("Steam internals");
+    expect(line).toContain("SteamClient.Apps.AddShortcut (feature: changes to Steam shortcuts; not a function)");
+    expect(line).toContain("SteamClient.Apps.RunGame (feature: starting a game; absent)");
+    expect(line).not.toContain("not reported its services initialised");
+    expect(noticeMessage()).toContain("changes to Steam shortcuts");
+    expect(screen.queryByText(/can't start right now/i)).not.toBeInTheDocument();
+  });
+
+  it("asks after the Steam internals under the fallback page too, for the log alone", async () => {
+    startupAnswer = {
+      everySearchAnswered: false,
+      panelMayMount: false,
+      missing: ["Focusable"],
+      missingPackageNames: ["Focusable"],
+      checked: 33,
+    };
+    panelFactory();
+    await vi.waitFor(() => expect(linesOf("Steam internals")).toHaveLength(1));
+    expect(linesOf("Steam internals")[0]).toContain("SteamClient.Apps.RunGame (feature: starting a game; absent)");
+    expect(noticeMessage()).toBeUndefined();
+  });
+
+  it("logs a miss an alternative stands in for, and raises no notice for it", async () => {
+    checkInternals = () => ({
+      missed: [
+        {
+          name: "App.WaitForServicesInitialized",
+          absenceCost: "feature",
+          features: ["notifications"],
+          why: "absent; its alternative App.GetServicesInitialized is there",
+          noticed: false,
+        },
+      ],
+      asked: 1,
+    });
+    try {
+      panelFactory();
+      await vi.waitFor(() => expect(linesOf("Steam internals")).toHaveLength(1));
+      expect(linesOf("Steam internals")[0]).toContain(
+        "App.WaitForServicesInitialized (feature: Tender's notifications;",
+      );
+      expect(noticeMessage()).toBeUndefined();
+    } finally {
+      checkInternals = null;
+    }
+  });
+
+  it("logs a Steam-internals check that failed rather than dropping it", async () => {
+    logError.mockClear();
+    checkInternals = () => {
+      throw new Error("boom");
+    };
+    try {
+      panelFactory();
+      await vi.waitFor(() =>
+        expect(logError).toHaveBeenCalledWith('start-up check "Steam internals" could not be asked: Error: boom'),
+      );
+    } finally {
+      checkInternals = null;
+    }
+  });
+});
+
+describe("index.tsx — the Steam internals asked once the wait for Steam ran out", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    resetStartupMissNoticeForTests();
+  });
+
+  it("asks anyway once the deadline has passed, and says in the line that Steam was not ready", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("App", undefined);
+    logWarn.mockClear();
+    panelFactory();
+    await vi.advanceTimersByTimeAsync(31_000);
+    const lines = logWarn.mock.calls.map(([line]) => String(line));
+    expect(lines).toContainEqual(
+      expect.stringMatching(
+        /^start-up check "Steam internals": .* Steam had not reported its services initialised after 30 s, so the Steam internals were asked anyway\.$/,
+      ),
+    );
+  });
+});
+
+describe("index.tsx — the toast for a Quick Access entry that could not be added", () => {
+  const missing = (...names: string[]): StartupReport => ({
+    everySearchAnswered: false,
+    panelMayMount: true,
+    missing: names,
+    missingPackageNames: [],
+    checked: 33,
+  });
+  const raised = (): unknown[] =>
+    vi.mocked(toaster.toast).mock.calls.filter(([toast]) => toast.body === QUICK_ACCESS_MISSING_TOAST);
+
+  beforeEach(() => vi.mocked(toaster.toast).mockClear());
+
+  afterEach(() => {
+    startupAnswer = everythingResolved();
+    resetStartupMissNoticeForTests();
+    resetNotificationsHealthForTests();
+  });
+
+  it("raises one toast where the Quick Access search missed, since neither the panel nor its notice can be reached", async () => {
+    startupAnswer = missing("QuickAccessMenuBrowserView");
+    panelFactory();
+    await vi.waitFor(() => expect(raised()).toHaveLength(1));
+    expect(toaster.toast).toHaveBeenCalledWith({ title: "Tender", body: QUICK_ACCESS_MISSING_TOAST });
+  });
+
+  it("raises it under the fallback page too, which the missing entry leaves just as unreachable", async () => {
+    startupAnswer = { ...missing("Focusable", "QuickAccessMenuBrowserView"), panelMayMount: false };
+    panelFactory();
+    await vi.waitFor(() => expect(raised()).toHaveLength(1));
+  });
+
+  it("raises none where what a toast is raised through missed as well, leaving the log to carry it", async () => {
+    startupAnswer = missing("QuickAccessMenuBrowserView", "ToastRenderer");
+    panelFactory();
+    await act(flush);
+    expect(raised()).toHaveLength(0);
+  });
+
+  it("raises none where the Quick Access search answered", async () => {
+    startupAnswer = missing("ControllerGlyph");
+    panelFactory();
+    await act(flush);
+    expect(raised()).toHaveLength(0);
   });
 });
 
@@ -461,6 +700,23 @@ describe("index.tsx — launcher relocation at panel load", () => {
 
     expect(getLauncherState().relocated).toBe(false);
     expect(logError).toHaveBeenCalledWith(expect.stringContaining("shortcut store exploded"));
+  });
+});
+
+describe("index.tsx — which prompts the launch watcher asks through", () => {
+  afterEach(() => setDesktopLaunchPrompts(null));
+
+  it("hands the watcher the gamepad modals in Big Picture and the desktop surface's prompts in the desktop client", () => {
+    vi.mocked(registerLaunchInterceptor).mockClear();
+    panelFactory();
+    const promptsForThisStart = vi.mocked(registerLaunchInterceptor).mock.calls[0]![0];
+    const desktop: LaunchPrompts = { ...gamepadLaunchPrompts };
+    setDesktopLaunchPrompts(() => desktop);
+
+    vi.stubGlobal("SteamUIStore", { MainInstanceUIMode: 4 });
+    expect(promptsForThisStart()).toBe(gamepadLaunchPrompts);
+    vi.stubGlobal("SteamUIStore", { MainInstanceUIMode: 7 });
+    expect(promptsForThisStart()).toBe(desktop);
   });
 });
 
@@ -667,14 +923,13 @@ describe("index.tsx — persistent prune listeners", () => {
   });
 });
 
-describe("index.tsx — download_complete launch-options sync", () => {
+describe("index.tsx — download_complete leaves the shortcut alone", () => {
   beforeEach(() => {
     setLaunchOptionsConfirmed.mockClear();
     setLaunchOptionsConfirmed.mockResolvedValue(true);
-    logError.mockClear();
   });
 
-  it("confirm-sets launch options for the payload appId on download_complete", async () => {
+  it("writes nothing to the shortcut: its launch options are its appId, installed or not", async () => {
     panelFactory();
 
     const event: DownloadCompleteEvent = {
@@ -682,57 +937,13 @@ describe("index.tsx — download_complete launch-options sync", () => {
       rom_name: "Test ROM",
       platform_name: "PSX",
       file_path: "/games/test.bin",
-      app_id: 5000,
-      launch_options: 'flatpak run net.retrodeck.retrodeck "/games/test.bin"',
     };
     act(() => {
       emitHostEvent<DownloadCompleteEvent>("download_complete", event);
     });
     await flush();
 
-    expect(setLaunchOptionsConfirmed).toHaveBeenCalledWith(
-      5000,
-      'flatpak run net.retrodeck.retrodeck "/games/test.bin"',
-    );
-  });
-
-  it("no-ops gracefully when the downloaded rom has no bound appId (null)", async () => {
-    panelFactory();
-
-    act(() => {
-      emitHostEvent<DownloadCompleteEvent>("download_complete", {
-        rom_id: 999,
-        rom_name: "Unsynced",
-        platform_name: "PSX",
-        file_path: "/games/u.bin",
-        app_id: null,
-        launch_options: 'flatpak run net.retrodeck.retrodeck "/games/u.bin"',
-      });
-    });
-    await flush();
-
     expect(setLaunchOptionsConfirmed).not.toHaveBeenCalled();
-  });
-
-  it("surfaces a logError when setLaunchOptionsConfirmed rejects", async () => {
-    setLaunchOptionsConfirmed.mockRejectedValue(new Error("set failed"));
-    panelFactory();
-
-    act(() => {
-      emitHostEvent<DownloadCompleteEvent>("download_complete", {
-        rom_id: 42,
-        rom_name: "Test ROM",
-        platform_name: "PSX",
-        file_path: "/games/test.bin",
-        app_id: 5000,
-        launch_options: 'flatpak run net.retrodeck.retrodeck "/games/test.bin"',
-      });
-    });
-    await flush();
-
-    expect(logError).toHaveBeenCalledWith(
-      expect.stringContaining("download_complete: failed to set launch options for rom 42"),
-    );
   });
 });
 
@@ -819,6 +1030,151 @@ describe("index.tsx — sync_stale listener", () => {
     expect(removeShortcut).toHaveBeenCalledWith(9900);
     expect(removeShortcut).toHaveBeenCalledWith(7700);
     expect(removeShortcut).toHaveBeenCalledTimes(2);
+  });
+
+  it("carries a converged shortcut's state over before it is removed, and reports it after (#2645)", async () => {
+    panelFactory();
+    await flush();
+    removeShortcut.mockClear();
+    carryOverShortcutState.mockClear();
+    reportSyncRemovals.mockClear();
+    const converged = { rom_id: 31, app_id: 6031, kept_rom_id: 30, kept_app_id: 6030 };
+
+    act(() => {
+      emitHostEvent<SyncStaleData>("sync_stale", { remove: [{ rom_id: 99, app_id: 9900 }, converged] });
+    });
+    await vi.waitFor(() =>
+      expect(reportSyncRemovals).toHaveBeenCalledWith([{ rom_id: 99, app_id: 9900 }], [{ rom_id: 31, app_id: 6031 }]),
+    );
+
+    expect(carryOverShortcutState).toHaveBeenCalledTimes(1);
+    expect(carryOverShortcutState).toHaveBeenCalledWith(converged);
+    const [carried] = carryOverShortcutState.mock.invocationCallOrder;
+    const removed = removeShortcut.mock.invocationCallOrder;
+    const [reported] = reportSyncRemovals.mock.invocationCallOrder;
+    expect(removed).toHaveLength(2);
+    expect(Math.max(...removed)).toBeLessThan(reported ?? 0);
+    expect(carried).toBeLessThan(Math.min(...removed));
+  });
+
+  it("carries nothing over for plain stale removals, and reports them as stale ones (#2653)", async () => {
+    panelFactory();
+    await flush();
+    carryOverShortcutState.mockClear();
+    reportSyncRemovals.mockClear();
+    removeShortcut.mockClear();
+
+    act(() => {
+      emitHostEvent<SyncStaleData>("sync_stale", { remove: [{ rom_id: 99, app_id: 9900 }] });
+    });
+    await vi.waitFor(() => expect(removeShortcut).toHaveBeenCalledWith(9900));
+    await flush();
+
+    expect(carryOverShortcutState).not.toHaveBeenCalled();
+    expect(reportSyncRemovals).toHaveBeenCalledWith([{ rom_id: 99, app_id: 9900 }], []);
+  });
+
+  it("reports, when the next sync's plan cuts the removal short, what it removed and nothing it did not (#2653)", async () => {
+    panelFactory();
+    await flush();
+    removeShortcut.mockClear();
+    reportSyncRemovals.mockClear();
+    shortcutsGoneFromSteam.mockClear();
+    // Steam no longer lists exactly the shortcuts a removal was tried for.
+    shortcutsGoneFromSteam.mockImplementationOnce((_appIds, removed) => Promise.resolve(removed));
+    const remove = Array.from({ length: 26 }, (_, i) => ({ rom_id: i + 1, app_id: 4000 + i }));
+
+    vi.useFakeTimers();
+    try {
+      act(() => {
+        emitHostEvent<SyncStaleData>("sync_stale", { remove, prune_lease_token: "cut-stale-lease" });
+      });
+      await act(async () => {
+        for (let i = 0; i < 40; i++) await Promise.resolve();
+      });
+      expect(removeShortcut).toHaveBeenCalledTimes(25);
+      act(() => {
+        emitHostEvent<SyncPlanData>("sync_plan", { run_id: "run-next", units: [], total_units: 1, total_roms: 1 });
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(50);
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+    await vi.waitFor(() => expect(reportSyncRemovals).toHaveBeenCalledTimes(1));
+
+    const first25 = remove.slice(0, 25);
+    expect(removeShortcut).toHaveBeenCalledTimes(25);
+    expect(shortcutsGoneFromSteam).toHaveBeenCalledWith(
+      remove.map((removal) => removal.app_id),
+      first25.map((removal) => removal.app_id),
+    );
+    expect(reportSyncRemovals).toHaveBeenCalledWith(first25, []);
+  });
+
+  it("does not report a removal Steam still lists (#2653)", async () => {
+    panelFactory();
+    await flush();
+    reportSyncRemovals.mockClear();
+    shortcutsGoneFromSteam.mockClear();
+    shortcutsGoneFromSteam.mockImplementationOnce(() => Promise.resolve([7700]));
+
+    act(() => {
+      emitHostEvent<SyncStaleData>("sync_stale", {
+        remove: [
+          { rom_id: 99, app_id: 9900 },
+          { rom_id: 77, app_id: 7700 },
+        ],
+      });
+    });
+    await vi.waitFor(() => expect(shortcutsGoneFromSteam).toHaveBeenCalledTimes(1));
+    await flush();
+
+    expect(reportSyncRemovals).toHaveBeenCalledWith([{ rom_id: 77, app_id: 7700 }], []);
+  });
+
+  it("reports what it removed when its lease's renewal is refused mid-removal (#2653)", async () => {
+    panelFactory();
+    await flush();
+    removeShortcut.mockClear();
+    reportSyncRemovals.mockClear();
+    shortcutsGoneFromSteam.mockClear();
+    shortcutsGoneFromSteam.mockImplementationOnce((_appIds, removed) => Promise.resolve(removed));
+    vi.mocked(renewPruneConflictLease).mockResolvedValueOnce({ success: false, message: "stale" });
+    let finishSecond!: () => void;
+    removeShortcut.mockImplementationOnce(() => undefined);
+    removeShortcut.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          finishSecond = resolve;
+        }),
+    );
+    const remove = [
+      { rom_id: 1, app_id: 5000 },
+      { rom_id: 2, app_id: 5001 },
+      { rom_id: 3, app_id: 5002 },
+    ];
+
+    vi.useFakeTimers();
+    try {
+      act(() => {
+        emitHostEvent<SyncStaleData>("sync_stale", { remove, prune_lease_token: "refused-stale-lease" });
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(60_000);
+      });
+      finishSecond();
+      await act(async () => {
+        for (let i = 0; i < 20; i++) await Promise.resolve();
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+    await vi.waitFor(() => expect(reportSyncRemovals).toHaveBeenCalledTimes(1));
+
+    expect(removeShortcut).toHaveBeenCalledTimes(2);
+    expect(reportSyncRemovals).toHaveBeenCalledWith(remove.slice(0, 2), []);
   });
 
   it("ignores an empty remove array", async () => {
@@ -959,70 +1315,6 @@ type SyncCompleteAfterStaleFailure = {
   prune_lease_token?: string;
 };
 
-describe("index.tsx — migration_relaunch_options listener", () => {
-  beforeEach(() => {
-    setLaunchOptionsConfirmed.mockClear();
-    setLaunchOptionsConfirmed.mockResolvedValue(true);
-    logError.mockClear();
-  });
-
-  it("confirm-sets launch options for each migrated item", async () => {
-    panelFactory();
-
-    act(() => {
-      emitHostEvent<{ items: { app_id: number; launch_options: string }[] }>("migration_relaunch_options", {
-        items: [
-          { app_id: 100, launch_options: 'flatpak run net.retrodeck.retrodeck "/new/a.bin"' },
-          { app_id: 200, launch_options: 'flatpak run net.retrodeck.retrodeck "/new/b.bin"' },
-        ],
-      });
-    });
-    await flush();
-
-    expect(setLaunchOptionsConfirmed).toHaveBeenCalledWith(
-      100,
-      'flatpak run net.retrodeck.retrodeck "/new/a.bin"',
-      undefined,
-      expect.any(Function),
-    );
-    expect(setLaunchOptionsConfirmed).toHaveBeenCalledWith(
-      200,
-      'flatpak run net.retrodeck.retrodeck "/new/b.bin"',
-      undefined,
-      expect.any(Function),
-    );
-  });
-
-  it("ignores an empty items array", async () => {
-    panelFactory();
-
-    act(() => {
-      emitHostEvent<{ items: { app_id: number; launch_options: string }[] }>("migration_relaunch_options", {
-        items: [],
-      });
-    });
-    await flush();
-
-    expect(setLaunchOptionsConfirmed).not.toHaveBeenCalled();
-  });
-
-  it("surfaces a logError when setLaunchOptionsConfirmed rejects for an item", async () => {
-    setLaunchOptionsConfirmed.mockRejectedValue(new Error("set failed"));
-    panelFactory();
-
-    act(() => {
-      emitHostEvent<{ items: { app_id: number; launch_options: string }[] }>("migration_relaunch_options", {
-        items: [{ app_id: 100, launch_options: 'flatpak run net.retrodeck.retrodeck "/new/a.bin"' }],
-      });
-    });
-    await flush();
-
-    expect(logError).toHaveBeenCalledWith(
-      expect.stringContaining("migration_relaunch_options: failed to set launch options for appId 100"),
-    );
-  });
-});
-
 describe("index.tsx — startup launch-options reconcile (#1043)", () => {
   const relaunchOptions = (items: { app_id: number; launch_options: string }[]) => ({
     success: true as const,
@@ -1039,11 +1331,11 @@ describe("index.tsx — startup launch-options reconcile (#1043)", () => {
     vi.mocked(getAppIdRomIdMap).mockResolvedValue({});
     // Settle the sibling reset-notice detach so its .catch doesn't muddy logError.
     vi.mocked(getSettingsResetNotice).mockResolvedValue({ pending: false, backed_up_to: null });
-    vi.mocked(getInstalledRelaunchOptions).mockReset();
+    vi.mocked(getBoundLaunchOptions).mockReset();
   });
 
   it("confirm-sets launch options for each reconciled item after init", async () => {
-    vi.mocked(getInstalledRelaunchOptions).mockResolvedValue(
+    vi.mocked(getBoundLaunchOptions).mockResolvedValue(
       relaunchOptions([
         { app_id: 100, launch_options: 'flatpak run net.retrodeck.retrodeck "/roms/a.bin"' },
         { app_id: 200, launch_options: 'flatpak run net.retrodeck.retrodeck "/roms/b.bin"' },
@@ -1068,17 +1360,17 @@ describe("index.tsx — startup launch-options reconcile (#1043)", () => {
   });
 
   it("never confirm-sets when there is nothing installed to reconcile", async () => {
-    vi.mocked(getInstalledRelaunchOptions).mockResolvedValue(relaunchOptions([]));
+    vi.mocked(getBoundLaunchOptions).mockResolvedValue(relaunchOptions([]));
     panelFactory();
     await flush();
 
-    expect(getInstalledRelaunchOptions).toHaveBeenCalled();
+    expect(getBoundLaunchOptions).toHaveBeenCalled();
     expect(setLaunchOptionsConfirmed).not.toHaveBeenCalled();
   });
 
   it("surfaces a startup_reconcile-prefixed logError when a confirm returns false", async () => {
     setLaunchOptionsConfirmed.mockResolvedValue(false);
-    vi.mocked(getInstalledRelaunchOptions).mockResolvedValue(
+    vi.mocked(getBoundLaunchOptions).mockResolvedValue(
       relaunchOptions([{ app_id: 100, launch_options: 'flatpak run net.retrodeck.retrodeck "/roms/a.bin"' }]),
     );
     panelFactory();
@@ -1094,7 +1386,7 @@ describe("index.tsx — startup launch-options reconcile (#1043)", () => {
   });
 
   it("surfaces a startup_reconcile-prefixed logError when the pull endpoint rejects", async () => {
-    vi.mocked(getInstalledRelaunchOptions).mockRejectedValue(new Error("pull failed"));
+    vi.mocked(getBoundLaunchOptions).mockRejectedValue(new Error("pull failed"));
     panelFactory();
     await flush();
 
@@ -1129,16 +1421,16 @@ describe("index.tsx — sync_complete launch-options reconcile (#1151)", () => {
     vi.mocked(getSettingsResetNotice).mockResolvedValue({ pending: false, backed_up_to: null });
     // The startup reconcile fires on factory init; default it to an empty set
     // so each test isolates the sync_complete-triggered reconcile below.
-    vi.mocked(getInstalledRelaunchOptions).mockReset();
-    vi.mocked(getInstalledRelaunchOptions).mockResolvedValue(relaunchOptions([]));
+    vi.mocked(getBoundLaunchOptions).mockReset();
+    vi.mocked(getBoundLaunchOptions).mockResolvedValue(relaunchOptions([]));
   });
 
   it("re-confirms launch options for every installed+bound ROM after a sync", async () => {
     panelFactory();
     await flush(); // settle the startup reconcile (empty set)
     setLaunchOptionsConfirmed.mockClear();
-    vi.mocked(getInstalledRelaunchOptions).mockClear();
-    vi.mocked(getInstalledRelaunchOptions).mockResolvedValue(
+    vi.mocked(getBoundLaunchOptions).mockClear();
+    vi.mocked(getBoundLaunchOptions).mockResolvedValue(
       relaunchOptions([{ app_id: 100, launch_options: 'flatpak run net.retrodeck.retrodeck "/roms/a.bin"' }]),
     );
 
@@ -1151,7 +1443,7 @@ describe("index.tsx — sync_complete launch-options reconcile (#1151)", () => {
     });
     await flush();
 
-    expect(getInstalledRelaunchOptions).toHaveBeenCalled();
+    expect(getBoundLaunchOptions).toHaveBeenCalled();
     expect(setLaunchOptionsConfirmed).toHaveBeenCalledWith(
       100,
       'flatpak run net.retrodeck.retrodeck "/roms/a.bin"',
@@ -1165,8 +1457,8 @@ describe("index.tsx — sync_complete launch-options reconcile (#1151)", () => {
     panelFactory();
     await flush();
     setLaunchOptionsConfirmed.mockClear();
-    vi.mocked(getInstalledRelaunchOptions).mockClear();
-    vi.mocked(getInstalledRelaunchOptions).mockResolvedValue(
+    vi.mocked(getBoundLaunchOptions).mockClear();
+    vi.mocked(getBoundLaunchOptions).mockResolvedValue(
       relaunchOptions([{ app_id: 200, launch_options: 'flatpak run net.retrodeck.retrodeck "/roms/b.bin"' }]),
     );
 
@@ -1192,8 +1484,8 @@ describe("index.tsx — sync_complete launch-options reconcile (#1151)", () => {
     await flush();
     setLaunchOptionsConfirmed.mockClear();
     logError.mockClear();
-    vi.mocked(getInstalledRelaunchOptions).mockReset();
-    vi.mocked(getInstalledRelaunchOptions).mockRejectedValue(new Error("pull failed"));
+    vi.mocked(getBoundLaunchOptions).mockReset();
+    vi.mocked(getBoundLaunchOptions).mockRejectedValue(new Error("pull failed"));
 
     act(() => {
       emitHostEvent<SyncCompletePayload>("sync_complete", {
@@ -1236,6 +1528,61 @@ describe("index.tsx — sync_complete launch-options reconcile (#1151)", () => {
 
     finishCollections?.();
     await vi.waitFor(() => expect(releasePruneConflictLease).toHaveBeenCalledWith("sync-complete-lease"));
+  });
+
+  it("reads the bound rows for the after-sync passes only once the removal has reported, and files collections at once (#2653 D3)", async () => {
+    panelFactory();
+    await flush();
+    vi.mocked(getBoundLaunchOptions).mockClear();
+    vi.mocked(getAllPlaytime).mockClear();
+    vi.mocked(getAppIdRomIdMap).mockClear();
+    createOrUpdateCollections.mockClear();
+    let finishReport!: () => void;
+    reportSyncRemovals.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finishReport = () => resolve({ success: true, message: "", unbound_count: 1 });
+        }),
+    );
+
+    act(() => {
+      emitHostEvent<SyncStaleData>("sync_stale", { remove: [{ rom_id: 99, app_id: 9900 }] });
+      emitHostEvent<SyncCompletePayload>("sync_complete", { platform_app_ids: { SNES: [100] }, total_games: 1 });
+    });
+    await vi.waitFor(() => expect(reportSyncRemovals).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() =>
+      expect(createOrUpdateCollections).toHaveBeenCalledWith({ SNES: [100] }, undefined, expect.any(AbortSignal)),
+    );
+    await flush();
+    const readBeforeTheReport = [getBoundLaunchOptions, getAllPlaytime, getAppIdRomIdMap].map(
+      (read) => vi.mocked(read).mock.calls.length,
+    );
+
+    finishReport();
+    await vi.waitFor(() => expect(getBoundLaunchOptions).toHaveBeenCalled());
+    await vi.waitFor(() => expect(getAllPlaytime).toHaveBeenCalled());
+
+    expect(readBeforeTheReport).toEqual([0, 0, 0]);
+    expect(getAppIdRomIdMap).toHaveBeenCalled();
+  });
+
+  it("runs the after-sync passes when the removal's report fails (#2653 D3)", async () => {
+    panelFactory();
+    await flush();
+    vi.mocked(getBoundLaunchOptions).mockClear();
+    vi.mocked(getAllPlaytime).mockClear();
+    reportSyncRemovals.mockRejectedValueOnce(new Error("report lost"));
+
+    act(() => {
+      emitHostEvent<SyncStaleData>("sync_stale", { remove: [{ rom_id: 99, app_id: 9900 }] });
+      emitHostEvent<SyncCompletePayload>("sync_complete", { platform_app_ids: {}, total_games: 0 });
+    });
+
+    await vi.waitFor(() =>
+      expect(logError).toHaveBeenCalledWith(expect.stringContaining("stale shortcut removal failed")),
+    );
+    await vi.waitFor(() => expect(getBoundLaunchOptions).toHaveBeenCalled());
+    await vi.waitFor(() => expect(getAllPlaytime).toHaveBeenCalled());
   });
 
   it("holds the sync event lease until the paced sync_stale tail settles", async () => {
@@ -1303,8 +1650,8 @@ describe("index.tsx — sync_complete registers RomM appIds (#1205)", () => {
     vi.mocked(getAllPlaytime).mockResolvedValue({ playtime: {} });
     vi.mocked(getAppIdRomIdMap).mockResolvedValue({});
     vi.mocked(getSettingsResetNotice).mockResolvedValue({ pending: false, backed_up_to: null });
-    vi.mocked(getInstalledRelaunchOptions).mockReset();
-    vi.mocked(getInstalledRelaunchOptions).mockResolvedValue({
+    vi.mocked(getBoundLaunchOptions).mockReset();
+    vi.mocked(getBoundLaunchOptions).mockResolvedValue({
       success: true,
       items: [],
       prune_lease_token: null,
@@ -1845,9 +2192,9 @@ describe("index.tsx — sync_complete stale-collection cleanup (#1040)", () => {
     const { snes, faves } = seedCollections();
     panelFactory();
 
-    // The live collection is "[Faves]"; the active map keys it as "faves" (the
-    // reporter's folded-first-seen casing). Case-insensitive identity → it is
-    // ACTIVE and must survive. SNES has no active platform → still stale.
+    // The live collection is "[Faves]"; the active map keys it as "faves", a
+    // case variant of it. Case-insensitive identity → it is ACTIVE and must
+    // survive. SNES has no active platform → still stale.
     emitSyncComplete({
       platform_app_ids: { "Nintendo 64": [1] },
       romm_collection_app_ids: { faves: [1] },
@@ -3209,5 +3556,43 @@ describe("index.tsx — the panel appearing places no focus", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe("index.tsx — the Quick Access entry's installation", () => {
+  // The bundle's last act, run again in a module registry of its own so the
+  // installer can answer otherwise than the one this file was loaded with.
+  async function loadWith(patched: boolean, moduleFound: boolean): Promise<void> {
+    vi.resetModules();
+    vi.doMock("./qam/installEntry", () => ({ installQuickAccessEntry: vi.fn(() => ({ patched })) }));
+    vi.doMock("./utils/deckyUiInternals", async () => ({
+      ...(await vi.importActual<typeof import("./utils/deckyUiInternals")>("./utils/deckyUiInternals")),
+      QuickAccessMenuBrowserView: moduleFound ? {} : undefined,
+    }));
+    try {
+      await import("./index");
+    } finally {
+      vi.doUnmock("./qam/installEntry");
+      vi.doUnmock("./utils/deckyUiInternals");
+    }
+  }
+  const installLines = (): unknown[] =>
+    logWarn.mock.calls.filter(([line]) => String(line).startsWith("Steam's Quick Access module was found"));
+
+  beforeEach(() => logWarn.mockClear());
+
+  it("logs a module the start-up check found that holds no renderer to patch", async () => {
+    await loadWith(false, true);
+    expect(installLines()).toHaveLength(1);
+  });
+
+  it("logs nothing where a renderer was patched", async () => {
+    await loadWith(true, true);
+    expect(installLines()).toHaveLength(0);
+  });
+
+  it("leaves a module that is missing to the start-up check's warning", async () => {
+    await loadWith(false, false);
+    expect(installLines()).toHaveLength(0);
   });
 });

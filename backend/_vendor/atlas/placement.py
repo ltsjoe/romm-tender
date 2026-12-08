@@ -71,7 +71,28 @@ from .find_rules import (
     SHELL_CONSTRUCTS,
 )
 from .machine import CORE_UNANSWERED_STATUSES
+from .launch_codes import (
+    CAVEAT_ENTRY_DIRECTORY_UNREAD,
+    CAVEAT_FRONTEND_NAME_UNSCANNED,
+    DIRECTORY_UNREAD_REASONS,
+    SCANNED_KINDS,
+    UNSCANNED_REASONS,
+)
+from .opens_codes import OPENS_EFFECTS, OPENS_FAILURE_CODES
+from .portability_codes import (
+    BUILD_UNCONFIRMED_REASONS,
+    CAVEAT_ENTRY_LABEL_UNKNOWN,
+    CAVEAT_SAVE_ANSWER_UNRESOLVED,
+    CAVEAT_SAVE_FORMAT_BUILD_UNCONFIRMED,
+    CAVEAT_SAVE_FORMAT_UNRECORDED,
+    CAVEAT_SAVE_PART_UNESTABLISHED,
+    CARTRIDGE_STATEMENTS,
+    PART_UNESTABLISHED_REASONS,
+    PORTABILITY_SIDES,
+)
 from .retroarch_cfg import CFG_LAYER_KINDS, CFG_LAYER_OVERRIDE_KINDS, RetroArchCfg
+from .save_formats import CARTRIDGE_KINDS, SAVE_LENGTH_RULES, SAVE_REGIONS
+from .standalone_saves import REDIRECT_VIAS, SaveRedirect
 from .system_firmware import CAVEAT_SYSTEM_FIRMWARE_WORLD_KNOWLEDGE, STATED_EVIDENCE_WORDS
 from .yaml_scalars import REFUSAL_CODES
 
@@ -317,7 +338,9 @@ GRANULARITY_NONE = "none"
 # a console's settings file over the other device's. Absence is what misled it,
 # so the answer says *there is nothing to say about this file* in a word a
 # caller has to branch on. A card may never declare it (the card loader refuses
-# the spelling): it is the resolver's word for what no declaration named.
+# the spelling): it is the resolver's word for what no declaration named, and
+# for a file two declarations name with different roles
+# (``file-set-claims-merged``), where picking one would be the guess.
 #
 # :data:`ROLE_HIGH_SCORE` is the arcade family's, and it is a separate value
 # rather than a battery because the *merge* differs, which is the one thing a
@@ -449,13 +472,16 @@ CAVEAT_FILE_SET_SPANS_ROOTS = "file-set-spans-roots"
 # would be the failure this project exists to avoid. `data` carries `dir` and a
 # `citation` for the reading behind it.
 CAVEAT_FILE_NAMES_UNESTABLISHED = "file-names-unestablished"
-# The title directories an emulator's NAND holds, each spelled the way the
-# answer's ``save_id`` hole is filled (``"<hi>/<lo>"``), so a caller whose
-# source knows a game by part of its title id — a Wii disc's low word — can
-# match it here: one entry with that word fills the hole, two leave it
-# ambiguous, and none means no title of that word was ever started on this
-# machine. Dolphin creates a disc's ``title/<hi>/<lo>/data`` the moment it
-# boots the disc, so a started game is listed before it saves anything.
+# The title directories an emulator's NAND or MLC holds, each spelled the way
+# the answer's ``save_id`` hole is filled (``"<hi>/<lo>"``), so a caller whose
+# source knows a game by part of its title id — a Wii disc's or a Wii U
+# title's low word — can match it here: one entry with that word fills the
+# hole, two leave it ambiguous, and none means the emulator never created a
+# directory for a title of that word on this machine. Dolphin creates a disc's
+# ``title/<hi>/<lo>/data`` the moment it boots the disc, so a started game is
+# listed before it saves anything; Cemu creates a title's
+# ``usr/save/<hi>/<lo>`` when the title initialises its save library, before
+# its first save.
 # ``data`` carries the ``dir`` listed, the ``titles`` found there (only the
 # names of the shape the emulator creates, eight lowercase hex digits at both
 # levels), the ``citation`` for that creation, and ``unreadable``: where the
@@ -464,6 +490,21 @@ CAVEAT_FILE_NAMES_UNESTABLISHED = "file-names-unestablished"
 # meaning "the tree is empty or not there" and a listing that holds nothing
 # because nothing could be read is never mistaken for one.
 CAVEAT_SAVE_ID_CANDIDATES = "save-id-candidates"
+# Which files of a directory are one game's, decided by bytes inside each file
+# rather than by its name: the answer's ``save_id`` hole is filled, and a file
+# belongs to the game where the bytes at ``offset``, ``length`` long, equal the
+# fill. Dolphin's GCI folder is the case it was added for: the emulator lists
+# every ``.gci`` in the folder whatever its name and hands a running game the
+# files whose header carries its disc's game code. ``data`` carries the ``dir``
+# to list, the ``pattern`` a file's name matches to be listed at all (a glob,
+# not recursive, its extension in any case), ``offset`` and ``length`` in
+# bytes, spelled in decimal, the ``save_id`` fill and its ``save_id_spelling``,
+# ``limits`` — the ways the emulator's handling of the directory reaches past
+# the rule, words of FILE_MEMBERSHIP_LIMITS — and the ``citation`` for the
+# reading. The hole covers the files carrying the disc's own value only: a file
+# holding another game's value is that game's, and atlas keeps no list of games
+# that write under another's.
+CAVEAT_FILE_MEMBERSHIP_BY_HEADER = "file-membership-by-header"
 # A directory under this answer's own root that the card states and the
 # observation did not read. An observed set's groups describe the one directory
 # that was read, so a mode whose parts lie in sibling subdirectories — Kronos's
@@ -477,12 +518,67 @@ CAVEAT_SAVE_ID_CANDIDATES = "save-id-candidates"
 # nothing atlas reads is `file-names-unestablished` as well as this — the two
 # say different things about the same place.
 CAVEAT_FILE_SET_DIRECTORIES_UNREAD = "file-set-directories-unread"
+# One file that more than one part of the answer named, with claims that
+# disagree. A save answer states every file once — `FileSet` refuses a
+# directory and name in two groups — but the readings it is built from can
+# meet one file twice: Dolphin with slot A's raw card and slot B's cartridge
+# save on one path (a memory card beside a battery), xemu with its disk image
+# and its EEPROM on one path, MAME asked about content named `default` (its
+# per-game `<rom_stem>.cfg` is then the shared `default.cfg`). The answer
+# states one group for the file, keeping each field only where every claim
+# stated the same value — `unknown` for a role, `null` for `size_fixed`, and
+# `shared-file` where the granularities differ, because a file that is not one
+# game's alone is never synced as one game's — and names the collision here
+# rather than settling it silently. `data` carries `dir` and `file`, and
+# `roles`, `granularities` and `size_fixed`: each the values the claims
+# stated, once each, in the order the claims came in, `size_fixed` spelled
+# `true`, `false` or `null`. A list with one value is a field the claims agreed
+# on. Claims that agree in every field — two slots of one emulator on one card
+# file — are one group and no caveat: nothing was lost.
+CAVEAT_FILE_SET_CLAIMS_MERGED = "file-set-claims-merged"
+# Another core on this machine writes its save files in the same folder.
+# PCEE2 and LRPS2 both open `<system>/pcsx2/memcards` for their memory cards —
+# each composes that folder under the system directory itself — so a card one
+# of them uses can be the other's too (LRPS2's default cards are PCEE2's
+# default names), and a client that syncs or backs up that folder is handling
+# both cores' cards. Established from the machine, not from an arrangement,
+# and for the game the question names (#664 D10): the other core's own save
+# answer for the same content names that folder, compared after links are
+# resolved, and a core that is not installed, or whose options move its cards
+# elsewhere for that game — a per-game or per-folder options file included —
+# states nothing, although it may still write the folder for other games.
+# `data` carries `core`, the other core's card key, and `dir`, the
+# folder both write, spelled as the link's target where a link leads there.
+CAVEAT_SAVE_FILES_SHARED_WITH_CORE = "save-files-shared-with-core"
 # The caller named no system, and the answer holds anyway because every system
 # the core's record covers writes the same files. The claim is scoped to those
-# systems — `data["systems"]` lists them — because a core run for a system its
-# record never names has established nothing here. It is the honest answer on
-# an arrangement with no frontend catalogue, where no system is ever named.
+# systems — `data` lists them as the parallel `sources` and `keys` — because a
+# core run for a system its record never names has established nothing here.
 CAVEAT_FILE_SET_ACROSS_SYSTEMS = "file-set-across-systems"
+# The system asked stands for several ES-DE systems and two of them the core's
+# record holds state different files (#784 D50). A packaged save record is
+# filed under ES-DE's names, and the platform table names several of them for
+# some systems — libretro's Super Nintendo is ES-DE's snes, sfc and snesna. The
+# record keys such a system where the entries it holds for them state the same
+# files; where two differ, no recorded file set is applied rather than one
+# picked. `data` carries `core` and the held systems, which do not all agree,
+# as the parallel `sources` and `keys`.
+CAVEAT_SAVE_RECORD_AMBIGUOUS = "save-record-ambiguous"
+# The system asked stands for several ES-DE systems, the core's record keys it
+# by the ones it holds, and it holds no entry for the rest (#784 D50) —
+# libretro's Game Boy is ES-DE's gb and sgb, and Gambatte's record covers gb
+# alone. The files answered are the held systems' files; for the others the
+# record states nothing. `data` carries `core` and the systems it holds no
+# entry for as the parallel `sources` and `keys`.
+CAVEAT_SAVE_RECORD_PARTIAL = "save-record-partial"
+# The system asked is none the core's record holds an entry for (#784 D55): a
+# single ES-DE name the record does not list, a name whose translation reaches
+# no ES-DE name, a cited pair, or RetroDECK's own name. The file set is
+# unknown, and asked without a system the record's unanimous answer stands
+# instead. `data` carries `core` and the system as asked, as `source` and
+# `key`, or as the parallel `sources` and `keys` where several pairs were
+# asked; on the portability question, `side` too.
+CAVEAT_SAVE_RECORD_UNRECORDED = "save-record-unrecorded"
 CAVEAT_UNKNOWN_OPTION_VALUE = "unknown-option-value"
 # Set to blank or the literal "default". Not the same as absent — an absent
 # key resolves to RetroArch's platform default on every route — and the
@@ -560,8 +656,10 @@ CAVEAT_APPENDED_CONFIG_VISIBILITY_UNESTABLISHED = "appended-config-visibility-un
 # path under ``/run/user``), so the folder is read as the host's own path: the
 # host's directory test decides it, and a spelling only the sandbox has, such
 # as one under ``/run/user``, passes untested beside
-# ``sandbox-path-untranslated``. The same holds for the working directory a
-# relative folder of any layer is joined to (#647 D2): a ``cwd``, or the
+# ``sandbox-path-untranslated``. The same holds for RetroArch's working
+# directory wherever an answer reads it (#647 D2, #660): the directory a
+# relative save folder of any layer, a MAME tree, or the relative file a core
+# writes (the ``working_directory`` root) is opened from. A ``cwd``, or the
 # sandbox ``HOME`` RetroArch falls back to, that the model cannot tell is
 # taken as shown, read as the host's. One note per
 # answer, ``data`` naming the sandbox's ``app_id``. Only where atlas models the
@@ -574,9 +672,11 @@ CAVEAT_SAVE_DIRECTORY_VISIBILITY_UNESTABLISHED = "save-directory-visibility-unes
 # ``--cwd`` (``common/flatpak-run.c:3634-3635`` at flatpak 1.16.6), and
 # bubblewrap changes into the old working directory only where the sandbox maps
 # it, otherwise into ``$HOME``, otherwise ``/`` (``bubblewrap.c:3407-3426`` at
-# v0.12.0). The sandbox shows nothing at ``cwd``, so a relative save folder is
-# opened from the directory it fell back to. ``data``: ``app_id``, the ``cwd``
-# the caller named, and the ``working_directory`` the process runs in instead.
+# v0.12.0). The sandbox shows nothing at ``cwd``, so what RetroArch opens
+# relative to its working directory — a relative save folder, the
+# ``working_directory`` root, a MAME tree joined to it (#660) — is opened from
+# the directory it fell back to. ``data``: ``app_id``, the ``cwd`` the caller
+# named, and the ``working_directory`` the process runs in instead.
 CAVEAT_CWD_HIDDEN_IN_SANDBOX = "cwd-hidden-in-sandbox"
 # The entry runs a standalone emulator, which never reads RetroArch's
 # configuration, so the appended files the question was asked with change
@@ -707,6 +807,15 @@ CAVEAT_SAVE_WRITES_DISCARDED = "save-writes-discarded"
 # the cfg ``layer`` whose read stands and its ``file`` — the triple
 # ``appended-config-overridden`` carries, because the remedy is the same edit.
 CAVEAT_SAVE_FILES_COMPRESSED = "save-files-compressed"
+# A redirect route the answer states (``redirects``) that the configuration this
+# answer was read from outranks, or makes not apply: Cemu's settings.xml naming
+# an MLC beside XDG_DATA_HOME, Azahar's custom storage beside it, Dolphin's
+# ``-C`` GCI-folder key for a slot that holds no GCI folder. The route stays as
+# the card states it, because it is what the source offers; this says what holds
+# on this machine (D7 of #638). One per route and setting; ``data`` names the
+# route (``via``, ``name``, ``argument``), the setting (``file``, ``key``, the
+# card's spelling) and the ``token``.
+CAVEAT_REDIRECT_OUTRANKED = "redirect-outranked"
 # A file whose ``size_fixed`` is true may still be written longer or shorter by
 # a trailing run of one fill byte, so its length is compared without that run.
 # Genesis Plus GX reports its SRAM only up to the last byte that is not
@@ -788,10 +897,16 @@ REASON_DATA_ROOT_DECIDED_BY_LAUNCH = "data-root-decided-by-launch"
 # ``region-decided-by-disc`` on that group and keep its ``regions``,
 # ``unstated``, ``dir`` and ``core_so`` / ``token``, adding ``content_path``,
 # the path the question named. ``disc-format-unread`` is an image of a format
-# atlas does not read (``disc`` names the image — the path itself, or the first
-# entry of its playlist — and ``extension`` its suffix); ``disc-unread`` is an
-# image atlas reads that did not yield a region (``disc``, and ``status`` from
-# :data:`atlas.psx_region.DISC_UNREAD_STATUSES`); ``content-unopenable`` is
+# atlas does not read (``disc`` names the image — the path itself, the first
+# entry of its playlist, the archive entry RetroArch extracts, spelled
+# ``<archive>#<entry>``, or the ``.toc`` Beetle PSX loads beside the content
+# — and ``extension`` its suffix); ``disc-unread`` is an image no region came
+# from (``disc``, and ``status`` from
+# :data:`atlas.psx_region.DISC_UNREAD_STATUSES`): one atlas read that did not
+# yield a region, or an entry extracted into a ``cache_directory`` atlas
+# cannot locate, left unread because what the core looks for beside it — a
+# cue sheet's or a playlist's files, and under Beetle PSX the ``.toc`` —
+# cannot be found; ``content-unopenable`` is
 # content the emulator itself does not open (``extension``), a fact about the
 # emulator rather than about atlas's read; ``region-property-unread`` is
 # DuckStation's ``custom_properties.ini`` there and not read, which may name a
@@ -813,7 +928,10 @@ REASON_MLC_LAUNCH_FLAG_OUTRANKS_CONFIG = "mlc-launch-flag-outranks-config"
 REASON_VIRTUAL_SD_DISABLED = "virtual-sd-disabled"
 # Which class the loaded content is, where the save story splits on it — no
 # content was named, or its extension is outside every class the card records
-# (``extension`` carries the one seen).
+# (``extension`` carries the one seen). The class can be the console, too: the
+# Dolphin core's tree splits on GameCube and Wii, which the question's system
+# names — unnamed where it named none, unrecorded where it named another
+# (``system`` carries the one named).
 REASON_CONTENT_CLASS_UNNAMED = "content-class-unnamed"
 REASON_CONTENT_CLASS_UNRECORDED = "content-class-unrecorded"
 # Which machine the core emulates decides part of the save story, and here it is
@@ -1067,9 +1185,8 @@ class Caveat:
 
     One value, several values, or one value per subject — see
     :data:`DataValue`. Sequences arrive as any sequence of strings and are
-    kept as tuples. The mapping form belongs to the pairs the guide documents:
-    the alternative-emulator tally, the card-index options
-    ``core-mode-unestablished`` reads, and the BIOS search's listing.
+    kept as tuples. The mapping form belongs only to the ``(code, key)`` pairs
+    ``docs/how-to-use.md`` lists among the caveat data shapes.
     """
 
     def __post_init__(self) -> None:
@@ -1163,9 +1280,17 @@ SUBDIR_TEMPLATE_HOLES: Mapping[str, str] = MappingProxyType(
 # that extracts an archive names each member's write file after the member
 # rather than after the question's content — one value per member, so the
 # fill is a list and the declared file list grows with it.
+# ``<memory_card_file>`` is a memory card a slot opens by name, picked from the
+# card folder's own listing by an option or by the core's default for the slot
+# — one value per card in use, so two slots on one file fill it once.
 TEMPLATE_WHDLOAD_NAME = "<whdload_name>"
 TEMPLATE_ARCHIVE_MEMBER_STEM = "<archive_member_stem>"
-RULE_FILLED_TEMPLATES = (TEMPLATE_WHDLOAD_NAME, TEMPLATE_ARCHIVE_MEMBER_STEM)
+TEMPLATE_MEMORY_CARD_FILE = "<memory_card_file>"
+RULE_FILLED_TEMPLATES = (
+    TEMPLATE_WHDLOAD_NAME,
+    TEMPLATE_ARCHIVE_MEMBER_STEM,
+    TEMPLATE_MEMORY_CARD_FILE,
+)
 
 
 def _holes(named: list[str]) -> tuple[str, ...]:
@@ -1255,7 +1380,7 @@ def checked_appendconfig(appendconfig: Sequence[str]) -> tuple[str, ...]:
 # caller checks its value against it before filling (:func:`checked_save_id`):
 # a source that hands over a Wii disc's low word alone is caught as one word
 # short instead of naming a folder the emulator never opens.
-SaveIdSpelling = Literal["title-id-words", "path-segment"]
+SaveIdSpelling = Literal["title-id-words", "path-segment", "game-code"]
 SAVE_ID_SPELLING_TITLE_ID_WORDS: SaveIdSpelling = "title-id-words"
 """The title id as its two words: eight lowercase hex digits for the high word, ``/``, and
 eight for the low word, such as ``00010000/524d4745`` — two path segments, composed the way
@@ -1266,8 +1391,18 @@ SAVE_ID_SPELLING_PATH_SEGMENT: SaveIdSpelling = "path-segment"
 spelled the way the emulator spells it. Never empty, ``.`` or ``..``, and never holding ``/`` or
 a NUL — a value that would leave the directory it is joined below, or end the path early.
 """
-SAVE_ID_SPELLINGS = (SAVE_ID_SPELLING_TITLE_ID_WORDS, SAVE_ID_SPELLING_PATH_SEGMENT)
+SAVE_ID_SPELLING_GAME_CODE: SaveIdSpelling = "game-code"
+"""A GameCube game code: exactly four ASCII characters, each an uppercase letter or a digit,
+such as ``GMSE`` — the first four characters of the disc's six-character game id, compared
+with the four bytes a save file's header begins with.
+"""
+SAVE_ID_SPELLINGS = (
+    SAVE_ID_SPELLING_TITLE_ID_WORDS,
+    SAVE_ID_SPELLING_PATH_SEGMENT,
+    SAVE_ID_SPELLING_GAME_CODE,
+)
 _TITLE_ID_WORD = re.compile(r"[0-9a-f]{8}")
+_GAME_CODE = re.compile(r"[A-Z0-9]{4}")
 # The segments that name no entry of their own: nothing, this directory, its parent.
 _NOT_AN_ENTRY = ("", ".", "..")
 
@@ -1277,8 +1412,9 @@ def checked_save_id(spelling: str, value: str) -> str:
 
     *spelling* is the ``save_id_spelling`` the answer states beside its
     ``save_id`` fill. A value that does not have that shape names no folder
-    the emulator opens — a low word without its high word, an uppercase id,
-    a serial with a ``/`` in it — and a caller joins the value into a path it
+    the emulator opens and no header it matches — a low word without its
+    high word, an uppercase id, a serial with a ``/`` in it, a whole six-
+    character game id — and a caller joins the value into a path it
     then writes below, so ``..`` or a NUL would send that write elsewhere. It
     raises rather than being filled in.
     """
@@ -1294,6 +1430,12 @@ def checked_save_id(spelling: str, value: str) -> str:
             raise ValueError(
                 f"save_id spelled {spelling!r} is one path segment naming an entry of its own — "
                 f"not empty, '.' or '..', and without '/' or a NUL — got {value!r}"
+            )
+    elif spelling == SAVE_ID_SPELLING_GAME_CODE:
+        if not _GAME_CODE.fullmatch(value):
+            raise ValueError(
+                f"save_id spelled {spelling!r} is four characters, each an ASCII uppercase letter "
+                f"or digit, got {value!r}"
             )
     else:
         raise ValueError(f"save_id spelling must be one of {list(SAVE_ID_SPELLINGS)}, got {spelling!r}")
@@ -1353,6 +1495,24 @@ SIZE_FILL_FF: SizeFill = "0xff"
 SIZE_FILL_00: SizeFill = "0x00"
 """Zeroed memory: the fill of a save whose emulator clears it rather than erasing it."""
 SIZE_FILLS = (SIZE_FILL_FF, SIZE_FILL_00)
+
+
+# How far a ``file-membership-by-header`` rule reaches, under its
+# ``data["limits"]``: each word a way the emulator's own handling of the
+# directory differs from "the files whose bytes match are this game's, and
+# nothing else is touched". Closed, because a sync client decides on them
+# what it may delete, restore or compare, and a sentence decides nothing.
+FileMembershipLimit = Literal["other-games-loaded", "maker-code-not-compared"]
+MEMBERSHIP_LIMIT_OTHER_GAMES_LOADED: FileMembershipLimit = "other-games-loaded"
+"""The emulator loads the other games' files from the directory too, beside the running game's,
+so the directory is never one game's alone: a file that does not match is another game's, not a
+stray to remove.
+"""
+MEMBERSHIP_LIMIT_MAKER_CODE_NOT_COMPARED: FileMembershipLimit = "maker-code-not-compared"
+"""Only the bytes the rule names are compared — the game code — and not the maker code the header
+carries beside it, so a file carrying the game code under another maker code is still the game's.
+"""
+FILE_MEMBERSHIP_LIMITS = (MEMBERSHIP_LIMIT_OTHER_GAMES_LOADED, MEMBERSHIP_LIMIT_MAKER_CODE_NOT_COMPARED)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1443,7 +1603,7 @@ class FileGroup:
     role: str
     """What kind of data this group holds — one of :data:`ROLES`, the word a syncing
     client decides by, and :data:`ROLE_UNKNOWN` where nothing atlas read says what the
-    file is.
+    file is, or where the claims that met on the file disagree.
     """
     size_fixed: bool | None = None
     """Whether each file of this group keeps its size from one session to the next.
@@ -1452,12 +1612,23 @@ class FileGroup:
     legitimately loses content — a file that may still grow or shrink by a
     trailing run of fill carries ``size-fixed-except-trailing-fill`` beside it.
     ``false`` where the size follows the content: a folder save, whose files the
-    game writes at whatever length it likes, and every file RetroArch writes
-    while ``save-files-compressed`` says it compresses them. ``null`` where it
+    game writes at whatever length it likes, a file its emulator compresses
+    (PUAE's ``_save.adf.gz``), and every file RetroArch writes while
+    ``save-files-compressed`` says it compresses them. ``null`` where it
     was not established — never a claim that the size varies.
     """
+    slots: tuple[str, ...] | None = ()
+    """The slots of the console that read this group's files, in the emulator's own words (Dolphin's ``A`` and ``B``,
+    a PlayStation's ``1`` and ``2``), from the path the emulator resolves for each slot; two slots set to one file make
+    one group read by both (#577 D23). Empty where the emulator keeps no slots, and ``None`` where which slots read the
+    group is not established (#577 D24): RPCS3's virtual memory cards, whose slot is a per-game setting atlas does not
+    read, or PCEE2's card folder under a PCSX2 ini, whose multitap cards an unread setting may add."""
 
     def __post_init__(self) -> None:
+        if self.slots is not None and (
+            any(not slot.strip() for slot in self.slots) or len(set(self.slots)) != len(self.slots)
+        ):
+            raise ValueError(f"FileGroup: slots must be distinct non-blank strings, got {self.slots!r}")
         # Typed, and still checked: a truthy string or a 1 would otherwise be
         # serialized as a claim nobody made.
         if self.size_fixed is not None and type(self.size_fixed) is not bool:
@@ -1510,6 +1681,16 @@ class FileSet:
     ``groups`` decomposes a set whose parts differ in kind or owner — see
     :class:`FileGroup`. An *unknown* set has none, because it has no files;
     empty means *not decomposed*, never *no files*.
+
+    **Each file is in one entry of ``groups``**, and that is enforced: a
+    directory and name stated twice — in two groups, or twice in one — is
+    refused, whichever directory it lies in, and so is a directory whose names
+    are not established stated twice with the same fields. The readings an answer is built
+    from can meet one file twice (two emulator slots configured onto one path,
+    a per-game name that equals a shared one), and where they do, the answer
+    states one group for it: a field stands where every claim stated the same
+    value, and where they differ the collision is named by
+    :data:`CAVEAT_FILE_SET_CLAIMS_MERGED` rather than settled silently.
 
     **A savefile answer's observed set is decomposed too, and every file it
     found is in one of its groups** — with the role the declaration knows for
@@ -1594,7 +1775,38 @@ class FileSet:
         if self.groups and self.state == FILE_SET_UNKNOWN:
             raise ValueError("FileSet: an unknown set has no files to decompose into groups")
         if self.groups:
+            self._check_one_entry_per_file()
             self._check_group_agreement()
+
+    def _check_one_entry_per_file(self) -> None:
+        """Refuse a file named twice in groups, or a nameless directory stated twice alike.
+
+        A file is one place, so it has one entry: two entries for one directory
+        and name are two claims about one file, and a client keying its files
+        by that pair would have to pick one. Every group is held, not only the
+        ones in the answer's own directory. A group whose names are not
+        established names no file a second one could repeat, but two such
+        groups stating one directory with the same fields are one claim made
+        twice, and are refused too.
+        """
+        unnamed: set[tuple[str, str, str, bool | None]] = set()
+        seen: set[tuple[str, str]] = set()
+        for group in self.groups:
+            if group.files is None:
+                claim = (group.dir, group.granularity, group.role, group.size_fixed)
+                if claim in unnamed:
+                    raise ValueError(
+                        f"FileSet: {group.dir!r} is stated twice alike in groups — a directory "
+                        "whose names are not established is one entry"
+                    )
+                unnamed.add(claim)
+            for name in group.files or ():
+                if (group.dir, name) in seen:
+                    raise ValueError(
+                        f"FileSet: {name!r} in {group.dir!r} is in more than one entry of groups — "
+                        "a file is stated once, with the claims that met on it merged"
+                    )
+                seen.add((group.dir, name))
 
     def _check_group_agreement(self) -> None:
         """Hold ``files`` to the groups stating names in the answer's own directory.
@@ -1804,7 +2016,9 @@ class SavefilePlacement:
     """
     needs: tuple[str, ...]
     """The holes a caller fills, the directory template's and a declared file-set
-    template's together — an answer with none is fully resolved.
+    template's together, and a hole no template carries whose use a caveat states,
+    as ``file-membership-by-header`` states the bytes a GCI folder's ``save_id`` is
+    compared with — an answer with none is fully resolved.
     """
     file_set: FileSet
     """The files the save consists of — observed, declared, or unknown, and never
@@ -1826,6 +2040,12 @@ class SavefilePlacement:
     physical_dir: str | None = None
     """The fully link-resolved backing directory where ``dir`` reaches its files through
     symlinks, and ``None`` otherwise.
+    """
+    redirects: tuple[SaveRedirect, ...] | None = None
+    """The routes one launch can move a standalone emulator's saves by without its
+    configuration being written. An empty tuple (``[]`` serialized) means none exists: the
+    emulator's source offers no route. ``None`` means not stated: the answer comes from a
+    RetroArch core, or from a card that states no redirect block.
     """
 
     def __post_init__(self) -> None:
@@ -2068,6 +2288,11 @@ SearchReading = Literal["identified", "unrecognised", "unreadable"]
 ENUMERATED_DATA: "Mapping[tuple[str, str], tuple[str, ...]]" = MappingProxyType(
     {
         (CAVEAT_CORE_MODE_UNESTABLISHED, "reason"): CORE_MODE_UNESTABLISHED_REASONS,
+        # How ES-DE's scan meets a content path it would not list, and why
+        # (#776 D2), and why a directory's route is not followed to its end.
+        (CAVEAT_FRONTEND_NAME_UNSCANNED, "kind"): SCANNED_KINDS,
+        (CAVEAT_FRONTEND_NAME_UNSCANNED, "reason"): UNSCANNED_REASONS,
+        (CAVEAT_ENTRY_DIRECTORY_UNREAD, "reason"): DIRECTORY_UNREAD_REASONS,
         # The seam's own vocabulary, registered rather than restated: the words
         # a probe answers with are decided in atlas/machine.py, and a second
         # spelling here would be a place for the two to drift apart.
@@ -2075,10 +2300,15 @@ ENUMERATED_DATA: "Mapping[tuple[str, str], tuple[str, ...]]" = MappingProxyType(
         (CAVEAT_FILENAMES_CONTENT_CONDITIONAL, "files_established_for"): (
             FILES_ESTABLISHED_FOR_TOKENS
         ),
-        # The two codes a ``save_id`` fill rides on: a card's or an emulator's
-        # file names keyed by the content's id, and a per-title directory.
+        # The three codes a ``save_id`` fill rides on: a card's or an emulator's
+        # file names keyed by the content's id, a per-title directory, and a
+        # directory whose files are one game's by bytes in their header.
         (CAVEAT_FILENAMES_CONTENT_CONDITIONAL, "save_id_spelling"): SAVE_ID_SPELLINGS,
         (CAVEAT_FILE_NAMES_UNESTABLISHED, "save_id_spelling"): SAVE_ID_SPELLINGS,
+        (CAVEAT_FILE_MEMBERSHIP_BY_HEADER, "save_id_spelling"): SAVE_ID_SPELLINGS,
+        # A list-valued pair: every way the membership rule falls short of
+        # "these files are the game's and the rest are untouched".
+        (CAVEAT_FILE_MEMBERSHIP_BY_HEADER, "limits"): FILE_MEMBERSHIP_LIMITS,
         # A mapping-valued pair: the listing states one reading per kept file,
         # keyed by its path, so the vocabulary closes the mapped words rather
         # than the mapping as a whole.
@@ -2091,7 +2321,12 @@ ENUMERATED_DATA: "Mapping[tuple[str, str], tuple[str, ...]]" = MappingProxyType(
         # Only an override can win a key an appended file sets.
         (CAVEAT_APPENDED_CONFIG_OVERRIDDEN, "layer"): CFG_LAYER_OVERRIDE_KINDS,
         (CAVEAT_SAVE_FILES_COMPRESSED, "layer"): CFG_LAYER_KINDS,
+        (CAVEAT_REDIRECT_OUTRANKED, "via"): REDIRECT_VIAS,
         (CAVEAT_SIZE_FIXED_EXCEPT_TRAILING_FILL, "fill"): SIZE_FILLS,
+        # List-valued pairs: the values the colliding claims stated, each a
+        # word of the vocabulary a group's own field is held to.
+        (CAVEAT_FILE_SET_CLAIMS_MERGED, "roles"): ROLES,
+        (CAVEAT_FILE_SET_CLAIMS_MERGED, "granularities"): GRANULARITIES,
         # Which reading of a launch command made it more than plain words.
         (CAVEAT_LAUNCH_COMMAND_SHELL_SYNTAX, "construct"): SHELL_CONSTRUCTS,
         # Which bound atlas puts on taking one command apart was reached.
@@ -2099,11 +2334,54 @@ ENUMERATED_DATA: "Mapping[tuple[str, str], tuple[str, ...]]" = MappingProxyType(
         # The world-knowledge mark carries two keys and only one of them is
         # closed: the evidence level, as the contract spells it rather than in
         # the bracket notation the research pages use. The system it is about
-        # is a system id — open by construction, because atlas publishes its
-        # own spelling wherever no catalogue declares one.
+        # rides as `source` and `key`, a pair of whichever source names it —
+        # open by construction, as every source's keys are.
         (CAVEAT_SYSTEM_FIRMWARE_WORLD_KNOWLEDGE, "evidence"): STATED_EVIDENCE_WORDS,
         (UNRESOLVED_EMULATOR_CONFIG_UNREADABLE, "reason"): EMULATOR_CONFIG_UNREADABLE_REASONS,
+        # Whether the emulator stops at a failure of the open or goes on
+        # without the file, on every code a failure is stated under: the words
+        # are decided in atlas/opens_codes.py beside the codes they ride.
+        **{(code, "effect"): OPENS_EFFECTS for code in OPENS_FAILURE_CODES},
+        # Which of the two entries a save-portability caveat is about, and why
+        # a build was not confirmed: the words are decided in
+        # atlas/portability_codes.py beside the codes they ride.
+        **{
+            (code, "side"): PORTABILITY_SIDES
+            for code in (
+                CAVEAT_SAVE_FORMAT_BUILD_UNCONFIRMED,
+                CAVEAT_SAVE_FORMAT_UNRECORDED,
+                CAVEAT_SAVE_ANSWER_UNRESOLVED,
+                CAVEAT_ENTRY_LABEL_UNKNOWN,
+                # A system asked as several ES-DE names, where the save-format
+                # records of one side differ or leave some of them uncovered,
+                # or a system they hold no record for at all.
+                CAVEAT_SAVE_RECORD_AMBIGUOUS,
+                CAVEAT_SAVE_RECORD_PARTIAL,
+                CAVEAT_SAVE_RECORD_UNRECORDED,
+            )
+        },
+        (CAVEAT_SAVE_FORMAT_BUILD_UNCONFIRMED, "reason"): BUILD_UNCONFIRMED_REASONS,
+        (CAVEAT_SAVE_PART_UNESTABLISHED, "reason"): PART_UNESTABLISHED_REASONS,
+        # What holds per cartridge kind where a part's layout differs by it
+        # (#577 D15, D16): a mapping keyed by the kind, whose mapped words are
+        # a verdict or that the part holds no game data for it.
+        (CAVEAT_SAVE_PART_UNESTABLISHED, "cartridges"): CARTRIDGE_STATEMENTS,
+        (CAVEAT_SAVE_PART_UNESTABLISHED, "other_cartridges"): CARTRIDGE_STATEMENTS,
+        # What decides each side's length where the two size a save per game
+        # in different ways (#577 D19).
+        (CAVEAT_SAVE_PART_UNESTABLISHED, "source_length"): SAVE_LENGTH_RULES,
+        (CAVEAT_SAVE_PART_UNESTABLISHED, "target_length"): SAVE_LENGTH_RULES,
+        # The region a part is kept apart for (#577 D21).
+        (CAVEAT_SAVE_PART_UNESTABLISHED, "region"): SAVE_REGIONS,
     }
+)
+
+
+# The ``(code, key)`` pairs whose value is a mapping keyed by a closed
+# vocabulary, and that vocabulary: there the KEYS are words too, checked at
+# construction beside the mapped words :data:`ENUMERATED_DATA` closes.
+ENUMERATED_DATA_KEYS: "Mapping[tuple[str, str], tuple[str, ...]]" = MappingProxyType(
+    {(CAVEAT_SAVE_PART_UNESTABLISHED, "cartridges"): CARTRIDGE_KINDS}
 )
 
 
@@ -2118,6 +2396,7 @@ def _check_enumerations(what: str, code: str, data: "Mapping[str, DataValue]") -
     are said about and are left alone.
     """
     for key, value in data.items():
+        _check_enumerated_keys(what, code, key, value)
         allowed = ENUMERATED_DATA.get((code, key))
         if allowed is None:
             continue
@@ -2126,6 +2405,16 @@ def _check_enumerations(what: str, code: str, data: "Mapping[str, DataValue]") -
                 raise ValueError(
                     f"{what}: {code}.{key} must be one of {list(allowed)}, got {stated!r}"
                 )
+
+
+def _check_enumerated_keys(what: str, code: str, key: str, value: "DataValue") -> None:
+    """Refuse a mapping key outside the vocabulary :data:`ENUMERATED_DATA_KEYS` names for its ``(code, key)``."""
+    subjects = ENUMERATED_DATA_KEYS.get((code, key))
+    if subjects is None or not isinstance(value, Mapping):
+        return
+    stray = next((subject for subject in value if subject not in subjects), None)
+    if stray is not None:
+        raise ValueError(f"{what}: {code}.{key} keys must be drawn from {list(subjects)}, got {stray!r}")
 
 
 def _stated_words(value: "DataValue") -> tuple[str, ...]:

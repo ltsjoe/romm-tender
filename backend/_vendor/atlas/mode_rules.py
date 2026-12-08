@@ -44,6 +44,7 @@ from .placement import (
     CAVEAT_EMULATOR_CONFIG_MISSING,
     CAVEAT_SAVE_ROOT_REDIRECTED,
     CAVEAT_SAVE_ROOT_UNRESOLVABLE,
+    CAVEAT_UNKNOWN_OPTION_VALUE,
     REASON_ARCHIVE_CONTENT_AMBIGUOUS,
     REASON_ARCHIVE_CONTENT_MIXED,
     REASON_ARCHIVE_CONTENT_UNRECOGNISED,
@@ -65,6 +66,7 @@ from .placement import (
     REASON_WHDLOAD_PREFS_UNREAD,
     REASON_WHDLOAD_SAVEPATH_UNRECORDED,
     TEMPLATE_ARCHIVE_MEMBER_STEM,
+    TEMPLATE_MEMORY_CARD_FILE,
     TEMPLATE_WHDLOAD_NAME,
     Caveat,
     DataValue,
@@ -113,7 +115,9 @@ class RuleReading:
     ``system_entries`` and ``home_entries`` list the names in a directory
     under the same two roots — ``()`` when the directory is not there, which
     is a truthful negative, and ``None`` when it exists and could not be
-    listed, or the root itself is out of reach. ``save_dirs`` is every
+    listed, or the root itself is out of reach. ``system_files`` lists the
+    same way and keeps only the regular files, for a core whose own listing
+    asks for files alone (PCEE2's card folder). ``save_dirs`` is every
     spelling the frontend's save root can have reached the core under (the
     configured root, and the sorted directory RetroArch redirects to), for a
     rule that must compare a configured path against it, and ``is_directory``
@@ -136,12 +140,18 @@ class RuleReading:
     that named a directory without saying where the name came from would be
     the silent kind of claim this project refuses.
 
-    ``cwd`` is the working folder the launch will use where the asker named
-    one — like ``content_path``, a value the caller states rather than a
-    read — and ``None`` where it was not named. The MAME rule with its own
-    paths anchors a relative tree there instead of leaving it unresolvable;
-    PUAE's member check resolves against the same directory and does not
-    take it yet (``_puae_class_of``, #597).
+    ``cwd`` is the working directory the launch's process runs in where the
+    asker named one — the folder the caller states, read inside RetroDECK's
+    sandbox the way the save folders read it (#647 D2, #660) — and ``None``
+    where it was not named. The MAME rule with its own paths anchors a
+    relative tree there instead of leaving it unresolvable, and says so in
+    ``ModeChoice.reads_cwd``; PUAE's member check resolves against the same
+    directory and does not take it yet (``_puae_class_of``, #597).
+
+    ``system`` is the content's system by its ES-DE name, the name a core's
+    recorded file set is keyed by, and ``None`` where the asker named none or
+    the one named has no single ES-DE name: the Dolphin core keeps a GameCube game's saves and a Wii game's in
+    different parts of one tree, and only the system says which.
     """
 
     option_values: Mapping[str, str | None]
@@ -151,6 +161,7 @@ class RuleReading:
     home_file: Callable[[str], FileLookup]
     system_entries: Callable[[str], "tuple[str, ...] | None"]
     home_entries: Callable[[str], "tuple[str, ...] | None"]
+    system_files: Callable[[str], "tuple[str, ...] | None"]
     save_dirs: tuple[str, ...]
     is_directory: Callable[[str], bool | None]
     content_path: str | None
@@ -158,11 +169,14 @@ class RuleReading:
     archive_members: Callable[[], ArchiveListResult]
     whdload_slave: Callable[[], WhdloadSlaveResult]
     cwd: str | None = None
+    system: str | None = None
 
 
 # What a rule fills no template with — the state of every mode whose names
 # follow from the card alone.
 _NO_FILLS: Mapping[str, tuple[str, ...]] = MappingProxyType({})
+# What a rule hands on for no listed option — the state of every card without one.
+_NO_HANDED: Mapping[str, str] = MappingProxyType({})
 
 
 @dataclass(frozen=True, slots=True)
@@ -185,6 +199,17 @@ class ModeChoice:
     archived member. A mode whose groups carry such a token and a choice that
     fills none of it is a build mistake and fails at apply time, exactly the
     way a mode name the card does not state does.
+
+    ``reads_cwd`` says the decision rests on ``RuleReading.cwd``: a place it
+    states was joined to the working directory, so the answer carries what
+    the resolver established about that directory (#660).
+
+    ``handed`` is the value RetroArch hands the core for a listed option the
+    rule consulted (:attr:`~atlas.oddities.CoreCard.listed_options`), keyed by
+    the option: which values the core offers follows from a listing only the
+    rule reads, so only the rule can say whether a stored value is kept or
+    the core's default stands. The resolver states it as that option's
+    reading in place of the stored value.
     """
 
     mode: str | None
@@ -192,6 +217,16 @@ class ModeChoice:
     caveats: tuple[Caveat, ...] = ()
     readings: tuple[OptionReading, ...] = ()
     fills: Mapping[str, tuple[str, ...]] = _NO_FILLS
+    reads_cwd: bool = False
+    handed: Mapping[str, str] = _NO_HANDED
+    fill_slots: Mapping[str, Mapping[str, tuple[str, ...]]] = MappingProxyType({})
+    """For a filled template, the slots that read each value it was filled with, where the rule fills a card per
+    slot (PCEE2's ``<memory_card_file>``): two slots on one card are one value read by both (#577 D23)."""
+    unnamed_slots: tuple[str, ...] | None = ()
+    """The slots whose cards the mode's ``unnamed`` groups hold, where the rule reads which slots are on but no
+    card's name follows (PCEE2's folder it cannot list): the answer's group for the folder carries them (#577 D23).
+    ``None`` where the complete set is not established (PCEE2 under a PCSX2 ini, whose multitap cards an unread
+    setting may add, #577 D24)."""
 
 
 def _value_unestablished(core: str, option_key: str) -> Caveat:
@@ -958,13 +993,15 @@ def _mame_unresolvable(
 
 
 def _mame_at_cwd(target: str, cwd: str | None) -> str | None:
-    """A relative tree resolved against the working folder the caller named — or ``None``.
+    """A relative tree resolved against the working directory the process runs in — or ``None``.
 
     The frontend process opens a relative tree from its own working
-    directory, so a named *cwd* (a host path) completes it, normalised the
-    way MAME's other working-directory joins are. A tree carrying ``$VAR``
-    is expanded from the process's environment first (options.cpp:531-569),
-    which no working folder settles, so it stays unresolved.
+    directory, so *cwd* (a host path: the folder the caller named, or the
+    one RetroDECK's sandbox starts the process in instead) completes it,
+    normalised the way MAME's other working-directory joins are. A tree
+    carrying ``$VAR`` is expanded from the process's environment first
+    (options.cpp:531-569), which no working folder settles, so it stays
+    unresolved.
     """
     if cwd is None or "$" in target:
         return None
@@ -982,7 +1019,7 @@ def _mame_redirected(key: str, path: str, options_file: str | None) -> Caveat:
 
 
 def _mame_redirected_at_cwd(key: str, tree: str, path: str, options_file: str | None) -> Caveat:
-    """The redirect a relative tree makes once the caller names the working folder.
+    """The redirect a relative tree makes once the working directory is known.
 
     The same statement as an absolute tree's (:func:`_mame_redirected`), code
     and data alike, because it is the same fact: the emulator writes at
@@ -992,9 +1029,9 @@ def _mame_redirected_at_cwd(key: str, tree: str, path: str, options_file: str | 
     return Caveat(
         CAVEAT_SAVE_ROOT_REDIRECTED,
         f"MAME's own paths leave its {key} relative ({tree!r}), which the frontend process "
-        f"opens from its working directory — the folder this question names — so it lands at "
-        f"{path!r}; the standard answer below is where the frontend would look, not where this "
-        "emulator writes",
+        "opens from its working directory — the one it runs in for the folder this question names "
+        f"— so it lands at {path!r}; the standard answer below is where the frontend would look, "
+        "not where this emulator writes",
         {"core": "mame", "key": key, "path": path, "options_file": options_file or ""},
     )
 
@@ -1076,22 +1113,38 @@ def _mame_ini_readings(
     return values, sources
 
 
+def _mame_targets(values: dict[str, str]) -> tuple[tuple[str, str], ...]:
+    """Each tree with the place a write opens: its effective value's first element, or the default.
+
+    A directory option is a MAME multipath; a write opens its first element.
+    A value carrying ``$VAR`` is expanded from the process's environment
+    (options.cpp:531-569) — process state, like the cwd.
+    """
+    return tuple(
+        (key, values.get(key, default).split(";")[0].strip()) for key, default in _MAME_DEFAULT_TREES
+    )
+
+
+def _mame_reads_cwd(values: dict[str, str], cwd: str | None) -> bool:
+    """Whether a tree is joined to the working directory: the answer then rests on where it runs (#660)."""
+    return any(
+        not target.startswith("/") and _mame_at_cwd(target, cwd) is not None
+        for _, target in _mame_targets(values)
+    )
+
+
 def _mame_tree_caveats(
     values: dict[str, str], sources: dict[str, "str | None"], cwd: str | None
 ) -> tuple[Caveat, ...]:
     """What the effective values say per tree: a redirect each, or the unresolvable rest.
 
-    A relative tree the caller's working folder resolves (:func:`_mame_at_cwd`)
-    is a redirect like an absolute one.
+    A relative tree the working directory resolves (:func:`_mame_at_cwd`) is
+    a redirect like an absolute one.
     """
     caveats: list[Caveat] = []
     unresolved: list[tuple[str, str]] = []
     unresolved_file: str | None = None
-    for key, default in _MAME_DEFAULT_TREES:
-        # A directory option is a MAME multipath; a write opens its first
-        # element. A value carrying `$VAR` is expanded from the process's
-        # environment (options.cpp:531-569) — process state, like the cwd.
-        target = values.get(key, default).split(";")[0].strip()
+    for key, target in _mame_targets(values):
         at_cwd = _mame_at_cwd(target, cwd)
         if target.startswith("/"):
             caveats.append(_mame_redirected(key, target, sources.get(key)))
@@ -1136,6 +1189,7 @@ def _mame_own_ini(reading: RuleReading) -> ModeChoice:
             *_mame_main_ini_missing(main, values),
             *_mame_tree_caveats(values, sources, reading.cwd),
         ),
+        reads_cwd=_mame_reads_cwd(values, reading.cwd),
     )
 
 
@@ -1181,7 +1235,11 @@ def _mame(reading: RuleReading) -> ModeChoice:
         # No ini is read, so the compiled-in defaults are the effective
         # values — and none carries a variable, so the named folder settles
         # every one of them.
-        return ModeChoice(None, caveats=_mame_tree_caveats({}, {}, reading.cwd))
+        return ModeChoice(
+            None,
+            caveats=_mame_tree_caveats({}, {}, reading.cwd),
+            reads_cwd=_mame_reads_cwd({}, reading.cwd),
+        )
     if read_config == "disabled":
         return ModeChoice(
             None,
@@ -2412,6 +2470,212 @@ def _opera(reading: RuleReading) -> ModeChoice:
     )
 
 
+# ---------------------------------------------------------------------------
+# pcee2 — two memory-card slots, each switched on or off by its own option and
+# each opening one file of <system>/pcsx2/memcards by name (pcee2-libretro at
+# 340ce04 throughout). The core offers as a slot's values the .ps2 files that
+# folder lists, sorted, once each and at most 127 (Libretro.cpp:683-702,
+# :741-752), and moves a slot's default to the first of them where its own
+# (Mcd001.ps2 / Mcd002.ps2, libretro_core_options.h:238-243) is not among
+# them (:754-762); RetroArch hands a stored name on only where it is offered,
+# the default otherwise (core_option_manager.c:1031-1053 at a79435a). With no
+# card in the folder it registers neither selector (:716-725) and PCSX2's own
+# names stand (:1065, Pcsx2Config.cpp:1985), which Open creates. A slot is on
+# exactly where its switch reads "enabled" (:1057-1060). Which mode holds is
+# the pair of switches; which files the cards are is the fill. Two reads stop
+# the names short of a fill, and the folder is still named without them: a
+# standalone PCSX2.ini under <system>/pcsx2/inis, whose [MemoryCards] section
+# the core adopts before it reads its options (:562-596, then :2093) — slot
+# names where the folder holds no card, and multitap cards on a port the
+# pcsx2_multitap option enables (#664 D9) — and a card folder atlas cannot list
+# (D8).
+# ---------------------------------------------------------------------------
+
+_PCEE2_SLOTS = (
+    ("pcsx2_memcard_slot1_enable", "pcsx2_memcard_slot1_file", "Mcd001.ps2"),
+    ("pcsx2_memcard_slot2_enable", "pcsx2_memcard_slot2_file", "Mcd002.ps2"),
+)
+# The console's two ports, as the save answer names the slot each card is read in.
+_PCEE2_SLOT_WORDS = ("1", "2")
+_PCEE2_CARD_FOLDER = "pcsx2/memcards"
+_PCEE2_STANDALONE_INI = "pcsx2/inis/PCSX2.ini"
+_PCEE2_CARD_SUFFIX = ".ps2"
+# RETRO_NUM_CORE_OPTION_VALUES_MAX (128) less the terminator (Libretro.cpp:750).
+_PCEE2_OFFERED_MAX = 127
+_PCEE2_ENABLED = "enabled"
+_PCEE2_DISABLED = "disabled"
+_PCEE2_TOGGLES = (_PCEE2_ENABLED, _PCEE2_DISABLED)
+_PCEE2_STANDALONE_INI_MODE = "standalone-ini"
+_PCEE2_FOLDER_UNLISTED = "folder-unlisted"
+_PCEE2_NO_SLOT = "no-slot"
+_PCEE2_NO_FILL = (_PCEE2_STANDALONE_INI_MODE, _PCEE2_FOLDER_UNLISTED, _PCEE2_NO_SLOT)
+
+
+def _pcee2_mode(slot1: bool, slot2: bool, *, listed: bool, ini: bool) -> str:
+    """The mode a pair of switches selects, given the standalone ini and the folder's listing.
+
+    The ini comes first because the switches read here do not bound what it
+    adds: its multitap entries open cards whatever the two main slots say,
+    wherever ``pcsx2_multitap`` enables the port (MemoryCardFile.cpp:271-277;
+    Libretro.cpp:955-961, the ini's Pad section not adopted, :572-582). That
+    option is not read here, so with the ini present no reading rules a card
+    out, and the folder is named without names (#664 D9).
+    """
+    if ini:
+        return _PCEE2_STANDALONE_INI_MODE
+    if not (slot1 or slot2):
+        return _PCEE2_NO_SLOT
+    if not listed:
+        return _PCEE2_FOLDER_UNLISTED
+    if slot1 and slot2:
+        return "both-slots"
+    return "slot-1" if slot1 else "slot-2"
+
+
+def _pcee2_offered(names: tuple[str, ...]) -> tuple[str, ...]:
+    """The card names the core offers: its own filter, order and cap over the folder's files."""
+    offered = sorted({name for name in names if name.endswith(_PCEE2_CARD_SUFFIX)})
+    return tuple(offered[:_PCEE2_OFFERED_MAX])
+
+
+def _pcee2_card(
+    reading: RuleReading, file_key: str, default: str, offered: tuple[str, ...]
+) -> tuple[str, tuple[Caveat, ...]]:
+    """The card one switched-on slot opens, and the statement a passed-over name earns."""
+    if not offered:
+        # No selector is registered, so no stored value reaches the core and
+        # none is read: the slot opens PCSX2's own name for it.
+        return default, ()
+    if default not in offered:
+        default = offered[0]
+    stored = reading.option_values[file_key]
+    if not stored or stored in offered:
+        return stored or default, ()
+    return default, (
+        Caveat(
+            CAVEAT_UNKNOWN_OPTION_VALUE,
+            f'core option {file_key} = "{stored}" names no card the core offers — the folder '
+            f"holds no such .ps2 file, so RetroArch hands the core its default {default!r}",
+            {"core": "pcee2", "option_key": file_key, "value": stored},
+        ),
+    )
+
+
+def _pcee2_unnamed_slots(mode: str, slot1: bool, slot2: bool) -> tuple[str, ...] | None:
+    """The slots whose cards PCEE2's nameless card folder holds (#577 D23, D24).
+
+    Where the folder cannot be listed, the switched-on slots. Under a
+    standalone PCSX2.ini the two main slots still follow the switches, set
+    after the ini is merged (Libretro.cpp:1057-1060, ReadCoreOptions at :2093
+    at 340ce04), but the ini's own multitap entries may open cards beside
+    them wherever ``pcsx2_multitap`` enables the port (:957-961;
+    Pcsx2Config.cpp:2095-2096), and atlas reads neither, so the complete set
+    is not established.
+    """
+    if mode == _PCEE2_STANDALONE_INI_MODE:
+        return None
+    if mode == _PCEE2_FOLDER_UNLISTED:
+        return tuple(word for word, enabled in zip(_PCEE2_SLOT_WORDS, (slot1, slot2)) if enabled)
+    return ()
+
+
+def _pcee2(reading: RuleReading) -> ModeChoice:
+    switches = tuple(reading.option_values[enable] for enable, _, _ in _PCEE2_SLOTS)
+    pairs = tuple((enable, value) for (enable, _, _), value in zip(_PCEE2_SLOTS, switches))
+    missing = _require_values("pcee2", pairs)
+    if missing:
+        return ModeChoice(None, caveats=missing)
+    alien = _refuse_alien("pcee2", tuple((key, value, _PCEE2_TOGGLES) for key, value in pairs))
+    if alien:
+        return ModeChoice(None, caveats=alien)
+    slot1, slot2 = (value == _PCEE2_ENABLED for value in switches)
+    # An ini that cannot be read, or whose presence cannot be told, may be
+    # there all the same, so only an established absence lets the names stand.
+    ini = reading.system_file(_PCEE2_STANDALONE_INI).status != FILE_ABSENT
+    files = reading.system_files(_PCEE2_CARD_FOLDER)
+    listed = files is not None
+    mode = _pcee2_mode(slot1, slot2, listed=listed, ini=ini)
+    flips = (
+        (_pcee2_mode(not slot1, slot2, listed=listed, ini=ini), _PCEE2_SLOTS[0][0], not slot1),
+        (_pcee2_mode(slot1, not slot2, listed=listed, ini=ini), _PCEE2_SLOTS[1][0], not slot2),
+    )
+    alternatives = tuple(
+        (other, ((key, _PCEE2_ENABLED if on else _PCEE2_DISABLED),))
+        for other, key, on in flips
+        if other != mode
+    )
+    if files is None or mode in _PCEE2_NO_FILL:
+        return ModeChoice(mode, alternatives=alternatives, unnamed_slots=_pcee2_unnamed_slots(mode, slot1, slot2))
+    offered = _pcee2_offered(files)
+    names: list[str] = []
+    caveats: list[Caveat] = []
+    handed: dict[str, str] = {}
+    read_by: dict[str, list[str]] = {}
+    for slot_word, (_, file_key, default), on in zip(_PCEE2_SLOT_WORDS, _PCEE2_SLOTS, (slot1, slot2)):
+        if not on:
+            continue
+        name, passed_over = _pcee2_card(reading, file_key, default, offered)
+        names.append(name)
+        read_by.setdefault(name, []).append(slot_word)
+        caveats.extend(passed_over)
+        if offered:
+            handed[file_key] = name
+    return ModeChoice(
+        mode,
+        alternatives=alternatives,
+        caveats=tuple(caveats),
+        fills={TEMPLATE_MEMORY_CARD_FILE: tuple(dict.fromkeys(names))},
+        handed=handed,
+        fill_slots={TEMPLATE_MEMORY_CARD_FILE: {name: tuple(words) for name, words in read_by.items()}},
+    )
+
+
+# ---------------------------------------------------------------------------
+# dolphin — the libretro Dolphin core keeps one user tree below the save
+# directory (Boot.cpp:61-69 at libretro/dolphin fd1aca3a), and which part of it
+# a game saves into is the console its disc is for: a GameCube game into the
+# memory-card tree, a Wii game into the NAND. The core tells the two apart by
+# the disc's own header, which nothing here reads, so the rule takes the system
+# the question names. The tree below each part is stated in code
+# (atlas.installations), because the card format cannot carry a NAND path keyed
+# by a title id or a card folder keyed by a region.
+# ---------------------------------------------------------------------------
+
+_DOLPHIN_CORE_MODES = {"gc": "gamecube", "wii": "wii"}
+
+
+def _dolphin(reading: RuleReading) -> ModeChoice:
+    system = reading.system
+    if system is None:
+        return ModeChoice(
+            None,
+            caveats=(
+                _mode_unestablished(
+                    "dolphin",
+                    REASON_CONTENT_CLASS_UNNAMED,
+                    "which part of the core's user tree a game saves into depends on the console "
+                    "its disc is for (the GameCube memory cards or the Wii NAND), and the question "
+                    "named no system",
+                ),
+            ),
+        )
+    mode = _DOLPHIN_CORE_MODES.get(system)
+    if mode is None:
+        return ModeChoice(
+            None,
+            caveats=(
+                _mode_unestablished(
+                    "dolphin",
+                    REASON_CONTENT_CLASS_UNRECORDED,
+                    f"the system {system!r} is neither of the two consoles the core's tree is "
+                    "recorded for (gc, wii)",
+                    system=system,
+                ),
+            ),
+        )
+    return ModeChoice(mode)
+
+
 # The registry the card loader validates against: a card stating a
 # ``governing_rule`` must have its function here, and the test suite holds
 # the mirror claim — a rule with no card would be code describing nothing.
@@ -2427,4 +2691,6 @@ RULES: Mapping[str, Callable[[RuleReading], ModeChoice]] = {
     "puae": _puae_rule("puae"),
     "puae2021": _puae_rule("puae2021"),
     "opera": _opera,
+    "pcee2": _pcee2,
+    "dolphin": _dolphin,
 }

@@ -4,7 +4,7 @@
  * Anything related to RomM save synchronization lives here.
  */
 
-import type { RommErrorReason } from "./reasons";
+import type { RommErrorReason, WireReasonSubset } from "./reasons";
 
 export interface SaveSyncSettings {
   save_sync_enabled: boolean;
@@ -26,6 +26,11 @@ export interface SyncConflict {
   local_mtime: string | null;
   local_size: number | null;
   created_at: string;
+}
+
+/** Payload of the `pre_launch_sync_started` event: the sync before a start of this ROM has begun. */
+export interface PreLaunchSyncStartedEvent {
+  rom_id: number;
 }
 
 export interface DeviceSyncInfo {
@@ -93,6 +98,10 @@ export interface SaveStatus {
    *  reason other than an unreachable RomM (backend `SyncEngine.live_device_id`),
    *  so nothing was listed. */
   server_query_reason?: RommErrorReason | "device_not_registered" | null;
+  /** Whether RomM holds a save for this ROM in any slot; false as well where the query failed. */
+  server_has_saves?: boolean;
+  /** True where a save sits beside the ROM, so nothing was probed and no sync carries it. */
+  savefiles_in_content_dir?: boolean;
   /** True when the active slot's current save spans more than one distinct
    *  file (e.g. Sega Saturn `.bkr`/`.bcr`/`.smpc`). Those siblings are
    *  components of one game state, not prior versions — so the frontend
@@ -105,14 +114,6 @@ export interface SaveStatus {
   /** False when per-version rollback is unavailable for the slot — currently
    *  only for multi-file saves (mirrors `!multi_file`). */
   rollback_supported?: boolean;
-  /** True when the emulator's answer puts a save Tender could otherwise
-   *  sync beside the game file, outside what Tender syncs, so save sync is
-   *  unsupported. Any other refusal — a save inside the game file, writes
-   *  discarded — is not this case. Read off the local machine, so it is correct
-   *  even when the server is unreachable (independent of `server_query_failed`).
-   *  In this case `files` is `[]` and `save_sync_display` reports the "off"
-   *  state. */
-  savefiles_in_content_dir?: boolean;
 }
 
 export interface SaveSlotSummary {
@@ -168,6 +169,49 @@ interface SaveSetupSlotInfo {
   latest_updated_at: string | null;
 }
 
+/** A reason a game's sync is refused with by its save answer alone (backend `refuse_unsyncable`). */
+export type SyncRefusalReason = WireReasonSubset<
+  "save_shape_unsupported" | "savefiles_in_content_dir" | "saves_root_missing"
+>;
+
+/** Whether a game's saves sync, with no device registration and no save listing (backend `get_save_sync_availability`). */
+export interface SaveSyncAvailability {
+  available: boolean;
+  // Whether the game is downloaded; a game that is not is asked about the path it would be downloaded to.
+  installed: boolean;
+  // False where the reading established nothing about the saves (no path could be formed, or the emulator's answer
+  // could not be established), so a refusal there says nothing of whether they would sync.
+  established: boolean;
+  // The label of the entry the game starts with, as the emulator menu shows it; `null` where it has none.
+  emulator_label: string | null;
+  // Present only where `available` is false: the refusal the game's sync is refused with.
+  reason?: SyncRefusalReason;
+  message?: string;
+  // The same refusal in a few words, for a surface with no room for the sentence.
+  short_message?: string;
+}
+
+/** One save file this device holds for a game (backend `get_local_save_files`). */
+export interface LocalSaveFile {
+  filename: string;
+  directory: string;
+  size: number;
+  // When it last changed, as an ISO-8601 time.
+  modified_at: string;
+}
+
+/** This device's save files for a game, read without RomM: what the save surface lists while save sync is off. */
+export interface LocalSaveFiles {
+  // Whether a sync would carry the game's saves; where it would not, the refusal stands beside it and `files` is empty.
+  available: boolean;
+  // Whether the game is downloaded; a game that is not lists no files.
+  installed: boolean;
+  files: LocalSaveFile[];
+  // Present only where `available` is false: the refusal the game's sync is refused with.
+  reason?: SyncRefusalReason;
+  message?: string;
+}
+
 export interface SaveSetupInfo {
   has_local_saves: boolean;
   local_files: Array<{ filename: string; size: number }>;
@@ -184,19 +228,24 @@ export interface SaveSetupInfo {
   // for any other answer RomM gave, worded in `message`, and
   // "device_not_registered" where the device could not be registered for a
   // reason other than an unreachable RomM (backend `SyncEngine.live_device_id`),
-  // so nothing was listed. See backend
-  // `get_save_setup_info`.
+  // so nothing was listed. "sync_unavailable" is no failure: the game's saves
+  // are ones no sync carries, so there is no slot to set up and nothing was
+  // asked of RomM. See backend `get_save_setup_info`.
   recommended_action:
     | "auto_confirm_default"
     | "show_wizard"
     | "server_unreachable"
     | "not_found"
     | "romm_refused"
-    | "device_not_registered";
+    | "device_not_registered"
+    | "sync_unavailable";
   // True whenever that query failed, any way — for call sites routing on a
   // boolean rather than the enum.
   server_query_failed?: boolean;
-  // Present with "romm_refused" only: what RomM answered, worded by `classify_error`.
+  // Present with "sync_unavailable" only: the reason the game's sync is refused with.
+  reason?: SyncRefusalReason;
+  // Present with "romm_refused" (what RomM answered, worded by `classify_error`)
+  // and with "sync_unavailable" (the sentence the game's sync is refused with).
   message?: string;
 }
 

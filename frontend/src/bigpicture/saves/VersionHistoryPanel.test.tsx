@@ -3,10 +3,12 @@ import { describe, it, expect, beforeEach, vi } from "vitest";
 import { render, fireEvent, waitFor, act } from "@testing-library/react";
 import { createElement } from "react";
 import { VersionHistoryPanel } from "./VersionHistoryPanel";
+import { SlotPanel } from "./SlotPanel";
 import * as backend from "../../api/backend";
 import { toaster } from "../../api/host";
 import { showSyncConflictModal } from "../../shared/SyncConflictModal";
-import type { SaveVersionEntry, RollbackStatus } from "../../types";
+import type { SaveVersionEntry, RollbackStatus, SaveFileStatus, SaveStatus } from "../../types";
+import { lineWithText, throbberIn } from "../../test-utils/throbber";
 
 // Override the global DialogButton stub so it forwards `disabled` and we can
 // assert it. The global stub only wires onClick.
@@ -54,6 +56,27 @@ const flushAsync = () =>
   act(async () => {
     await new Promise((r) => setTimeout(r, 0));
   });
+
+async function renderWithPendingRestore(versions: SaveVersionEntry[] = [makeVersion()]) {
+  vi.mocked(backend.savesListFileVersions).mockResolvedValue({ status: "ok", versions });
+  let resolver: ((v: RollbackStatus) => void) | null = null;
+  vi.mocked(backend.savesRollbackToVersion).mockImplementation(
+    () =>
+      new Promise((res) => {
+        resolver = res;
+      }),
+  );
+  const utils = render(<VersionHistoryPanel {...defaultProps()} />);
+  fireEvent.click(utils.getByText("Previous Versions"));
+  await flushAsync();
+  return {
+    ...utils,
+    resolveRestore: (v: RollbackStatus) => {
+      if (!resolver) throw new Error("restore has not started");
+      resolver(v);
+    },
+  };
+}
 
 describe("VersionHistoryPanel", () => {
   beforeEach(() => {
@@ -126,6 +149,23 @@ describe("VersionHistoryPanel", () => {
     expect(container.textContent).toContain("Loading...");
     resolveFetch({ status: "ok", versions: [] });
     await flushAsync();
+  });
+
+  it("puts the throbber beside Loading... while the fetch is in flight, and none once it answered", async () => {
+    let resolveFetch: (v: { status: "ok"; versions: SaveVersionEntry[] }) => void = () => undefined;
+    vi.mocked(backend.savesListFileVersions).mockImplementation(
+      () =>
+        new Promise((res) => {
+          resolveFetch = res;
+        }),
+    );
+    const { getByText, container } = render(<VersionHistoryPanel {...defaultProps()} />);
+    fireEvent.click(getByText("Previous Versions"));
+    await flushAsync();
+    expect(throbberIn(lineWithText(container, "Loading..."))).not.toBeNull();
+    resolveFetch({ status: "ok", versions: [] });
+    await flushAsync();
+    expect(container.querySelector('[data-testid="spinner"]')).toBeNull();
   });
 
   it("shows 'No older versions available' when the list is empty", async () => {
@@ -279,12 +319,16 @@ describe("VersionHistoryPanel", () => {
       fireEvent.click(getByText("Restore"));
       await flushAsync();
       await flushAsync();
+      expect(backend.savesRollbackToVersion).toHaveBeenCalledWith(1, "default", 11);
       expect(vi.mocked(toaster.toast)).toHaveBeenCalledWith(
         expect.objectContaining({ title: "Tender", body: expect.stringContaining("Save restored") }),
       );
       expect(onRestored).toHaveBeenCalledTimes(1);
-      // Collapsed again — chevron is ▸
+      // Collapsed again — chevron is ▸, and re-expanding refetches cleared versions
       await waitFor(() => expect(container.textContent).toContain("▸"));
+      fireEvent.click(getByText("Previous Versions"));
+      await flushAsync();
+      expect(backend.savesListFileVersions).toHaveBeenCalledTimes(2);
     });
 
     it("status 'conflict_blocked' opens the sync conflict modal and lets the modal own the feedback (no panel toast)", async () => {
@@ -330,15 +374,27 @@ describe("VersionHistoryPanel", () => {
       );
     });
 
+    async function expandAndClickRestore(
+      mockResult: RollbackStatus | Error,
+      props: Partial<React.ComponentProps<typeof VersionHistoryPanel>> = {},
+    ) {
+      if (mockResult instanceof Error) {
+        vi.mocked(backend.savesRollbackToVersion).mockRejectedValue(mockResult);
+      } else {
+        vi.mocked(backend.savesRollbackToVersion).mockResolvedValue(mockResult);
+      }
+      const utils = await expand(props);
+      fireEvent.click(utils.getByText("Restore"));
+      await flushAsync();
+      await flushAsync();
+      return utils;
+    }
+
     it("status 'preflight_failed' toasts the first error detail", async () => {
-      vi.mocked(backend.savesRollbackToVersion).mockResolvedValue({
+      await expandAndClickRestore({
         status: "preflight_failed",
         errors: ["upload failed: timeout"],
       });
-      const { getByText } = await expand();
-      fireEvent.click(getByText("Restore"));
-      await flushAsync();
-      await flushAsync();
       expect(vi.mocked(toaster.toast)).toHaveBeenCalledWith(
         expect.objectContaining({ body: "Sync failed before restore: upload failed: timeout" }),
       );
@@ -508,40 +564,46 @@ describe("VersionHistoryPanel", () => {
     });
 
     it("says a restore that threw could not be confirmed, with the error's message as the subtext", async () => {
-      vi.mocked(backend.savesRollbackToVersion).mockRejectedValue(new Error("boom"));
-      const { getByText } = await expand();
-      fireEvent.click(getByText("Restore"));
-      await flushAsync();
-      await flushAsync();
-      expect(vi.mocked(toaster.toast)).toHaveBeenCalledWith(
-        expect.objectContaining({ body: "Couldn't confirm the restore.", subtext: "boom" }),
-      );
-      expect(vi.mocked(backend.debugLog)).toHaveBeenCalledWith(expect.stringContaining("restore error"));
-      // The row is released for another try.
-      expect(getByText("Restore")).not.toBeDisabled();
+      const warnSpy = vi.spyOn(backend, "logWarn").mockImplementation(() => undefined);
+      try {
+        const { getByText } = await expandAndClickRestore(new Error("boom"));
+        expect(vi.mocked(toaster.toast)).toHaveBeenCalledWith(
+          expect.objectContaining({ body: "Couldn't confirm the restore.", subtext: "boom" }),
+        );
+        expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("restore error"));
+        // The row is released for another try.
+        expect(getByText("Restore")).not.toBeDisabled();
+      } finally {
+        warnSpy.mockRestore();
+      }
     });
   });
 
   it("Restore button is disabled while a restore is in flight", async () => {
-    vi.mocked(backend.savesListFileVersions).mockResolvedValue({
-      status: "ok",
-      versions: [makeVersion()],
-    });
-    let resolveRestore: (v: RollbackStatus) => void = () => undefined;
-    vi.mocked(backend.savesRollbackToVersion).mockImplementation(
-      () =>
-        new Promise((res) => {
-          resolveRestore = res;
-        }),
-    );
-    const { getByText } = render(<VersionHistoryPanel {...defaultProps()} />);
-    fireEvent.click(getByText("Previous Versions"));
+    const { getAllByRole, resolveRestore } = await renderWithPendingRestore([
+      makeVersion({ id: 11, file_name: "save-v1.srm" }),
+      makeVersion({ id: 12, file_name: "save-v2.srm" }),
+    ]);
+    fireEvent.click(getAllByRole("button", { name: "Restore" })[0]!);
     await flushAsync();
-    fireEvent.click(getByText("Restore"));
-    await flushAsync();
-    expect(getByText("Restoring...")).toBeDisabled();
+    for (const btn of getAllByRole("button", { name: /^Restor/ })) {
+      expect(btn).toBeDisabled();
+    }
     resolveRestore({ status: "ok" });
     await flushAsync();
+  });
+});
+
+describe("VersionHistoryPanel — the throbber on Restore", () => {
+  it("stands beside Restoring... while the restore is in flight, and leaves with it", async () => {
+    const { getByText, container, resolveRestore } = await renderWithPendingRestore();
+    expect(throbberIn(getByText("Restore"))).toBeNull();
+    fireEvent.click(getByText("Restore"));
+    await flushAsync();
+    expect(throbberIn(getByText("Restoring..."))).not.toBeNull();
+    resolveRestore({ status: "ok" });
+    await flushAsync();
+    expect(container.querySelector('[data-testid="spinner"]')).toBeNull();
   });
 });
 
@@ -617,5 +679,195 @@ describe("VersionHistoryPanel — self-refresh on romm_data_changed", () => {
 
     // Cleanup ran: the post-unmount event reached no listener, so no refetch.
     expect(vi.mocked(backend.savesListFileVersions)).toHaveBeenCalledTimes(1);
+  });
+
+  it("clears loading when invalidated offline so reconnecting refetches instead of staying stuck on Loading...", async () => {
+    let resolveFirst!: (v: Awaited<ReturnType<typeof backend.savesListFileVersions>>) => void;
+    vi.mocked(backend.savesListFileVersions)
+      .mockImplementationOnce(
+        () =>
+          new Promise((res) => {
+            resolveFirst = res;
+          }),
+      )
+      .mockResolvedValueOnce({ status: "ok", versions: [makeVersion({ id: 2 })] });
+
+    const { getByText, container, rerender } = render(<VersionHistoryPanel {...defaultProps({ isOffline: false })} />);
+    fireEvent.click(getByText("Previous Versions"));
+    expect(vi.mocked(backend.savesListFileVersions)).toHaveBeenCalledTimes(1);
+
+    rerender(<VersionHistoryPanel {...defaultProps({ isOffline: true })} />);
+    dispatchDataChanged(1);
+    await act(async () => {
+      resolveFirst({ status: "ok", versions: [makeVersion({ id: 1 })] });
+    });
+
+    rerender(<VersionHistoryPanel {...defaultProps({ isOffline: false })} />);
+    await waitFor(() => expect(vi.mocked(backend.savesListFileVersions)).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(container.textContent).toContain("Previous Versions (1)"));
+  });
+
+  it("re-binds version history fetch and save_sync listener when romId changes in place", async () => {
+    vi.mocked(backend.savesListFileVersions).mockResolvedValue({ status: "ok", versions: [makeVersion({ id: 1 })] });
+    const { getByText, rerender } = render(<VersionHistoryPanel {...defaultProps({ romId: 1 })} />);
+    fireEvent.click(getByText("Previous Versions"));
+    await waitFor(() =>
+      expect(vi.mocked(backend.savesListFileVersions)).toHaveBeenCalledWith(1, "default", "save.srm"),
+    );
+
+    rerender(<VersionHistoryPanel {...defaultProps({ romId: 2 })} />);
+    dispatchDataChanged(2);
+
+    await waitFor(() =>
+      expect(vi.mocked(backend.savesListFileVersions)).toHaveBeenCalledWith(2, "default", "save.srm"),
+    );
+  });
+
+  it("still invokes onRestored when unmounted before savesRollbackToVersion resolves", async () => {
+    vi.mocked(backend.savesListFileVersions).mockResolvedValue({
+      status: "ok",
+      versions: [makeVersion({ id: 11 })],
+    });
+    let resolveRestore!: (v: RollbackStatus) => void;
+    vi.mocked(backend.savesRollbackToVersion).mockImplementationOnce(
+      () =>
+        new Promise((res) => {
+          resolveRestore = res;
+        }),
+    );
+    const onRestored = vi.fn();
+    const { getByText, unmount } = render(<VersionHistoryPanel {...defaultProps({ onRestored })} />);
+    fireEvent.click(getByText("Previous Versions"));
+    await flushAsync();
+    fireEvent.click(getByText("Restore"));
+
+    unmount();
+    resolveRestore({ status: "ok" });
+    await flushAsync();
+
+    expect(onRestored).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("VersionHistoryPanel — a change of ROM in its slot panel", () => {
+  // The panel's key is given where its slot panel renders it, so these render it there.
+  const file: SaveFileStatus = {
+    filename: "save.srm",
+    local_path: "/data/save.srm",
+    local_hash: "h",
+    local_mtime: "2025-06-15T10:00:00Z",
+    local_size: 100,
+    server_save_id: 5,
+    server_file_name: null,
+    server_emulator: null,
+    server_updated_at: null,
+    server_size: null,
+    last_sync_at: null,
+    status: "synced",
+  };
+
+  function activeSlot(romId: number) {
+    const saveStatus: SaveStatus = {
+      rom_id: romId,
+      files: [file],
+      playtime: {
+        total_seconds: 0,
+        session_count: 0,
+        last_session_start: null,
+        last_session_duration_sec: null,
+        last_played: null,
+      },
+      device_id: "dev",
+      last_sync_check_at: null,
+    };
+    return (
+      <SlotPanel
+        romId={romId}
+        slot={{ slot: "default", source: "server", count: 1, latest_updated_at: null }}
+        isActive={true}
+        defaultExpanded={true}
+        saveStatus={saveStatus}
+        conflicts={[]}
+        noSaveLine="No save yet."
+        isOffline={false}
+        onSlotSwitched={vi.fn()}
+        onVersionRestored={vi.fn()}
+        onSlotDeleted={vi.fn()}
+        onCopy={vi.fn()}
+      />
+    );
+  }
+
+  const listFor: Record<number, SaveVersionEntry[]> = {
+    1: [makeVersion({ id: 11, file_name: "rom1-v1.srm" })],
+    2: [makeVersion({ id: 21, file_name: "rom2-v1.srm" })],
+  };
+
+  function buttonWithText(root: HTMLElement, text: string): HTMLElement {
+    const found = Array.from(root.querySelectorAll<HTMLElement>("button")).find((b) => b.textContent.includes(text));
+    if (!found) throw new Error(`no button reading ${text}`);
+    return found;
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(backend.savesListFileVersions).mockImplementation((romId) =>
+      Promise.resolve({ status: "ok", versions: listFor[romId] ?? [] }),
+    );
+  });
+
+  it("closes the list, and reads it again for the new ROM when it is opened", async () => {
+    const { container, rerender } = render(activeSlot(1));
+    fireEvent.click(buttonWithText(container, "Previous Versions"));
+    await waitFor(() => expect(container.textContent).toContain("rom1-v1.srm"));
+
+    rerender(activeSlot(2));
+    await flushAsync();
+    expect(container.textContent).not.toContain("rom1-v1.srm");
+
+    fireEvent.click(buttonWithText(container, "Previous Versions"));
+    await waitFor(() => expect(container.textContent).toContain("rom2-v1.srm"));
+    expect(vi.mocked(backend.savesListFileVersions)).toHaveBeenLastCalledWith(2, "default", "save.srm");
+  });
+
+  it("never sends a version id from the previous ROM's list with a Restore", async () => {
+    vi.mocked(backend.savesRollbackToVersion).mockResolvedValue({ status: "ok" });
+    const { container, rerender } = render(activeSlot(1));
+    fireEvent.click(buttonWithText(container, "Previous Versions"));
+    await waitFor(() => expect(container.textContent).toContain("rom1-v1.srm"));
+
+    rerender(activeSlot(2));
+    await flushAsync();
+    expect(container.textContent).not.toContain("#11");
+    fireEvent.click(buttonWithText(container, "Previous Versions"));
+    await waitFor(() => expect(container.textContent).toContain("rom2-v1.srm"));
+    fireEvent.click(buttonWithText(container, "Restore"));
+    await flushAsync();
+
+    expect(vi.mocked(backend.savesRollbackToVersion)).toHaveBeenCalledExactlyOnceWith(2, "default", 21);
+  });
+
+  it("does not show a list read for the previous ROM that lands after the change", async () => {
+    let answerOldRead: (versions: SaveVersionEntry[]) => void = () => undefined;
+    vi.mocked(backend.savesListFileVersions).mockImplementationOnce(
+      () =>
+        new Promise((res) => {
+          answerOldRead = (versions) => res({ status: "ok", versions });
+        }),
+    );
+    const { container, rerender } = render(activeSlot(1));
+    fireEvent.click(buttonWithText(container, "Previous Versions"));
+    await flushAsync();
+
+    rerender(activeSlot(2));
+    await act(async () => {
+      answerOldRead(listFor[1] ?? []);
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(container.textContent).not.toContain("rom1-v1.srm");
+
+    fireEvent.click(buttonWithText(container, "Previous Versions"));
+    await waitFor(() => expect(container.textContent).toContain("rom2-v1.srm"));
+    expect(container.textContent).not.toContain("rom1-v1.srm");
   });
 });

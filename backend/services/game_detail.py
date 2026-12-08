@@ -17,8 +17,10 @@ from typing import TYPE_CHECKING, Any, cast
 
 from domain.achievements import AchievementSummary
 from domain.bios_status import BIOS_LABEL_UNKNOWN, BIOS_LEVEL_UNKNOWN
+from domain.emulator_choice import starting_entry
 from domain.emulator_sources import RETRODECK
-from domain.platform_names import decode_platform_names
+from domain.platform_names import PLATFORM_NAMES_KEY, platform_display_name
+from domain.platform_system import PlatformKeys
 from domain.retrodeck_folders import FolderRefused
 from domain.save_status import compute_save_sync_display
 from lib.path_safety import PathTraversalError, safe_join
@@ -42,12 +44,6 @@ if TYPE_CHECKING:
         RetroDeckFolders,
         UnitOfWorkFactory,
     )
-
-# kv_config key for the offline ``platform_slug → name`` cache the library
-# sync refreshes every run. Read here so the game-detail panel shows "Super
-# Nintendo" rather than the bare "snes" slug. Mirrors
-# ``library.reporter._PLATFORM_NAMES_KEY``.
-_PLATFORM_NAMES_KEY = "platform_names"
 
 METADATA_TTL_SEC = 7 * 24 * 3600  # 7 days
 ACHIEVEMENT_TTL_SEC = 3600  # 1 hour
@@ -256,7 +252,9 @@ class GameDetailService:
             install = uow.rom_installs.get(rom_id)
             save_state = uow.rom_save_sync_states.get(rom_id)
             metadata_raw = uow.rom_metadata.get(rom_id)
-            platform_names = decode_platform_names(uow.kv_config.get(_PLATFORM_NAMES_KEY))
+            platform_name = platform_display_name(
+                uow.kv_config.get(PLATFORM_NAMES_KEY), rom.platform_fs_slug, rom.platform_slug
+            )
 
         rom_id_str = str(rom_id)
         platform_slug = rom.platform_slug
@@ -270,7 +268,9 @@ class GameDetailService:
         # the occupied one wins: it is the exact path this ROM would claim, so
         # there is nothing to search for. An installed ROM does neither.
         candidate_present = (
-            False if installed or target_occupied else self._candidate_probe(rom.platform_slug, rom.fs_name)
+            False
+            if installed or target_occupied
+            else self._candidate_probe(PlatformKeys.of(rom.platform_slug, rom.platform_fs_slug), rom.fs_name)
         )
 
         # Save sync
@@ -286,9 +286,6 @@ class GameDetailService:
             )
 
         metadata = self._project_metadata(metadata_raw)
-
-        # Platform display name from the offline cache, degrading to the slug.
-        platform_name = platform_names.get(platform_slug, platform_slug) if platform_slug else ""
 
         # No BIOS answer rides this payload. What an emulator wants is read off
         # the machine, and an answer read for a previous page open may not stand
@@ -315,6 +312,7 @@ class GameDetailService:
             "rom_id": rom_id,
             "rom_name": rom.name,
             "platform_slug": platform_slug,
+            "platform_fs_slug": rom.platform_fs_slug,
             "platform_name": platform_name,
             "installed": installed,
             "save_sync_enabled": save_sync_enabled,
@@ -337,9 +335,6 @@ class GameDetailService:
             "revision": rom.revision,
             "tags": list(rom.tags),
             "is_main_sibling": rom.is_main_sibling,
-            # Server-reported ROM size in bytes (#1395), surfaced read-only so the
-            # frontend can show the space a download needs. NULL = size unknown.
-            "fs_size_bytes": rom.fs_size_bytes,
             # Whether RomM held a file for the ROM at the last sync; the play
             # button says "No file on RomM" for one that is not installed.
             "has_file_on_disk": rom.has_file_on_disk,
@@ -381,10 +376,11 @@ class GameDetailService:
         """
         if not rom.fs_name or not rom.platform_slug:
             return False
-        platform = self._platform_systems.platform_system(rom.platform_slug, source=RETRODECK, ask_romm=False)
-        if platform.taken is None:
+        keys = PlatformKeys.of(rom.platform_slug, rom.platform_fs_slug)
+        platform = self._platform_systems.platform_system(keys, source=RETRODECK, ask_romm=False)
+        if platform.one_system is None:
             return False
-        folder = self._retrodeck_folders.download_folder(platform.taken)
+        folder = self._retrodeck_folders.download_folder(platform.one_system)
         if isinstance(folder, FolderRefused):
             return False
         try:
@@ -411,7 +407,9 @@ class GameDetailService:
         aggregates, only what the page's BIOS part stands on (the emulator
         entries and the delete counts among it); with no level and no status, a
         check that raised. A ROM that is gone or has no platform
-        ships neither a status nor the flag; nothing has been asked about it.
+        ships neither a status nor the flag; nothing has been asked about it. A
+        ROM whose platform's folder in RomM is not recorded yet — the sync
+        writes it — ships the flag with no status, as a check that raised.
         The frontend reads this contract as ``BiosAnswer`` in
         ``frontend/src/api/backend.ts``.
         """
@@ -429,20 +427,24 @@ class GameDetailService:
         platform_slug = rom.platform_slug
         if not platform_slug:
             return self._bios_answer()
+        platform_folder = rom.platform_fs_slug
+        if not platform_folder:
+            self._logger.info(f"No BIOS check for ROM {rom_id}: its platform's folder in RomM is not recorded yet")
+            return self._bios_answer(unknown=True)
 
-        # The BIOS filter keys off the per-game emulator (the pin over the
-        # system default), resolved by rom_id from the shared seam. The whole
-        # resolution goes over, not one field of it: the checker filters by its
-        # IDENTITY — the one field naming a standalone emulator as well as a
-        # libretro core, where ``active_core_for_rom`` would answer ``None`` for
-        # the first and send the page back to the platform's own pick — and
+        # The BIOS filter keys off the entry the game starts with (the pin over
+        # the default), resolved by rom_id from the shared seam — the CHOSEN
+        # entry, which the picker names too, whatever starting with it comes to.
+        # The whole entry goes over, not one field of it: the checker filters by its IDENTITY —
+        # the one field naming a standalone emulator as well as a libretro core,
+        # where ``active_core_for_rom`` would answer ``None`` for the first — and
         # names it by its LABEL, and a caller splitting those is how a page comes
         # to name one emulator and judge by another.
-        emulator = await self._loop.run_in_executor(None, self._active_core.active_emulator_for_rom, rom_id)
+        emulator = starting_entry(await self._loop.run_in_executor(None, self._active_core.resolve_rom, rom_id))
 
         try:
             bios = await self._bios_checker.check_platform_bios(
-                platform_slug, launching_emulator=emulator, rom_regions=rom.regions, install=install
+                platform_slug, platform_folder, launching_emulator=emulator, rom_regions=rom.regions, install=install
             )
         except Exception as e:
             self._logger.warning(f"BIOS status check failed for {platform_slug}: {e}")

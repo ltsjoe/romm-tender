@@ -27,6 +27,7 @@ import os
 
 import pytest
 
+from domain.platform_system import PLATFORM_IDS_KEY, KeptPlatform, encode_platform_ids
 from domain.rom_save_sync_state import RomSaveSyncState
 from lib.errors import RommConnectionError, RommNotFoundError
 from lib.list_result import ErrorCode
@@ -60,6 +61,7 @@ async def test_get_save_status_full_shape_and_partial_flag(harness):
         "save_resolution",
         "save_sync_display",
         "server_query_failed",
+        "server_has_saves",
         "server_query_reason",
         "multi_file",
         "component_files",
@@ -85,6 +87,7 @@ async def test_get_save_status_server_failure_keeps_full_payload(harness):
     # bare {success: False}. The frontend still renders local state.
     assert result["server_query_failed"] is True
     assert result["server_query_reason"] == "server_unreachable"
+    assert result["server_has_saves"] is False
     assert result["rom_id"] == 42
     assert "files" in result
     assert "save_sync_display" in result
@@ -417,7 +420,7 @@ async def test_get_slot_delete_info_server_failure_shape(harness):
 
 async def test_is_save_tracking_configured_unconfigured_shape(harness):
     result = harness.endpoints.is_save_tracking_configured(42)
-    assert result == {"configured": False, "active_slot": None}
+    assert result == {"configured": False, "active_slot": None, "setup_needed": False}
 
 
 async def test_is_save_tracking_configured_configured_shape(harness):
@@ -425,6 +428,15 @@ async def test_is_save_tracking_configured_configured_shape(harness):
     result = harness.endpoints.is_save_tracking_configured(42)
     assert result["configured"] is True
     assert result["active_slot"] == "main"
+
+
+async def test_is_save_tracking_configured_needs_a_setup_only_with_save_sync_on(harness):
+    assert harness.endpoints.is_save_tracking_configured(42)["setup_needed"] is False
+    enable_save_sync(harness)
+    assert harness.endpoints.is_save_tracking_configured(42)["setup_needed"] is True
+    seed_confirmed_slot(harness, 42, slot="main")
+    assert harness.endpoints.is_save_tracking_configured(42)["setup_needed"] is False
+    assert harness.romm.call_log == []
 
 
 # ── get_save_setup_info ──────────────────────────────────────────────────
@@ -461,6 +473,136 @@ async def test_get_save_setup_info_server_failure_carve_out(harness):
     assert result["recommended_action"] == "server_unreachable"
     assert result["server_query_failed"] is True
     assert result["server_slots"] == []
+
+
+def _missing_saves_root(harness, path: str) -> None:
+    from domain.save_answer import saves_root_missing_answer
+
+    harness.app.services.save_sync_service._rom_info._save_locations.answer_with(
+        "gba", saves_root_missing_answer(path=path, emulator="mGBA", content_installed=True, source="retrodeck")
+    )
+
+
+async def test_get_save_setup_info_sync_unavailable_shape(harness):
+    """A game whose saves no sync carries: the refusal and its finding, with empty listings (#2153)."""
+    enable_save_sync(harness)
+    seed_install(harness, 42)
+    _missing_saves_root(harness, "/run/media/deck/sd/retrodeck/saves")
+
+    result = await harness.endpoints.get_save_setup_info(42)
+
+    assert set(result.keys()) == {
+        "has_local_saves",
+        "local_files",
+        "server_slots",
+        "default_slot",
+        "slot_confirmed",
+        "active_slot",
+        "recommended_action",
+        "server_query_failed",
+        "reason",
+        "message",
+        "finding",
+        "source",
+        "emulator",
+    }
+    assert result["recommended_action"] == "sync_unavailable"
+    assert result["reason"] == "saves_root_missing"
+    assert result["server_slots"] == []
+
+
+# ── get_save_sync_availability ───────────────────────────────────────────
+
+
+async def test_get_save_sync_availability_of_a_game_that_syncs(harness):
+    enable_save_sync(harness)
+    seed_install(harness, 42)
+
+    assert await harness.endpoints.get_save_sync_availability(42) == {
+        "available": True,
+        "installed": True,
+        "established": True,
+        "emulator_label": None,
+    }
+
+
+async def test_get_save_sync_availability_of_a_game_that_cannot_sync(harness):
+    enable_save_sync(harness)
+    seed_install(harness, 42)
+    _missing_saves_root(harness, "/run/media/deck/sd/retrodeck/saves")
+
+    result = await harness.endpoints.get_save_sync_availability(42)
+
+    assert result == {
+        "available": False,
+        "installed": True,
+        "established": True,
+        "emulator_label": None,
+        "reason": "saves_root_missing",
+        "message": "Save sync is unavailable: the saves folder /run/media/deck/sd/retrodeck/saves does not exist.",
+        "finding": {"code": "saves-root-missing", "data": {"path": "/run/media/deck/sd/retrodeck/saves"}},
+        "source": "retrodeck",
+        "emulator": "mGBA",
+        "short_message": "Saves folder missing",
+    }
+
+
+async def test_get_save_sync_availability_of_a_game_not_downloaded_whose_platform_ids_are_kept_asks_romm_nothing(
+    harness,
+):
+    # The harness has no RetroDECK to download into, so there is no path to ask about: a refusal, never a guess.
+    enable_save_sync(harness)
+    seed_rom(harness, 42)
+    # The platform's ids were kept by the sync that listed the game.
+    with harness.uow_factory() as uow:
+        uow.kv_config.set(PLATFORM_IDS_KEY, encode_platform_ids({"gba": KeptPlatform(slug="gba", fs_slug="gba")}))
+
+    result = await harness.endpoints.get_save_sync_availability(42)
+
+    assert result["available"] is False
+    assert result["installed"] is False
+    assert result["established"] is False
+    assert result["reason"] == "save_shape_unsupported"
+    assert harness.romm.call_log == []
+
+
+# ── get_local_save_files ─────────────────────────────────────────────────
+
+
+async def test_get_local_save_files_with_save_sync_off_lists_the_save_asking_romm_nothing(harness):
+    seed_install(harness, 42)
+    _write_local_save(harness, system="gba", filename="game.srm", content=b"\x00" * 512)
+
+    result = await harness.endpoints.get_local_save_files(42)
+
+    assert set(result.keys()) == {"available", "installed", "files"}
+    assert result["available"] is True
+    assert result["installed"] is True
+    [save] = result["files"]
+    assert set(save.keys()) == {"filename", "directory", "size", "modified_at"}
+    assert save["filename"] == "game.srm"
+    assert save["directory"] == os.path.join(harness.saves_root, "gba")
+    assert save["size"] == 512
+    assert harness.romm.call_log == []
+
+
+async def test_get_local_save_files_of_a_game_that_cannot_sync(harness):
+    seed_install(harness, 42)
+    _missing_saves_root(harness, "/run/media/deck/sd/retrodeck/saves")
+
+    result = await harness.endpoints.get_local_save_files(42)
+
+    assert result == {
+        "available": False,
+        "installed": True,
+        "files": [],
+        "reason": "saves_root_missing",
+        "message": "Save sync is unavailable: the saves folder /run/media/deck/sd/retrodeck/saves does not exist.",
+        "finding": {"code": "saves-root-missing", "data": {"path": "/run/media/deck/sd/retrodeck/saves"}},
+        "source": "retrodeck",
+        "emulator": "mGBA",
+    }
+    assert harness.romm.call_log == []
 
 
 # ── get_save_sync_settings ───────────────────────────────────────────────

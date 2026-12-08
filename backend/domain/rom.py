@@ -4,7 +4,8 @@ Identity, the Steam-shortcut binding, and the external-service ids Tender
 resolves for a ROM. Created/updated atomically when a ROM is synced from RomM.
 ``platform_slug`` is a denormalized RomM slug, not a reference to a local
 Platform aggregate (none exists — see ADR-0003); the platform's display name is
-resolved live from RomM, not carried here.
+resolved live from RomM, not carried here. ``platform_fs_slug`` is the folder
+RomM keeps the platform in.
 """
 
 from __future__ import annotations
@@ -28,20 +29,6 @@ GoneEvidence = Literal["not_found", "delisted"]
 
 @cosmic_aggregate
 class Rom:
-    """One ROM as Tender tracks it locally (identity + shortcut binding).
-
-    ``sibling_group_key`` and the version dimensions (``regions`` / ``languages``
-    / ``revision`` / ``tags`` / ``is_main_sibling``), plus ``fs_size_bytes`` (the
-    server-reported ROM size, #1395) and ``has_file_on_disk`` (whether RomM holds
-    a file it can serve), are server-derived facts RomM supplies per ROM — the
-    sibling group this dump belongs to, how it differs from its siblings
-    (region/language/revision variants), how large it is, and whether there is
-    anything to download. They are set at construction from the fetch and
-    refreshed on every sync (they ride the sync UPSERT, unlike the user-pin
-    ``emulator_override`` / ``selected_disc``); no mutation verbs, as no local
-    flow changes them independently of a sync.
-    """
-
     rom_id: int
     platform_slug: str
     name: str
@@ -56,8 +43,9 @@ class Rom:
     artwork_checked_at: float | None = None
     ra_id: int | None = None
     emulator_override: str | None = None
+    emulator_override_source: str | None = None
     selected_disc: str | None = None
-    applied_launch_options: str | None = None
+    shortcut_applied: bool = False
     last_fetch_id: str | None = None
     sibling_group_key: str | None = None
     regions: tuple[str, ...] = ()
@@ -65,10 +53,10 @@ class Rom:
     revision: str = ""
     tags: tuple[str, ...] = ()
     is_main_sibling: bool = False
-    fs_size_bytes: int | None = None
     has_file_on_disk: bool = True
     delivered_through: DeliveryRoute | None = None
     gone_from_romm: GoneEvidence | None = None
+    platform_fs_slug: str | None = None
 
     @classmethod
     def synced(
@@ -82,10 +70,13 @@ class Rom:
         synced_at: str,
         igdb_id: int | None = None,
         version: VersionMetadata = _EMPTY_VERSION_METADATA,
-        fs_size_bytes: int | None = None,
         has_file_on_disk: bool = True,
+        platform_fs_slug: str | None = None,
     ) -> Rom:
         """Build a Rom synced from RomM at ISO timestamp ``synced_at``.
+
+        ``platform_fs_slug`` is the folder RomM keeps the ROM's platform in, as
+        the ROM's payload states it; empty counts as unknown (``None``).
 
         ``shortcut_app_id`` is ``None`` for a non-representative sibling — every
         fetched ROM is persisted for identity + version metadata (ADR-0021), but
@@ -114,8 +105,8 @@ class Rom:
             revision=version.revision,
             tags=version.tags,
             is_main_sibling=version.is_main_sibling,
-            fs_size_bytes=fs_size_bytes,
             has_file_on_disk=has_file_on_disk,
+            platform_fs_slug=platform_fs_slug or None,
         )
 
     def record_fetch_generation(self, fetch_id: str) -> None:
@@ -153,6 +144,25 @@ class Rom:
     def clear_gone_from_romm(self) -> None:
         """Drop the mark once RomM answered this ROM's exact id with the ROM itself."""
         self.gone_from_romm = None
+
+    def record_platform_folder(self, platform_folder: str) -> None:
+        """Record the ``fs_slug`` RomM answered this ROM's exact id with (#2452 D5).
+
+        An empty one names no platform and raises ``ValueError``.
+        """
+        if not platform_folder:
+            raise ValueError("platform_folder must not be empty")
+        self.platform_fs_slug = platform_folder
+
+    def follow_group(self, sibling_group_key: str) -> None:
+        """Take *sibling_group_key*, the key of the group this ROM follows while a sync does not fetch it.
+
+        Which group that is: :func:`domain.sibling_group.compute_group_keys_with_unfetched`.
+        An empty key names no group and raises ``ValueError``.
+        """
+        if not sibling_group_key:
+            raise ValueError("sibling_group_key must not be empty")
+        self.sibling_group_key = sibling_group_key
 
     def update_cover_path(self, path: str) -> None:
         """Record the local cover-art path once artwork has been written."""
@@ -192,7 +202,7 @@ class Rom:
         moves the binding here from the previous representative; the repository's
         collision-unbind then clears the old holder so the one-binding-per-appId
         rule (migration 003) holds. The shortcut's name/appId stay sticky — only
-        the binding (and the baked ``launch_options``) move. *app_id* must be a
+        the binding moves. *app_id* must be a
         positive Steam shortcut id.
         """
         if app_id <= 0:
@@ -212,6 +222,14 @@ class Rom:
         """
         self.chosen_sgdb_id = sgdb_id
 
+    def supersede_chosen_sgdb_game(self) -> None:
+        """Drop the SteamGridDB game the user chose, now that RomM's id has replaced it.
+
+        Whether RomM's id differs from the choice is the caller's to establish:
+        it may come from a pending sync rather than from ``sgdb_id``.
+        """
+        self.chosen_sgdb_id = None
+
     def begin_artwork_check(self, at: float) -> None:
         """Record that a check of this ROM's automatic artwork against SteamGridDB started at *at* (epoch seconds).
 
@@ -227,29 +245,33 @@ class Rom:
         """Stamp the resolved RetroAchievements id."""
         self.ra_id = ra_id
 
-    def pin_emulator_override(self, label: str) -> None:
-        """Pin a per-game emulator/core override to the core *label*.
+    def pin_emulator_override(self, label: str, *, source: str) -> None:
+        """Pin a per-game emulator/core override to the core *label* of the emulator source *source*.
 
         Stores the LABEL the user chose (e.g. ``"PCSX ReARMed"``), not a
-        resolved ``.so`` — the ``.so`` is resolved live at launch-bake time, so
-        the override survives RetroDECK/ES-DE default changes. A blank or
-        whitespace-only *label* is meaningless and raises ``ValueError``; clear
-        the override with :meth:`clear_emulator_override` instead.
+        resolved ``.so`` — the ``.so`` is resolved live at each start, so
+        the override survives RetroDECK/ES-DE default changes — and the kind of
+        the source whose catalogue it was chosen from, so a label that later
+        disappears from it can be named with it. A blank or whitespace-only
+        *label* is meaningless and raises ``ValueError``; clear the override
+        with :meth:`clear_emulator_override` instead.
         """
         stripped = label.strip()
         if not stripped:
             raise ValueError("emulator_override label must not be empty")
         self.emulator_override = stripped
+        self.emulator_override_source = source
 
     def clear_emulator_override(self) -> None:
         """Drop the per-game override so the ROM follows the system default."""
         self.emulator_override = None
+        self.emulator_override_source = None
 
     def pin_selected_disc(self, filename: str) -> None:
         """Pin the multi-disc launch target to the disc named *filename*.
 
         Stores the disc's basename (the stable selection key), not a resolved
-        path — the absolute path is re-derived live at launch-bake time, so the
+        path — the absolute path is re-derived live at each start, so the
         pin survives uninstall/reinstall and RetroDECK-home migration. A blank
         or whitespace-only *filename* is meaningless and raises ``ValueError``;
         clear the selection with :meth:`clear_selected_disc` instead.
@@ -263,18 +285,13 @@ class Rom:
         """Drop the disc pin so the ROM follows the default (m3u or disc 1)."""
         self.selected_disc = None
 
-    def record_applied_launch_options(self, launch_options: str) -> None:
-        """Record the ``launch_options`` last written to this ROM's Steam shortcut.
+    def record_shortcut_applied(self) -> None:
+        """Record that the sync applied this ROM's Steam shortcut (#2221 D17).
 
-        The delta-restricted apply (#1383) compares each item's freshly built
-        target ``launch_options`` against this recorded value to decide whether
-        the shortcut is already correct (skip) or must be re-applied (changed).
-        Written by the six recorded-state writer sites — sync ack-commit,
-        download-complete, adopt-complete, uninstall (records ``""``),
-        RetroDECK-home migration re-resolve, and version switch — each recording
-        the value it just had the frontend write onto the shortcut. ``""`` is the uninstalled placeholder,
-        not a missing value; ``None`` (never set here) is "unknown" and always
-        forces a re-apply. Excluded from the sync UPSERT (persisted only via the
-        pin-only ``set_applied_launch_options`` write path) so an unrelated
-        re-save never wipes it, mirroring :meth:`pin_emulator_override`."""
-        self.applied_launch_options = launch_options
+        The delta-restricted apply (#1383) skips a shortcut whose row is applied
+        and whose identity is unchanged; an unapplied row is always re-applied.
+        Only the sync's commit records it, for a binding target, and Force Full
+        Sync clears it on every row. Excluded from the sync UPSERT (persisted
+        only through ``set_shortcut_applied``) so an unrelated re-save never
+        wipes it, mirroring :meth:`pin_emulator_override`."""
+        self.shortcut_applied = True

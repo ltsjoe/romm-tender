@@ -29,9 +29,11 @@ without restating it. The width mechanism's decision record is
 | `frontend/src/bigpicture/DataManagementPage.tsx`, `data/`, `RemovedGamesCleanup.tsx`, `CleanupList.tsx`, `cleanupPlan.ts` | Data Management — the inventory rows, their panes and the page's state; the cleanup dialog, its list and the prediction of what a run would do                      |
 | `frontend/src/bigpicture/DownloadQueue.tsx`                                                                               | Downloads                                                                                                                                                           |
 | `frontend/src/bigpicture/library/`                                                                                        | The Library tabs: `usePlatformsPage`, `PlatformsTab`, `PlatformDetail`; `useCollectionsPage`, `collectionKinds`, `CollectionsTab`, `CollectionsDetail`              |
-| `frontend/src/bigpicture/bios/`                                                                                           | The BIOS part a platform's pane and a game's BIOS tab both draw: `BiosFiles` (table, marks, legend, buttons), `useBiosActions` (the presses), `useBiosFocus`        |
+| `frontend/src/bigpicture/bios/`                                                                                           | The BIOS part a platform's pane and a game's BIOS tab both draw: `BiosFiles` (table, buttons) and `useBiosFocus`, with marks and presses in `frontend/src/utils/`   |
 | `frontend/src/utils/deckyUiInternals.ts`                                                                                  | Honest typing for `@decky/ui` values that come from a webpack probe: the frame's class names, `Tabs`, `ScrollPanel`, the controller glyph                           |
-| `frontend/src/utils/qamExpansion.ts`                                                                                      | The panel's width: the expand and hide messages, the injected `max-width` rule, and the four paths that clear both                                                  |
+| `frontend/src/utils/qamExpansion.ts`                                                                                      | The panel's width: the expand and hide messages, the injected `max-width` rule and the four paths that clear both, and the call that installs the wrapper           |
+| `frontend/src/utils/qamWidthPatch.ts`                                                                                     | The wrapper on Steam's QAM host, the half decidable without Steam: the host, one render widened, the console lines                                                  |
+| `frontend/src/utils/installQamWidthPatch.ts`                                                                              | The wrapper's install, through Big Picture's document, the live fibers and `@decky/ui`'s `afterPatch`                                                               |
 | `frontend/src/bigpicture/layout/`                                                                                         | The wide-page frame: `WidePage` (the Back/title line, tabs, measured height, entry focus on a swap), `ScrollRegion`, `Columns`, `ListDetail`, `pane`                |
 | `frontend/src/utils/entryFocus.ts`                                                                                        | Which stop a body opens on, a page's declaration when that stop is not it, the rule for a body that swaps under the reader, and the `.focus()` + `gpfocus` pair     |
 | `frontend/src/utils/syncRunView.ts`                                                                                       | `useSyncRunView` — the run in flight as a page renders it: stage label, coarse bar, position within the running unit, fine-detail line, estimate, and the run's end |
@@ -217,14 +219,44 @@ How a page gets wide, measured on the device rather than read from documentation
 
 - Steam's main window holds the QAM in a sliding container: an absolutely positioned element as wide as the viewport and
   854 × 454 CSS px on the Deck — the 80 px above it is Steam's top bar — anchored right and pushed off-screen by
-  `transform: translateX(506px)`, so 348 px stay visible. Steam's `Expanded` class sets `translateX(0)`. Its class names
-  are hashed and there is no `ViewPlaceholder` to match on any more, so the container is found by geometry: absolutely
-  positioned, a transform set, at least 800 × 400. The class follows one MobX observable on the FriendsUI store, which
-  listens for `message` events on the SharedJSContext window — the window the panel's code runs in. A wide page posts
-  `{ message: "QamFriendsExpanded" }` to `window` on mount and `{ message: "QamFriendsHidden" }` when it lets go. The
-  target origin is always `window.origin`, which addresses the message to that window and always matches it. A
-  well-formed target origin that does not match is checked at delivery and the message is discarded in silence, so a
-  literal one would leave the panel simply never widening.
+  `transform: translateX(506px)`, so 348 px stay visible. That element carries the `ViewPlaceholder` class of
+  `quickAccessMenuClasses`, and the QAM's view is laid over it: Steam's own layout effect keeps the view's bounds on the
+  element. Steam's `Expanded` class, from the same class map, sets `translateX(0)`.
+- Steam's QAM host — the component that renders the placeholder — takes `Expanded` from one MobX observable on the
+  FriendsUI store, `qamFriendsExpanded`, **only while Friends is the active QAM tab** (`steamui/sp.js`, in both QAM
+  renderers; the flag is one of the class's sources there, not the only one). The store listens for `message` events on
+  the SharedJSContext window — the window the panel's code runs in. A wide page posts
+  `{ message: "QamFriendsExpanded" }` to `window` on mount and `{ message: "QamFriendsHidden" }` when it lets go; each
+  makes the host render once. The target origin is always `window.origin`, which addresses the message to that window
+  and always matches it. A well-formed target origin that does not match is checked at delivery and the message is
+  discarded in silence, so a literal one would leave the panel simply never widening.
+- On Tender's tab the flag alone widens nothing, so a wrapper on the host's render fills in for it
+  (`utils/qamWidthPatch.ts`, installed by `utils/installQamWidthPatch.ts`). While the flag is set, it adds `Expanded` to
+  the child the host hands the QAM's `browser` — the element the view follows — unless Steam has put it there already,
+  as it does on Friends; Steam's layout effect then moves the view itself, so nothing calls `SetBounds`, waits on a
+  timer or watches the placeholder's class. The flag is read from the store at every render, not kept by Tender: Steam
+  clears it on a QAM tab change before Tender's observer sees that change, so a flag of Tender's own would leave the
+  panel wide on another tab for any render in between, and a `message` listener runs only after Steam has rendered. The
+  host is found in `findSP()`'s document — Big Picture's main window — by walking up from a placeholder's fiber to the
+  first one whose props carry both `active` and `ModalManager`, and a placeholder whose host cannot be wrapped is passed
+  over for the next. The wrapper goes on through `@decky/ui`'s `afterPatch` on the host's `memo`, as the Quick Access
+  entry's and the game page's patches do, so it stacks with another program's patch on the same component and each can
+  be taken off in any order. The host is mounted as a simple `memo`, which carries its render function on the fiber
+  itself, so the mounted fiber and its alternate are pointed at the patched function as well, the adoption the
+  [Quick Access entry](#the-entry) makes for the same reason; a host mounted any other way is left alone. The install
+  runs each time a wide page widens the panel, wraps a host once, and is never taken back; the host lives until the JS
+  context is rebuilt. The wrapper calls no hooks, because it joins a host that is already mounted: a hook it called
+  would change the number of hooks that host calls from one render to the next, which React refuses. Where its own work
+  throws it answers with Steam's result unchanged. **Nothing checks afterwards that the panel widened**, and the cap
+  below is lifted either way, whatever the install answered or threw: a wrapper that stops applying leaves a wide page
+  cut off at its right edge. It leaves a trace in the console instead, in three cases, each written once per load for
+  each distinct reason: the install wrapped nothing (with the reason, Big Picture's window not being found among them —
+  the install runs only from a wide page inside the Quick Access panel, where that window exists, so not finding it is a
+  failed lookup), the flag was set and the host rendered no element to widen (with the part of the render that was not
+  as expected), and the wrapper's or the install's own work threw (with the error itself, so its stack is kept; a
+  throw's reason is where it was thrown and its error's name and message, so a second, different error from the same
+  place is written too). What the start-up check asks on its behalf, and what each miss costs, is under
+  [the start-up check](frontend-bundles.md#the-start-up-check).
 - Every tab's content panel carries `max-width: 300px`; only Steam's Friends panel lifts it. A wide page injects one
   stylesheet whose `:has()` rule lifts the cap for a marker class on the panel's own subtree. Class names come from
   `quickAccessMenuClasses`, which can be `undefined`; `[id^="quickaccess_content_"]` is the fallback selector. Steam
@@ -255,13 +287,14 @@ there is nothing to read a document's visibility off. It is asked through `utils
 copy of `@decky/ui`'s hook, because upstream's throws on that reading instead of answering — why a copy rather than a
 guard at the call site is written out at that module, along with what else it changes besides the guard.
 
-Steam moves the same flag on its own, in both directions, and neither is a bug in Tender. `OpenQuickAccessMenu` clears
-it (`SetQAMFriendsChatExpanded(false)`) on every QAM tab change away from Friends, which is a second net under Tender's
-own `ActiveTab` observer; and the Friends tab's list expands it from `onFocusWithin`, so Friends goes wide the moment
-gamepad focus enters it. A Friends panel that widens after a wide page closed is Steam doing that. Both are in
-`chunk~2dcc5aaf7.js` in Steam's own bundle, where the receiver is also visible: `OnMessage` on the FriendsUI store sets
-`m_bQamFriendsExpanded` from exactly the two messages Tender sends, and Steam's own senders post with the literal
-`"https://steamloopback.host"` — which is what `window.origin` is in the SharedJSContext.
+Steam moves the same flag on its own, in both directions, and neither is a bug in Tender. `MenuStore`'s
+`SetQuickAccessTab`, which `OpenQuickAccessMenu` goes through, clears it (`SetQAMFriendsChatExpanded(false)`) on every
+QAM tab change away from Friends, which is a second net under Tender's own `ActiveTab` observer; and the Friends tab's
+list (`FriendsListAndChatsSteamDeck`) expands it from `onFocusWithin`, so Friends goes wide the moment gamepad focus
+enters it. A Friends panel that widens after a wide page closed is Steam doing that. Both are in Steam's
+`steamui/sp.js`, where the receiver is also visible: `OnMessage` on the FriendsUI store sets `m_bQamFriendsExpanded`
+from exactly the two messages Tender sends, and Steam's own senders post with the literal `"https://steamloopback.host"`
+— which is what `window.origin` is in the SharedJSContext.
 
 Steam's tabbed page fills its parent instead of growing, and nothing in the QAM chain provides a height. A wide page
 therefore measures the space left below its header and takes that as its height; its regions scroll inside it. A
@@ -329,17 +362,17 @@ px of breathing room off its own measurement, which is why a page ended at y=752
 A QAM panel of Steam's own, measured in the same document, runs its content to its box with a gap of 0, so the constant
 went rather than being set to zero — room under a page belongs to that page's layout, where it can be seen and adjusted,
 not to a number the frame takes off every page's height. The second is Steam's, and it is **cancelled by an override
-rather than absorbed**: a tabbed page's content scroller carries `padding-bottom: 40px` (rule
-`._1X4dtbZ_AMX_DXT-SGiK01`), and that scroller sits inside the box `WidePage` measured and handed the tab as its height
-— so on Library the content stopped at y=712 inside a body of ours that ran to 752, a 40 px reserve taken out of a
-height the frame had already paid for. An untabbed page renders no such scroller and keeps none of it, which is why
-Library read as having a deeper band than Settings and Sync — the difference that was reported and could not be
-explained. The injected sheet zeroes the padding for a wide page of ours (`qamExpansion.ts`, written against the
-readable `_TabContentsScroll` rather than the hashed class, and degrading to Steam's padding if either name goes). With
-both gaps gone, Library's body measured 660 px and its content ran to y=764.0 against a panel box of 764.3,
-`scrollHeight` still equal to `clientHeight`. What the reader gets is 52 px on the tab's own scrolling region — the box
-the rows live in — measured on Library at 161.8 → 712 before and 161.8 → 764 after, a `clientHeight` of 550 against 602
-over the same 1570 px of content.
+rather than absorbed**: a tabbed page's content scroller carries `padding-bottom: 40px` (its `TabContentsScroll` class,
+`steamui/css/sp.css`), and that scroller sits inside the box `WidePage` measured and handed the tab as its height — so
+on Library the content stopped at y=712 inside a body of ours that ran to 752, a 40 px reserve taken out of a height the
+frame had already paid for. An untabbed page renders no such scroller and keeps none of it, which is why Library read as
+having a deeper band than Settings and Sync — the difference that was reported and could not be explained. The injected
+sheet zeroes the padding for a wide page of ours (`qamExpansion.ts`, written against the readable `_TabContentsScroll`
+rather than the hashed class, and degrading to Steam's padding if either name goes). With both gaps gone, Library's body
+measured 660 px and its content ran to y=764.0 against a panel box of 764.3, `scrollHeight` still equal to
+`clientHeight`. What the reader gets is 52 px on the tab's own scrolling region — the box the rows live in — measured on
+Library at 161.8 → 712 before and 161.8 → 764 after, a `clientHeight` of 550 against 602 over the same 1570 px of
+content.
 
 **No test here can see any of that.** happy-dom performs no layout, so `WidePage.test.tsx` pins the arithmetic — the
 height, and that the pull-up equals whatever overhang was measured — and `qamExpansion.test.tsx` pins that the override
@@ -541,9 +574,10 @@ glyphs overlap the labels. In the panel only Library has tabs; outside it, Tende
 component (§ The game page's tabs).
 
 On a page opened by a swap, entry focus lands in the content — the active tab's, so the list of a list-and-detail page —
-and the bumper glyphs follow, because Steam draws them only while gamepad focus is within the tabbed page. Entering a
-tabbed page the panel appeared with lands on the active tab instead ("Pages"), which is within the tabbed page too. Back
-stays reachable by moving up.
+and the bumper glyphs follow, because Steam draws them only while gamepad focus is within the tabbed page
+(`steamui/sp.js`: the `GamepadTabbedPage`'s `onFocusWithin` drives its tab row's `showGlyphs`). Entering a tabbed page
+the panel appeared with lands on the active tab instead ("Pages"), which is within the tabbed page too. Back stays
+reachable by moving up.
 
 **Entry focus belongs to the frame, on every wide page opened by a swap.** `WidePage` marks its root as placing its own,
 so the panel's router leaves the page alone rather than placing focus of its own, which would land on the Back chip
@@ -623,10 +657,14 @@ Tender's section on a RomM game's page ([frontend-bundles.md](frontend-bundles.m
 is not part of the panel, but its tabs are this same component: **GAME INFO**, **ACHIEVEMENTS**, **SAVES**, **BIOS** and
 **ARTWORK** are Steam's tabbed page (`bigpicture/GamePageTabs.tsx`), in that order (`buildPanelTabs`,
 `bigpicture/panelTabContent.tsx`). So L1 and R1, the wrap-around, the bumper glyphs, a tab switching as soon as focus
-lands on it, and each tab keeping where focus stood are Steam's. ACHIEVEMENTS is handed to it for a game
-RetroAchievements knows (an `ra_id`) and SAVES while save sync is on, so a tab that is not shown is not stepped onto
-either. Steam's own game page steps its own tabs with L1 and R1 the same way; on a RomM game Tender's section takes that
-panel's place, so nothing of Steam's is left handling the bumpers there (#2421 D2).
+lands on it, and each tab keeping where focus stood are Steam's. ACHIEVEMENTS is handed to it only for a game
+RetroAchievements knows (an `ra_id`), so a tab that is not shown is not stepped onto either. SAVES is handed to it with
+save sync on or off: the setting chooses its pane, the slots or this device's save files
+([save-file-sync-architecture.md](save-file-sync-architecture.md#this-devices-save-files-save-sync-off)), and switching
+it while the tab is open switches the pane. Steam's own game page steps its own tabs with L1 and R1 the same way; on a
+RomM game Tender's section takes that panel's place, so nothing of Steam's is left handling the bumpers there (#2421
+D2). SAVES carries a warning mark beside its title (Steam's `renderTabAddon`) for a downloaded game whose saves cannot
+sync, while save sync is on ([save-file-sync-architecture.md](save-file-sync-architecture.md#where-the-check-happens)).
 
 **Height and scrolling are Steam's game page's.** The tabbed page has no height of its own — its tab row and its content
 are positioned absolutely (`steamui/css/sp.css`, `GamepadTabbedPage`) — and Steam's game page passes
@@ -699,11 +737,11 @@ that root — an absolutely positioned element at the region's top left, which S
 and the size Steam takes for a row's ring (`GetBoundingRectForFocusRing` on its nav node) is the row's own box, which
 there was the column's full width and, for the first row, started at the region's top. Read from Steam's stylesheet
 rather than measured: the ring is the `FocusRing` class of the same module that exports `FocusRingRoot` (in
-`css/chunk~2dcc5aaf7.css` for the client this was read on — the chunk name changes between Steam builds, the module's
-two class names are how to find it again), a 2 px outline at a 2 px offset, so it reaches 4 px past every edge of what
-is focused, and the region clips it at its own box. The ring itself could not be observed through CEF — Steam draws it
-only in the active navigation context. So without the room, a row spanning its column loses both side edges of its ring,
-and the first and last rows their top and bottom edges too.
+`steamui/css/sp.css` under a hashed name Steam's build generates and nothing keeps stable; the module's two class names,
+in `steamui/sp.js`, are how to find it), a 2 px outline at a 2 px offset, so it reaches 4 px past every edge of what is
+focused, and the region clips it at its own box. The ring itself could not be observed through CEF — Steam draws it only
+in the active navigation context. So without the room, a row spanning its column loses both side edges of its ring, and
+the first and last rows their top and bottom edges too.
 
 **The room is the region's own padding**, not something inside it and not something on the outside of it. Outside is
 ruled out by the region's sideways clip, which is deliberate (`ScrollRegion`). Inside — a padded element between the
@@ -742,6 +780,30 @@ and gives its content 8 px less. Entry focus reads the DOM for stops and is unto
 tab does today), and the narrow pages sit in the Quick Access panel's own scroller. The removed-games cleanup dialog has
 two scrollers of its own — the dialog body and its details region (`bigpicture/RemovedGamesCleanup.tsx`). Whether a
 full-width row in any of these loses the edges of its ring has not been looked at.
+
+### Focus groups
+
+A `Focusable` holding focus stops or other focus groups is a **focus group**, and its `flow-children` prop names the way
+Steam's gamepad navigation moves between them. **Steam's parser knows six values: `column`, `column-reverse`, `row`,
+`row-reverse`, `grid` and `geometric`.** `row` and `row-reverse` move left and right, `column` and `column-reverse` up
+and down, `grid` and `geometric` both ways; a press the group does not move on goes to the group around it.
+
+**Any other value is dropped**: the parser logs a failed console assertion, `Unhandled flow-children: <value>`, and
+answers no layout — as it does for an absent or empty prop, which it drops without the assertion. A group with no layout
+takes one from its CSS each time it is asked, and none at all while it holds fewer than two focus stops or groups. Under
+`display: flex` the direction decides: `row` is a row, or a grid where it wraps with `flex-wrap: wrap` (`wrap-reverse`
+stays a row), `row-reverse` a reversed row, `column` a column and `column-reverse` a reversed column. `display: grid` is
+a grid, or geometric where it names template areas. Anything else, `inline-flex` and `inline-grid` included, is a column
+— unless its first element child floats (left a row, right a reversed row) or is inline or inline-block (a grid). So
+`horizontal`, `vertical` or `right` steers the way it reads only while the group's CSS points the same way, and turns
+with the CSS with no sign of it but that assertion in Steam's console.
+
+This is read in `steamui/sp.js`, not measured on the device: the parser is the switch that ends in the
+`Unhandled flow-children` assertion, and the fallback is the navigation node's `GetLayout`, which hands the element to a
+helper that reads its computed style. Module numbers are Steam's bundler output and nothing keeps them stable; the
+assertion's text and the method's name are how to find them again. The ESLint rule `tender/flow-children-value`
+(`frontend/eslint.config.js`) refuses any other value in a `.ts` or `.tsx` file under `frontend/src/`, and a value that
+is not a string literal.
 
 ### Columns
 
@@ -835,6 +897,62 @@ filters a list sits inline, above the list it filters** — Library › Collecti
 Other non-Steam games pane: its point is the result beside the field, narrowing as the reader types, and a modal would
 hide exactly that. What decides is what the reader has to see while typing, not how much room the keyboard wants.
 
+### Waiting
+
+**Every state in which the panel waits on work shows the throbber** — the spinning ring Play shows while it prepares a
+start — left of the label that says what is under way; the label keeps its words. One module draws it for the panel and
+the game page in Big Picture, `frontend/src/shared/Throbber.tsx`: `ThrobberLabel` beside a label, which leaves the label
+a text child of its control so that a button's text and accessible name stay the label's alone, and `Throbber` by itself
+where a place lays it out — a loading row, a count slot, a picker's grid. Two places draw the `romm-throbber` span
+themselves, both on the game page, where the play row's sheet is present: Play's own throbbers, and the line under an
+emulator menu entry while whether that emulator can start the game is still being read
+(`frontend/src/utils/emulatorMenu.tsx`).
+
+The desktop client's disc and version selector, PLAY, RESOLVE CONFLICT and DOWNLOAD (dev build only) show the same ring
+while a version switch is under way, and its Play button shows it where Big Picture's shows its throbber on a download
+or an uninstall: on STARTING..., on UNINSTALLING... and in cancel's place while a download unpacks. Its Saves card
+(`frontend/src/desktop/gameview/SaveManagementCard.tsx`, `frontend/src/desktop/gameview/DesktopSlotPanel.tsx`,
+`frontend/src/desktop/gameview/DesktopVersionHistory.tsx`, dev build only) shows it too when connecting to RomM, running
+a manual sync, deleting local saves, loading an inactive slot's saves, activating or deleting a slot, loading previous
+versions, and restoring a version. They draw it without that class: `frontend/src/desktop/gameview/SvgThrobber.tsx`
+turns an SVG with SMIL, because the class's keyframes would be a stylesheet on Steam's page outside the restoration
+ledger ([desktop-dom-architecture.md](desktop-dom-architecture.md)).
+
+The throbber puts its rules into the document it is drawn in (`Throbber.tsx`, with
+`frontend/src/utils/throbberStyle.ts`), because the panel's code runs in a different document from the ones it draws
+into — the Quick Access view's, Steam's game page's. Play's own throbbers also carry Steam's
+`appActionButtonClasses.Throbber`; the shared one leaves that class out, because it draws nothing outside Steam's own
+play button: in Steam's `sp.css` on the device, every rule for `appActionButtonClasses.Throbber` is scoped under the
+play button's two classes (measured 2026-10-30).
+
+A line that says both what is under way and how it ended — a platform's status line, the cleanup dialog's — carries the
+throbber only while it says the first. Two waits that have no label of their own show it too: the pressed button of the
+save conflict dialog while it resolves, and the chosen tile of the SteamGridDB game picker while its game is applied.
+While a game is being stopped it stands in place of the chevron beside Resume — that button still opens the menu — and
+beside the menu item's Stopping….
+
+Where it does not stand:
+
+- **Beside a moving bar of the same operation** — an update's Installing…, a cleanup's stages, a download's bytes. Where
+  only numbers count up (Removing _n_ of _m_…, Uninstalling _n_/_m_) it does, because a count can stand still on a large
+  item.
+- **On a platform's status line once its shortcut removal counts** ("Removing _X_ shortcuts…"): the count line under it
+  (Removing _n_ of _m_…) takes that run's throbber over — one per operation, on the line that counts. Until the first
+  shortcut is removed, and for the whole run where there is none to remove, the count line is not there and the status
+  line carries it.
+- **On Data Management's pane lines while a removal runs**: the list header above them spins and names the operation.
+- **On a BIOS row whose file is still waiting its turn to be identified**: only the row whose file is being asked about
+  shows it, and the others keep their plain "Checking…".
+- **On the Steam Input status line while Apply runs**: the button carries the wait, and the line holds only what the run
+  answered.
+- **On the "Working on _X_" line of a platform pane whose platform is not the busy one**: the throbber stays on the pane
+  whose run it is ([Library](#library)).
+- **In the desktop client's save conflict dialog** (dev build only): `Throbber`'s spin would need a stylesheet on
+  Steam's page outside the restoration ledger, as the selector's paragraph above says; no shipped bundle carries that
+  surface, and the SMIL ring has not been put there.
+- **In a tooltip** — the platform list's "Checking this platform's BIOS files…", the core picker's "Reading the
+  emulators for this platform…" — **and on a short settings write** — an emulator source's switch, Tender's folder.
+
 ### Notices and homes
 
 A notice on Main names a condition and jumps to its home; the action exists only there. A condition with no home in
@@ -852,7 +970,8 @@ them; neither notice can be dismissed.
 | An emulator source reports a health finding                            | a warning card per finding, worded per code, no action                                                                            | none — the fix is outside Tender; Settings › Emulator sources states the same sentence on the source's card                       |
 | No emulator source is detected                                         | warning card, no action                                                                                                           | none — the fix is outside Tender; Settings › Emulator sources says the same                                                       |
 | A switched-on source is one Tender cannot start games through          | a smaller card per such source, without the warning sign, no action                                                               | none — Settings › Emulator sources states it on the source's card                                                                 |
-| Steam answers for no notifications                                     | warning card, no action                                                                                                           | none — the fix is outside Tender                                                                                                  |
+| Steam lacks parts Tender uses                                          | **Steam has changed**, what does not work, a request to report; no action                                                         | none — the fix is outside Tender; the missing names are in the backend log                                                        |
+| Tender's Quick Access entry could not be added                         | none — Main cannot be reached; a toast at start-up, once                                                                          | none — the fix is outside Tender                                                                                                  |
 | Sync paused on the session budget                                      | text, **Open Sync**                                                                                                               | Sync, which holds Restart Steam now and Resume                                                                                    |
 | An update was rolled back, or refused by its pre-install check         | both versions, where the reason is, **Open Updates**, Dismiss — and a toast, once                                                 | Settings › Updates, which states the same fact whether or not the card was dismissed, and shows what the installer said           |
 | An update's installer stopped without updating                         | both versions, the installer's journal, **Open Updates**, Dismiss — and a toast, once                                             | Settings › Updates, where the attempt stands as failed with Try again for the rest of that run, and shows what the installer said |
@@ -871,34 +990,45 @@ roots the resolver only assumed in one notice per source (`domain/source_roots.p
 code whose finding lacks a fact its sentence needs, reads "Problem with _source_: _code_". Where the answering source
 gives no emulator list, the platform page, the emulator menu and a game's BIOS tab say why from the answer's `reason` —
 no source detected, every source switched off, a broken ES-DE systems file, a RetroDECK that has not been set up yet,
-EmuDeck's list that cannot be read yet, a platform the source has no system for (`no_platform_system`), a platform whose
-systems are all switched off there (`platform_system_off`), a platform whose system is not known because RomM, which
-gives its ids, cannot be reached (`server_unreachable`) or refused the read (any other of RomM's failure reasons, worded
-as one), or any other refusal — and never "no emulator". **_Source_ is switched on in Settings › Emulator sources, but
-Tender cannot start games through it yet.** stands on Main once for every switched-on source Tender cannot start games
-through, whether or not it is the one that answers, and is the one source notice drawn smaller and without the warning
-sign: it states a fact about Tender rather than something wrong. The source's card under Settings › Emulator sources
-says **Tender cannot start games through _source_ yet.**, switched on or off, and a switched-off source says it only
-there. Where such a source answers, the platform page, the emulator menu and a game's BIOS tab keep saying why there is
-no emulator list — today no such source gives one. Showing **Tender cannot start games through _source_ yet.** there
-beside a list such a source does give is #2222's work; no code does it today.
+EmuDeck's list that cannot be read yet, a platform with no system to use there, each case in a sentence of its own
+([core-emulator-selection.md](core-emulator-selection.md#a-platforms-system)) — a platform whose system is not known
+because RomM, which lists it, cannot be reached (`server_unreachable`) or refused the read (any other of RomM's failure
+reasons, worded as one), or any other refusal — and never "no emulator". Where several systems answer a game's platform
+and nothing refuses its start, its page says under Play that it is linked into none of them, a sentence of its own
+beside the one a refused download of it says ([#2225](https://github.com/danielcopper/romm-tender/issues/2225) D8).
+**_Source_ is switched on in Settings › Emulator sources, but Tender cannot start games through it yet.** stands on Main
+once for every switched-on source Tender cannot start games through, whether or not it is the one that answers, and is
+the one source notice drawn smaller and without the warning sign: it states a fact about Tender rather than something
+wrong. The source's card under Settings › Emulator sources says **Tender cannot start games through _source_ yet.**,
+switched on or off, and a switched-off source says it only there. Where such a source answers, the platform page, the
+emulator menu and a game's BIOS tab keep saying why there is no emulator list — today no such source gives one. Showing
+**Tender cannot start games through _source_ yet.** there beside a list such a source does give is #2222's work; no code
+does it today.
 
 Every row of that table is what the panel does today. The two full-page states — a version error and a pending RetroDECK
 migration — are not notices; they replace the page, and neither carries a condition inside it any more: the one that did
 was the pre-rename plugin folder, which went with the plugin loader.
 
-The notifications row is the one condition read from the **start-up check's report** rather than from a backend answer
-or an event. What a toast is raised through is two searches into Steam's bundle and a global Steam installs at module
-scope ([how the panel is built and loaded](frontend-bundles.md)), so a miss is settled before anything mounts and cannot
-change afterwards: there is nothing to subscribe to and nothing to poll. It is a notice rather than a refusal to mount
-because the panel is entirely intact without it: syncs and downloads run, and most results a toast would have announced
-are on the page they belong to as well. Not all of them, and the cases known to be said only by a toast, or by a line on
-a page that has to be open at the time, are these — known cases, not a complete list: a sync that fails before its work
-queue is built, which writes no run, so only the Sync page's status line and Main's transient line say it, each only if
-it is open when the sync fails (§ Sync); a removed-game cleanup that the game page's version picker cannot prepare for
-one version, which it answers with a toast alone; and a play-button download that is refused or fails before it is
-queued, which never reaches the download queue. The notice gives the gist rather than the list: its one example, a sync
-that cannot start, is the first case here, and it leaves out the lines an open page shows.
+The row for Steam lacking parts Tender uses is the one condition read from the **start-up checks' reports** rather than
+from a backend answer or an event, and it is the one home of everything both checks missed that the panel survives
+(#2455 D3): the searches into Steam's module registry, settled before anything mounts, and the Steam internals, asked
+once Steam reports its services initialised — so it can appear after Main has mounted, and Main subscribes to it
+(`utils/startupMissNotice.ts`). It names what does not work, by the short labels both lists share (`STEAM_FEATURES`,
+`boot/steamInternals.ts`), each once — "Not working: starting a game, setting artwork." — and asks for a report; a miss
+whose absence nothing the reader sees depends on (a `diagnostic` one) still raises it, without a list: "Everything still
+works; please report this." (#2455 D4). The names themselves go to the backend log only. Lookups whose absence costs the
+panel never reach it: the fallback page stands in the panel's place instead. Tender's own notifications are one of the
+losses it can name, and a miss of what they are raised through has no other home: syncs and downloads run, and most
+results a toast would have announced are on their page as well, but not all of them — known cases, not a complete list:
+a sync that fails before its work queue is built, which writes no run, so only the Sync page's status line and Main's
+transient line say it, each only if it is open when the sync fails (§ Sync); a removed-game cleanup that the game page's
+version picker cannot prepare for one version, which it answers with a toast alone; and a play-button download that is
+refused or fails before it is queued, which never reaches the download queue.
+
+The one start-up miss this notice cannot carry is Tender's Quick Access entry's own search: without it neither the
+panel, nor the fallback page in its place, nor Main can be reached, so the panel factory raises one toast at start-up
+through Tender's own toaster (#2509 D10), once Steam can show it, and none where one of the three searches a toast is
+raised through (`NOTIFICATION_LOOKUPS`) missed too.
 
 The playtime notice is the one that carries **two** buttons, and they sit side by side on one row rather than on two
 full-width ones: Main is the narrow page, and a notice costing three rows pushes the status block it sits above off the
@@ -1086,7 +1216,9 @@ states the newest completed run's age, and where a newer run did not complete it
 — "cancelled 12m ago", "interrupted 3h ago" — on a second, quieter line. With no completed run ever, that attempt is the
 only line, so the row never reads a bare "Never" after thousands of games synced (#1318). Reporting a run and offering
 to continue it are different questions: an errored run is reported here and is not resumable, which `syncResumeState`
-decides for the button that offers it, on the Sync page.
+decides for the button that offers it, on the Sync page. **Library** states the games bound to a shortcut and the
+platforms those games are on, counted from the same games whatever the platform switches say: a platform switched on
+with no game in Steam adds nothing, one switched off whose shortcuts are still bound counts (#2776 D1).
 
 **The conditional slot** sits under the three rows and is the one status row that can be pressed; pressing it opens the
 Sync page, exactly as the menu's Sync entry does. It is not the only pressable thing in the block — Cancel Sync joins it
@@ -1119,8 +1251,8 @@ and the page behind the slot is where it is said which. An expired preview count
 its 30-minute TTL (`PREVIEW_MAX_AGE_SECONDS`). What ticks for that is a single timer aimed at the deadline, not a
 per-second interval: nothing on Main counts a preview down, so the only moment the clock changes anything here is the
 one the slot disappears at. **Main never discards a preview**, and since it can no longer start one either, it holds
-none of the paths that answer the preview question — the invariant register's pending-preview entry names all of them,
-and every one is the Sync page's.
+none of the paths that answer the preview question — the invariant register's pending-preview entry
+([Library sync: the run](invariants/library-sync.md)) names all of them, and every one is the Sync page's.
 
 **Cancel Sync** sits directly under the slot while a run is in flight, and nowhere else. It is an action on the thing
 being displayed rather than navigation, so it does not break the rule above; the alternative was two presses to stop a
@@ -1333,19 +1465,20 @@ looking.
 
 What the backend holds for it: the preview answer carries library-wide totals (`SyncPreviewSummary`: new, changed,
 unchanged and removed counts, the platform and collection counts, and more), the names of new and changed games, and the
-added and removed collection names (`collection_diff`), each the name-part of a Steam collection — the key the reporter
-builds ([Collection naming mode](steam-non-steam-shortcuts.md#collection-naming-mode-merge-vs-by_label-1539)). The same
-counts split per platform ride the summary as `platform_breakdown` — one row per platform holding at least one non-zero
-count, ordered by name, each carrying `synced` for whether the platform is in the run's platform list. A `synced: false`
-row is a platform outside it: its toggle went off, RomM stopped listing it, or the only route to it is an enabled
-collection, which is not filtered by platform enablement. The causes compose, so one row can carry removals for the ROMs
-the run no longer fetches and new or changed counts for the ROMs a collection still reaches. Its name is the one the
-preview's platform-collection diff files the platform by, so the row carries the name the apply gives the platform's
-Steam collection: RomM's listed name for every platform the run's listing names, synced or not, else the name the
-backend recorded, and the bare slug where neither answers (#2564). A name carried on a fetched entry is not read. There
-is no collections row there: `collection_diff` on the same summary already carries the added and removed collection
-names. The Steam collections kept one per platform are a third field, `platform_collection_diff` — `has_changes` and an
-added and a removed count, no names, which is why the page's row for them states counts where the collections row states
+added and removed collection names (`collection_diff`), each the name-part of a Steam collection — the key the run
+finalizer builds ([Collection naming mode](steam-non-steam-shortcuts.md#collection-naming-mode-merge-vs-by_label-1539)).
+The same counts split per platform ride the summary as `platform_breakdown` — one row per platform holding at least one
+non-zero count, keyed by the platform's `fs_slug` ([#2452](https://github.com/danielcopper/romm-tender/issues/2452) D1),
+ordered by name, each carrying `synced` for whether the platform is in the run's platform list. A `synced: false` row is
+a platform outside it: its toggle went off, RomM stopped listing it, or the only route to it is an enabled collection,
+which is not filtered by platform enablement. The causes compose, so one row can carry removals for the ROMs the run no
+longer fetches and new or changed counts for the ROMs a collection still reaches. Its name is the one the preview's
+platform-collection diff files the platform by, so the row carries the name the apply gives the platform's Steam
+collection: RomM's listed name for every platform the run's listing names, synced or not, else the name the backend
+recorded, and the bare `fs_slug` where neither answers (#2564). A name carried on a fetched entry is not read. There is
+no collections row there: `collection_diff` on the same summary already carries the added and removed collection names.
+The Steam collections kept one per platform are a third field, `platform_collection_diff` — `has_changes` and an added
+and a removed count, no names, which is why the page's row for them states counts where the collections row states
 names. `get_sync_runs` answers the ten newest `sync_runs` rows of any status, newest first, each verbatim from the
 `SyncRun` aggregate (id, started, finished, status, planned counts, completed platforms and collections, error) — a
 field a run never recorded stays null, and the status is what says why. Skip preview is a user-intent setting in
@@ -1378,17 +1511,24 @@ cannot take back a newer refusal's line, and nothing lands on a view entered afr
 `frontend/src/bigpicture/library/latestWrites.ts`, shared by both tabs' hooks.
 
 **Platforms** is list and detail. The list holds every platform RomM reports with at least one ROM — what
-`get_platforms` returns; a platform with nothing to sync is not listed — in two groups, **Synced** (the toggle is on)
-above **Available**, each alphabetical: **a dot, the name, the toggle, and nothing else**. The dot is the row's whole
-BIOS signal, through the shared mapping every platform-level BIOS dot renders through
-(`frontend/src/utils/biosColor.ts`: green met, red not met, grey not established or no level, and amber only where the
-resolver's verdict is open because of the disc's region alone; the per-file rows on the platform detail and the game
-page hard-code the same colours, and never use amber for a row). It is drawn on every row, taking exactly the helper's
-grey where there is no level to state: one that came and went shifted every name beside it, and the list is meant to be
-scanned down its left edge — which matters more now that the dot carries the state alone rather than reinforcing a
-number beside it. What the dot means in words is the row's `title`, and it is literally the pane's sentence: both come
-from `biosSummary` (see the BIOS files bullet below), so the number the row used to print arrives inside that sentence
-wherever the state has one.
+`get_platforms` returns; a platform with nothing to sync is not listed, while one whose `rom_count` RomM sends as no
+number is, so it can still be switched on and off — one row per RomM platform, by its `fs_slug`, so two platforms that
+share a slug are two rows, each named as its Steam collection is
+([#2452](https://github.com/danielcopper/romm-tender/issues/2452) D1, D2), and one RomM lists without a usable `name` by
+its `fs_slug` ([#2761](https://github.com/danielcopper/romm-tender/issues/2761) D3, D5). Where that read fails, the tab
+shows one line in its place: _"RomM answered, but its platform list could not be read. Check your platforms in RomM and
+open the page again."_ for `platform_listing_unreadable`, an answer to the platform listing that Tender cannot read
+(D8), and _"Could not read your platforms. Check the connection to RomM and open the page again."_ for every other
+failure. The rows stand in two groups, **Synced** (the toggle is on) above **Available**, each alphabetical: **a dot,
+the name, the toggle, and nothing else**. The dot is the row's whole BIOS signal, through the shared mapping every
+platform-level BIOS dot renders through (`frontend/src/utils/biosColor.ts`: green met, red not met, grey not established
+or no level, and amber only where the resolver's verdict is open because of the disc's region alone; the per-file rows
+on the platform detail and the game page hard-code the same colours, and never use amber for a row). It is drawn on
+every row, taking exactly the helper's grey where there is no level to state: one that came and went shifted every name
+beside it, and the list is meant to be scanned down its left edge — which matters more now that the dot carries the
+state alone rather than reinforcing a number beside it. What the dot means in words is the row's `title`, and it is
+literally the pane's sentence: both come from `biosSummary` (see the BIOS files bullet below), so the number the row
+used to print arrives inside that sentence wherever the state has one.
 
 **The row carried the ratio (`3 / 5`, an em dash where nothing is required) until the second device round, and that is
 superseded rather than forgotten.** The first device round asked for it and it was added; using it decided the opposite
@@ -1405,14 +1545,16 @@ listing they need fails.
 
 The detail offers no sync control of its own — the row already is one, focus is already there and A works the toggle,
 and the list's two header buttons act on every row at once — so it opens with a two-line header instead of a Sync
-section. The first line is the platform's name alone, with the core picker's icon button right-aligned beside it; the
-second, in the platform page's 10 px small print and muted, is
-`<core name> · N on RomM · M in Steam · <source> system: <system>`. Each part of that line keeps itself on one line and
-carries its `·` in front, so the line wraps only between parts and never cuts one: with the name beside the facts, the
-Deck's width squeezed a two-word name onto two lines over the counts and broke `RetroDECK system snes` after its first
-word. The system part names the system the platform is in the answering source and its source (`RetroDECK system: psx`,
-worded by `platformSystemClause`); it is absent where no system was taken, which is when the line under the header says
-why ([core-emulator-selection.md](core-emulator-selection.md#a-platforms-system)). **That line, the notes under the BIOS
+section. The first line is the platform's name alone, with the core picker's icon button right-aligned beside it. Under
+it, in the platform page's 10 px small print and muted, stand up to three lines
+([#2195](https://github.com/danielcopper/romm-tender/issues/2195) D25): the emulator in effect (`platform-facts`); one
+line per enabled source whose user chose an emulator inside ES-DE (`platform-frontend-choices`, "Gearsystem chosen in
+ES-DE", "RetroDECK: Gearsystem chosen in ES-DE" where more than one source is listed), absent where no source has such a
+choice; and `N versions on RomM · M versions in Steam` (`platform-counts`), the first half left out where RomM's listing
+sent no number for `N`. Each part of the counts line keeps itself on one line and carries its `·` in front, so the line
+wraps only between parts and never cuts one. The system a platform is in is not named while one is found; it shows only
+in the line that says why there is none or why it is switched off
+([core-emulator-selection.md](core-emulator-selection.md#a-platforms-system)). **Those lines, the notes under the BIOS
 heading and the lines under each BIOS file's name share one size**, `NOTE_FONT` (10 px), below the 11 px
 `SECONDARY_FONT` the other panes' secondary lines keep: on the Deck the three read as large as the rows' file names at
 11 px, and set apart they looked like three different sizes. The BIOS table's rows and its column names are set at 12
@@ -1421,15 +1563,17 @@ all, so a file name one pixel above the description under it did not read as a n
 size read as notes rather than as a table head. Two pixels is the gap that shows. The row buttons keep their own 11 px
 label, so focus and press sizes are unchanged.
 
-**Both counts on the second line are ROM files.** `N` is RomM's own `rom_count` for the platform; `M` is
-`reachable_count` — the platform's reachable ROMs (every member of a sibling group that holds a binding, because one
-shortcut serves the group (ADR-0021 §2) and the game's page switches versions across it), less the versions RomM no
-longer serves (below). `M` is **not** the number of shortcuts: a fully-synced 665-ROM platform behind 458 shortcuts
-reads `665 · 665`, where counting bindings read `665 · 458` and so reported 207 games as missing when none was. The
-number of shortcuts is `count` on the same payload, and it is what the Remove group says and acts on — the two must not
-be folded, or the button offers to remove more shortcuts than exist. Where a whole game never reached Steam the two
-halves genuinely differ (`3084 on RomM · 8 in Steam` for a platform with one applied game), and that difference is the
-line doing its job.
+**Both counts on the counts line are ROM files**, and the line says so: it reads "`N` versions on RomM · `M` versions in
+Steam" ("1 version" on either half) — "version" is the glossary's word for one ROM, so it reads apart from the shortcut
+count on the Remove button. `M` is not claimed to be a part of `N`, because it need not be one (below). `N` is RomM's
+own `rom_count` for the platform; `M` is `reachable_count` — the platform's reachable ROMs (every member of a sibling
+group that holds a binding, because one shortcut serves the group (ADR-0021 §2) and the game's page switches versions
+across it), less the versions RomM's listings no longer return (below). `M` is **not** the number of shortcuts: a
+fully-synced 665-ROM platform behind 458 shortcuts reads `665 · 665`, where counting bindings read `665 · 458` and so
+reported 207 games as missing when none was. The number of shortcuts is `count` on the same payload, and it is what the
+Remove group says and acts on — the two must not be folded, or the button offers to remove more shortcuts than exist.
+Where a whole game never reached Steam the two halves genuinely differ (`3084 versions on RomM · 8 versions in Steam`
+for a platform with one applied game), and that difference is the line doing its job.
 
 Two things the line does not claim. The halves count **different populations** — the left is what RomM holds now, the
 right is what our own rows say — so ROMs added on RomM since the last sync widen the gap, and equality means "nothing
@@ -1438,11 +1582,14 @@ reachable but not counted**: nothing deletes such a row — ADR-0007 keeps it as
 removed-game cleanup removes one — and its group's shortcut still reaches it (GLOSSARY.md → Reachable), but the right
 half does not count a version RomM has stopped serving as in Steam. `reachable_count` is the reachable rows less the
 ones the cleanup's own discovery lists — `domain/fetch_generation.py::gone_from_romm_ids` answers for both, so the count
-leaves out the same versions the Gone from RomM list shows: every row not carrying the fetch generation the platform's
+leaves out every version the Gone from RomM list shows: every row not carrying the fetch generation the platform's
 completion stamp recorded, a row carrying none included, and every row carrying a gone-from-RomM mark
-(`roms.gone_from_romm`, [Removed-game cleanup](removed-game-cleanup.md#discovery)). Where no usable stamp exists — none,
-one with no generation, or one recording an empty fetch — the stamp names nothing and only the marked rows are left out,
-so the exclusion's worst case is the number printed before it.
+(`roms.gone_from_romm`, [Removed-game cleanup](removed-game-cleanup.md#discovery)). A version the user hid in RomM is
+left out too, though RomM still serves it: no listing returns it, so from the first apply of its platform after the hide
+its row no longer carries the generation the stamp recorded. The Gone from RomM list leaves it out only because its scan
+asks RomM for the hidden list ([#2502](https://github.com/danielcopper/romm-tender/issues/2502) D5); this read asks RomM
+nothing (D10). Where no usable stamp exists — none, one with no generation, or one recording an empty fetch — the stamp
+names nothing and only the marked rows are left out, so the exclusion's worst case is the number printed before it.
 
 **That leaves one window in which the line can read right > left.** A ROM deleted on RomM drops out of the left number
 at once, while its row, where its group holds a binding, still carries the generation the stamp recorded and so still
@@ -1458,12 +1605,14 @@ sync would need a live server call, which this read deliberately does not make �
 offline, and that is what keeps the pane useful with RomM unreachable.
 
 The exclusion also means **`reachable_count` is not bounded below by `count`**: a _bound_ row the stamp's fetch did not
-return raises the shortcut count without raising the header, so a pane can read `2 on RomM · 3 in Steam` beside
-`Remove 4 shortcuts`. Two shapes reach it — a bound version deleted on RomM, which the stale removal keeps bound, and a
-collection-added row on an already-stamped platform, which commits with no generation, so the exclusion leaves out a row
-RomM still serves. The second heals at the platform's next commit. The first lasts until the user switches the game to
-another version or removes the gone one with this cleanup. The direction is a conservative under-count, which is why it
-is recorded rather than guarded.
+return raises the shortcut count without raising the header, so a pane can read
+`2 versions on RomM · 3 versions in Steam` beside `Remove 4 shortcuts`. Three shapes reach it — a bound version deleted
+on RomM, which the stale removal keeps bound; a bound version the user hid beside a visible one, which it keeps bound
+too; and a collection-added row on an already-stamped platform, which commits with no generation, so the exclusion
+leaves out a row RomM still serves. The second heals at the platform's next commit. The first lasts until the user
+switches the game to another version or removes the gone one with this cleanup. The second lasts until the user unhides
+it in RomM or switches the game to another version. The direction is a conservative under-count, which is why it is
+recorded rather than guarded.
 
 **The BIOS ratio is not on the second line** — it was, and its width is what wrapped the line three times on a platform
 with a long name and a long core label. It is stated once instead, beside `BIOS FILES` eight pixels below, in the colour
@@ -1479,61 +1628,70 @@ it, for the focused platform:
   scarce thing. The caveat is not lost — `buildEmulatorMenu` renders it as the menu's first item, so the copy on the
   page that opens the menu was the same sentence twice.
 
-  **The clause names the core; "Default" is not one of the names it can take.** `resolve_platform_label` answers with
-  the real label in both ordinary cases. `null` means no option is **bakeable**, which is not the same as there being
-  none, and the two are different sentences:
+  **The clause names the core; "Default" is not one of the names it can take.** `active_core_label` names the platform's
+  pick, else Tender's default (the entry the first enabled source ships first,
+  [core-emulator-selection.md](core-emulator-selection.md#per-platform-coreserviceset_system_core)), whatever its state
+  — a default that is not installed is named like any other. The clause is red where the games cannot start
+  (`frontend/src/utils/emulatorClause.ts`):
 
-  - **Options exist, none bakeable, and the fallback can run** — the plain RetroDECK launch is baked and RetroDECK
-    resolves the emulator itself. The clause reads `RetroDECK decides` in the muted colour and the line under it says
-    Tender cannot pin one; neither promises a launch, because what the fallback then finds is between RetroDECK and the
-    machine.
-  - **Options exist, none bakeable, and the fallback is not installed** — the same unpinnable state, with the opposite
-    outcome. `run_game.sh` takes `command[1]` for the system when no alternate emulator is set and `options_to_payload`
-    keeps ES-DE's document order, so `emulators[0]` **is** that command; when its own `reason` is `not_installed`, the
-    fallback names a binary that is not there. The clause reads `no emulator installed` in **red** and the line names
-    the emulator RetroDECK would have used. Only `downgrade_if_not_installed` ever sets that reason, and only on an
-    otherwise-bakeable option, so the branch fires exactly where the first command's standalone emulator is missing. A
-    first command unbakeable for another reason (`quoting`) whose emulator is also missing keeps the muted sentence —
-    `macintosh` is that shape — because installedness is not established for an option that was never bakeable. **Apple
-    I is the muted case, not this one**: ES-DE gives it two live commands, both MAME, and the first is a _libretro_ one
-    whose core is installed, so it reads `RetroDECK decides` and its games start. The three standalone entries in that
-    block are commented out and are not commands at all.
+  - **The emulator cannot start them** — `start` says `cannot_start`: it is not installed. The clause names it in
+    **red** and the line under it says why (`frontend/src/utils/emulatorStart.ts`, the same sentence a game's page and a
+    refused start use); the chip stays open, and the line points at the emulator menu, only where another entry can be
+    pinned. The platform page asks no start command, since a platform has no game to ask it with: whether the resolver
+    gives one is said on a game's page and at its start
+    ([#2221](https://github.com/danielcopper/romm-tender/issues/2221) D20).
+  - **No default** — the entry the source ships first could not be established installed, so it is never the default by
+    itself ([#2195](https://github.com/danielcopper/romm-tender/issues/2195) D9). The clause reads `no default` in
+    **red**, the line asks for a choice with the cause where one is known, and the chip stays open where an entry can be
+    pinned.
   - **No options at all** — `get_emulator_options` answers `available: true` with an empty list for a system whose
-    catalogue entry lists no command. RetroDECK's own launch then reads `command[1]` for the system, finds nothing, and
-    exits 1 (`libexec/run_game.sh`). A platform with no switched-on system in the answering source is not this case: its
-    list is not available, with the reason `no_platform_system` or `platform_system_off`
+    catalogue entry lists no command. A platform with no system to use in the answering source is not this case: its
+    list is not available, with that case's reason
     ([core-emulator-selection.md](core-emulator-selection.md#a-platforms-system)). The clause reads `no emulator` in
     **red** and the line says the games will not launch, because they will not.
 
-  The chip is disabled for all three, never withheld. Printing "Default" for any of them said Tender had chosen;
-  printing `no emulator` for all three said the games would not start where they do. Both were wrong, in opposite
-  directions, and the middle state is why the split is three rather than two: it is unpinnable like the first and does
-  not start like the last.
+  Under them stand, where they apply, the pick whose name no longer exists in its source ("Your choice '_label_' no
+  longer exists in _source_; the default '_default_' is used", or "there is no default to use instead", D5). Each
+  source's own default is not repeated on the page; the emulator menu marks it (D4). Where Tender's default comes from a
+  source games do not start through, none of the starting source's own lines stands under it — no refusal, no vanished
+  pick, no "lists no emulator", no red — and the clause names that default in the default's colour, also where the
+  starting source lists no emulator (D24).
 
   **The button is always rendered**, and opens a menu only when there is something to pick: the core read landed,
-  RetroDECK was found, at least one option is bakeable, and there are at least two. The platform's shortcut count is
-  deliberately not a condition: the per-platform core is a setting read when a game is resolved, so it applies to games
-  synced later too, and picking it before the first sync is the ordinary case. In every other case it is the same chip,
-  disabled, with the reason in its `title` — the ruling the Remove group already follows, and what keeps the header's
-  shape constant across panes. A disabled button is still a focus stop and the wide page's own sheet gives it Steam's
-  focus outline, so a reader walking the header lands on it and is told why.
+  RetroDECK was found, and there are at least two options, one of them a choosable entry other than the one in effect —
+  every entry is choosable but one the resolver states not installed (#2195 D9, D23) — or nothing is the default and an
+  option can be pinned. The platform's shortcut count is deliberately not a condition: the per-platform core is a
+  setting read when a game is resolved, so it applies to games synced later too, and picking it before the first sync is
+  the ordinary case. In every other case it is the same chip, disabled, with the reason in its `title` — the ruling the
+  Remove group already follows, and what keeps the header's shape constant across panes. A disabled button is still a
+  focus stop and the wide page's own sheet gives it Steam's focus outline, so a reader walking the header lands on it
+  and is told why. A core read the backend refused says why in place of the generic failure: `invalid_value` can only be
+  the platform's slug, since the page asks with a listed platform's own folder, and reads **"RomM lists this platform
+  without a console slug, so Tender cannot tell which emulators it has. Check the platform in RomM."**; any other
+  refusal reads as the endpoint's own message.
 
   **Which of those cases also keeps a line under the header is a judgement about what it reports, not about the chip.**
   "Nothing to switch" states — the read in flight, one emulator on the menu — say it in the tooltip alone: a sentence
   would spend a row of the pane reporting that nothing can be done, which is what the device round asked to remove.
   States that report a PROBLEM keep their line, because a tooltip is a hover and the Deck's controller cannot perform
   one: the read failed, the answering source gives no emulator list (worded by why, § Notices and homes), **ES-DE lists
-  no emulator at all**, nothing on its menu is bakeable, and the fallback is not installed. The first two of those three
-  are the split above and they are checked in that order: an empty menu is the case where RetroDECK's own fallback fails
-  too, so it is answered before the not-bakeable one, and the surviving count branch then speaks only for a menu that
-  really does hold one bakeable option. A switch the backend refuses is reported in the same place, and the header keeps
-  naming the old core, which every shortcut following the platform's pick still launches with. A switch takes the page's
-  busy hold from the moment it is picked until it is over; an accepted one re-bakes the launch command of every bound
-  shortcut, which is why the hold has to cover the whole of it. The chip and the pane's buttons disable, another
-  platform's pane says `Working on X`, and the acting pane says `Switching to <emulator>…` in the same status line the
-  outcome lands in — a success takes that line back, a refusal replaces it, and a continuation cancelled by leaving the
-  page takes it back too, because such a switch either committed or never ran and there is no pane left to report to
-  either way.
+  no emulator at all**, nothing on its menu is choosable, the default is not installed, and the default or the
+  platform's own pick is one whose installation could not be established. ES-DE listing no emulator and nothing on the
+  menu being choosable are the split above, and they are checked in that order: an empty menu is the case where no game
+  of the platform starts at all, so it is answered before the not-choosable one, and the surviving count branch then
+  speaks only for a menu that really does hold one choosable option. A switch the backend refuses is reported in the
+  same place, and the header keeps naming the old core, which every game following the platform's pick still starts
+  with. A switch takes the page's busy hold from the moment it is picked until it is over; an accepted one brings the
+  platform's BIOS links up to date and reads the platform again, which is why the hold has to cover the whole of it. The
+  chip and the pane's buttons disable, another platform's pane says `Working on X`, and the acting pane says
+  `Switching to <emulator>…` in the same status line the outcome lands in — a success takes that line back, a refusal
+  replaces it, and a continuation cancelled by leaving the page takes it back too, because such a switch either
+  committed or never ran and there is no pane left to report to either way. The pick is the row's own: it is stored
+  under the platform's `fs_slug`, so of two platforms that share a slug, a pick on one leaves the other's choice as it
+  is, and the `core_changed` event it sends reaches only the game pages of that platform
+  ([#2452](https://github.com/danielcopper/romm-tender/issues/2452) D7, D16). An open page of a game with no `fs_slug`
+  recorded is not read again when the pick of the one platform kept for its slug changes: it shows that pick once it is
+  reopened, and its next start uses it either way (D20).
 
 - **BIOS files** — the summary, which this pane words nowhere: `frontend/src/utils/biosSummary.ts` holds every state and
   a one-of group's, and answers each in two lengths, and the pane takes both — the short `status` as the section's
@@ -1635,30 +1793,35 @@ it, for the focused platform:
   the status line under the buttons: a replacement refused or failed ("Failed to replace the file: `<reason>`"), and a
   file a download moved out of the store ("A different `<file name>` was already in Tender's firmware store. It was
   moved to `<backup path>`."). The table, its buttons, their confirmations and lines, and where focus goes after a press
-  are one module the game page's BIOS tab draws too (`frontend/src/bigpicture/bios/`, the presses in
-  `useBiosActions.ts`; [#2429](https://github.com/danielcopper/romm-tender/issues/2429) D3). Above the table, a sentence
-  says where a download lands in the store only (`store_only`: an emulator the resolver does not cover, or no emulator
-  source for the platform). The library's own section words each row by what the resolver's identification says its
-  content is — "Checking…" until the answer arrives, then "Not recognised" or "Recognised as `<names>`" — asked one file
-  at a time after the page is shown, because the resolver's identification takes about 0.25 s a file on the reference
-  machine, kept by MD5 for the page and at most thirty minutes (`utils/firmwareIdentifications.ts`), and a store copy no
-  emulator uses reads "In Tender's firmware store, used by no emulator" with its Delete. When a platform's pane is first
-  shown with an answer, and after an emulator switch, the pane asks for the platform's links to be brought up to date
-  (`update_bios_links`) and reads the platform again where that placed or removed one; a download's, a replacement's and
-  that update's result say, in the status line, "`<n>` placed, `<m>` left in place: another file lies there" where
-  something stayed in the way. Focus never falls back to the top of the page here (#2190 D32; `bios/useBiosFocus.ts`),
-  which is where Steam puts focus that was lost, scrolling the pane there. A button that greys out keeps the focus: as
-  Steam's shipped client code shows (`steamui/sp.js`), its `DialogButton` never disables its element — it adds the class
-  `Disabled`, unwires its handlers and hides its A legend — so a press on it does nothing. That grey is the whole look
-  of a greyed button: the red of a Delete label, and of "Failed", is drawn only while the button can be pressed. While a
-  row's download or delete, or one of the bulk buttons below, runs, the pressed button stays enabled and every other one
-  waits greyed; Steam's dialog hands no focus back, so a confirmed or cancelled delete puts it back on the pressed
-  button; and where the work leaves the row nothing to press, focus goes to the row itself. Steam also scrolls the pane
-  to every element focus lands on, so the position the pane stood at when the button was pressed — before its dialog,
-  for a delete — is put back at once and again after Steam's own scroll has run, each time only while focus is still in
-  the BIOS part. After a step of the selector, focus that was on a row of the table stays on the same file's row where
-  the new emulator lists it, goes to the new table's top row where it does not, and to the carousel's shown entry where
-  the new emulator lists no file; focus anywhere else stays where it is. Below the table one button,
+  are one module the game page's BIOS tab draws too (`frontend/src/bigpicture/bios/`, with row marks in
+  `frontend/src/utils/biosFileNote.ts`, confirmation wording in `frontend/src/utils/biosConfirmWording.ts`, and the
+  table composition `useBiosTable`, bulk offer `biosBulkOffer`, and presses in `frontend/src/utils/useBiosActions.ts`,
+  shared with `frontend/src/desktop/gameview/EmulationSettings.tsx`;
+  [#2429](https://github.com/danielcopper/romm-tender/issues/2429) D3). Above the table, a sentence says where a
+  download lands in the store only (`store_only`: an emulator the resolver does not cover, no emulator source for the
+  platform, why the source that would answer was not asked, or the platform's own reason where the source answered with
+  no one system for it — several systems among them, since a link lands in one system's place). The library's own
+  section words each row by what the resolver's identification says its content is — "Checking…" until the answer
+  arrives, then "Not recognised" or "Recognised as `<names>`" — asked one file at a time after the page is shown,
+  because the resolver's identification takes about 0.25 s a file on the reference machine, kept by MD5 for the page and
+  at most thirty minutes (`frontend/src/utils/firmwareIdentifications.ts`), and a store copy no emulator uses reads "In
+  Tender's firmware store, used by no emulator" with its Delete. When a platform's pane is first shown with an answer,
+  and after an emulator switch, the pane asks for the platform's links to be brought up to date (`update_bios_links`)
+  and reads the platform again where that placed or removed one; a download's, a replacement's and that update's result
+  say, in the status line, "`<n>` placed, `<m>` left in place: another file lies there" where something stayed in the
+  way. Focus never falls back to the top of the page here (#2190 D32; `bios/useBiosFocus.ts`), which is where Steam puts
+  focus that was lost, scrolling the pane there. A button that greys out keeps the focus: as Steam's shipped client code
+  shows (`steamui/sp.js`), its `DialogButton` never disables its element — it adds the class `Disabled`, unwires its
+  handlers and hides its A legend — so a press on it does nothing. That grey is the whole look of a greyed button: the
+  red of a Delete label, and of "Failed", is drawn only while the button can be pressed. While a row's download or
+  delete, or one of the bulk buttons below, runs, the pressed button stays enabled and every other one waits greyed;
+  Steam's dialog hands no focus back, so a confirmed or cancelled delete puts it back on the pressed button; and where
+  the work leaves the row nothing to press, focus goes to the row itself. Steam also scrolls the pane to every element
+  focus lands on, so the position the pane stood at when the button was pressed — before its dialog, for a delete — is
+  put back at once and again after Steam's own scroll has run, each time only while focus is still in the BIOS part.
+  After a step of the selector, focus that was on a row of the table stays on the same file's row where the new emulator
+  lists it, goes to the new table's top row where it does not, and to the carousel's shown entry where the new emulator
+  lists no file; focus anywhere else stays where it is. Below the table one button,
   `Download required for
   <emulator> (N)`, over the shown emulator's rows, sending that emulator's identity. _N_ counts
   those rows that are fetchable and that the backend marks `fetch_for_required` — the rule the download applies too,
@@ -1685,21 +1848,21 @@ it, for the focused platform:
   `active_core_label` only where no entry is the launching emulator's — the pick those very counts were filtered by,
   never the core read beside it on the page. That is the emulator's name; the platform header prints the launch entry's,
   and the two can differ
-  ([core-emulator-selection.md](core-emulator-selection.md#standalone-emulator-selection-first-safely-bakeable), "The
-  BIOS part names the emulator; the launch places name the entry"). An empty `required_count` is worded "`<emulator>`
-  marks none of its BIOS files as required" and a one-of group with no image in place "`<emulator>` cannot start this
-  system without a BIOS image", because both are statements about one emulator's declaration. Whether the console itself
-  starts without an image is the resolver's to weigh into the verdict, and it is said of the console in a sentence of
-  its own (`console_needs_image`), so a subjectless sentence would state the count's conclusion as though the console
-  had been asked. Where the pick has no label the sentences name the role instead ("The launching emulator …"), and the
-  short `status` beside `BIOS FILES` stays subjectless because it is a heading, with the sentence under it where a name
-  fits. "Emulator" and never "core": what a platform launches with can be a STANDALONE emulator, which is not a core,
-  and the whole answer is keyed on the emulator's identity for that reason.
+  ([core-emulator-selection.md](core-emulator-selection.md#the-default-the-first-in-declared-order), "The BIOS part
+  names the emulator; the launch places name the entry"). An empty `required_count` is worded "`<emulator>` marks none
+  of its BIOS files as required" and a one-of group with no image in place "`<emulator>` cannot start this system
+  without a BIOS image", because both are statements about one emulator's declaration. Whether the console itself starts
+  without an image is the resolver's to weigh into the verdict, and it is said of the console in a sentence of its own
+  (`console_needs_image`), so a subjectless sentence would state the count's conclusion as though the console had been
+  asked. Where the pick has no label the sentences name the role instead ("The launching emulator …"), and the short
+  `status` beside `BIOS FILES` stays subjectless because it is a heading, with the sentence under it where a name fits.
+  "Emulator" and never "core": what a platform launches with can be a STANDALONE emulator, which is not a core, and the
+  whole answer is keyed on the emulator's identity for that reason.
 
   **The game page's BIOS tab is among its tabs for every game from the moment the page opens**, and no answer takes it
   away. The cached detail carries no BIOS answer, so the tab's comes from the live `get_bios_status` read a moment
   later, and the tab tells three states apart off `frontend/src/utils/biosReadState.ts`, the derivation the platform
-  page's BIOS block reads too: while the answer is still out, the `BIOS` heading over "Checking…" behind Steam's spinner
+  page's BIOS block reads too: while the answer is still out, the `BIOS` heading over "Checking…" behind the throbber
   (`WaitingLine`); a read that failed with nothing shown, "Could not read the BIOS state. Open the game page again to
   retry."; a re-read that failed over an answer the tab holds, that answer under "Could not re-read the BIOS state, so
   what is below may be out of date. Open the game page again to retry." A read that comes back carrying no answer counts
@@ -1721,31 +1884,34 @@ it, for the focused platform:
   game's region" where it stands (`groupBlock` in `frontend/src/utils/biosGroup.ts`).
 
   **The game page's BIOS tab stands in two columns** (#2429 D1). The left one is 760 CSS px wide and holds, top to
-  bottom, the sentence and the group block, the emulator selector, the shown emulator's files and the buttons; the right
-  one takes the rest of the width (at least 400 CSS px) and holds the library section and the legend. Where the page is
-  narrower than both need — the Deck's game page, where Big Picture's desktop one is not — the right column wraps below
-  the left; nothing measures, the wrap is CSS's (`BiosTab.tsx`). Everything under the sentence and the group block is
-  the platform page's part, drawn from the same module (`frontend/src/bigpicture/bios/`): the selector in the left
-  column's gutter, aligned with the sentence and the table; the table with every row the shown emulator lists (#2429
-  D3), its marks, `Contents` and one button per row — Download, Replace… or Delete — under the same rules, confirmations
-  and lines; `Download required for <emulator> (N)`, which on the game page sends the shown entry's identity for the
-  launching emulator too, since a game can launch with another emulator than its platform's pick; under
-  `For all of <platform>`, `Download all` and `Delete downloads (N)`; the status line under them; the library section;
-  one legend for both columns. Every download and Replace… on the game page sends the game's ROM id, so the requirement
-  it reads, the place it replaces at and the links it places follow the system the game's install record holds — the
-  system the tab's rows were read for (`platform_system(slug, rom_id)` in `backend/services/firmware/downloads.py`); the
-  platform page sends none and acts for the platform's main system. The game's BIOS answer carries what those buttons
-  stand on, as the platform's does, the answer that nothing could be established included: the emulator entries, the
-  delete counts (`deletable_count`, `delete_name`) and `server_offline`, which withdraws the downloads while RomM's
-  listing cannot be read (`check_platform_bios` in `backend/services/firmware/status.py`); that answer still holds no
-  row and no count. **Every row is a focus stop** (#2429 D6): a row with a button is reached as that button, and a row
-  without one is a `DialogButton` around the row that does nothing when pressed — on the game page a `Focusable` around
-  content that is not a control registers no gamepad stop (`utils/scrollHelpers.ts`), which is why that page's rows are
-  not the table's own `Focusable`. Such a row keeps its own text colours while it holds focus, where Steam would paint
-  them for a focused button, and shows focus with the fill and edge marker a pane's table row draws while its control
-  holds focus (`FOCUSED_ROW`, `layout/pane.tsx`), through the `.romm-bios-row-stop.gpfocus` rule of the game page's
-  injected stylesheet (`utils/styleInjector.ts`, which names the rule of Steam's it overrides). Each column is a
-  `Focusable` with `flow-children="column"`, so up and down move within it until its end, and the two stand in one with
+  bottom, the sentence and the group block, the emulator selector, the shown emulator's files, the buttons and the
+  legend; the right one takes the rest of the width (at least 400 CSS px) and holds the library section. The right
+  column is drawn only where the library section has a row; without one, the left column takes the full width instead of
+  standing beside an empty column. Where the page is narrower than both need — the Deck's game page, where Big Picture's
+  desktop one is not — the right column wraps below the left; nothing measures, the wrap is CSS's (`BiosTab.tsx`).
+  Everything under the sentence and the group block is the platform page's part, drawn from the same module
+  (`frontend/src/bigpicture/bios/`): the selector in the left column's gutter, aligned with the sentence and the table;
+  the table with every row the shown emulator lists (#2429 D3), its marks, `Contents` and one button per row — Download,
+  Replace… or Delete — under the same rules, confirmations and lines; `Download required for <emulator> (N)`, which on
+  the game page sends the shown entry's identity for the launching emulator too, since a game can launch with another
+  emulator than its platform's pick; under `For all of <platform>`, `Download all` and `Delete downloads (N)`; the
+  status line under them; the library section; one legend for both columns — under the left column's buttons, dimmed,
+  its entries side by side where the platform page's stand one per line. Every download and Replace… on the game page
+  sends the game's ROM id, so the requirement it reads, the place it replaces at and the links it places follow the
+  system the game's install record holds — the system the tab's rows were read for (`platform_system(slug, rom_id)` in
+  `backend/services/firmware/downloads.py`); the platform page sends none and acts for the platform's main system. The
+  game's BIOS answer carries what those buttons stand on, as the platform's does, the answer that nothing could be
+  established included: the emulator entries, the delete counts (`deletable_count`, `delete_name`) and `server_offline`,
+  which withdraws the downloads while RomM's listing cannot be read (`check_platform_bios` in
+  `backend/services/firmware/status.py`); that answer still holds no row and no count. **Every row is a focus stop**
+  (#2429 D6): a row with a button is reached as that button, and a row without one is a `DialogButton` around the row
+  that does nothing when pressed — on the game page a `Focusable` around content that is not a control registers no
+  gamepad stop (`utils/scrollHelpers.ts`), which is why that page's rows are not the table's own `Focusable`. Such a row
+  keeps its own text colours while it holds focus, where Steam would paint them for a focused button, and shows focus
+  with the fill and edge marker a pane's table row draws while its control holds focus (`FOCUSED_ROW`,
+  `layout/pane.tsx`), through the `.romm-bios-row-stop.gpfocus` rule of the game page's injected stylesheet
+  (`utils/styleInjector.ts`, which names the rule of Steam's it overrides). Each column is a `Focusable` with
+  `flow-children="column"`, so up and down move within it until its end, and the two stand in one with
   `flow-children="grid"`: Steam steps left and right to the column beside, and down past the left column's end to the
   one that has wrapped below it, and nothing of ours measures which. Left and right enter a column on the stop it last
   had focus on, because grid flow enters a column sideways without a position to match, where geometric flow would hand
@@ -1779,13 +1945,10 @@ it, for the focused platform:
   row the library holds. What stops a surface writing one of these sentences back into itself is
   `frontend/src/utils/biosSummary.test.ts`, which reads the components as SOURCE and fails on any phrase the module
   builds its answers from, with `biosHeldRatio.test.ts` doing the same over the ratio and `biosGroup.test.ts` over the
-  region names and a file's place in a group. **All three SWEEP the set they search rather than naming it** — every
-  non-test `.tsx` under `frontend/src/bigpicture` or `frontend/src/shared`, via
-  `frontend/src/test-utils/componentSources.ts` — because naming it is what failed: the lists held two while three
-  surfaces rendered these states, and a surface left off a list cannot be told from one that never drifted. Deriving the
-  set from who imports the module would be worse still, since a surface wording a state for itself is precisely one that
-  does not import it. **What the sweep cannot see is a NEW wording** invented for one of these states; no string search
-  can, so a green run is evidence about copied sentences alone.
+  region names and a file's place in a group. **All three SWEEP the set they search rather than naming it**
+  (`frontend/src/test-utils/componentSources.ts`, which says which set and why). **What the sweep cannot see is a NEW
+  wording** invented for one of these states; no string search can, so a green run is evidence about copied sentences
+  alone.
 
   **The Platforms list's row tooltip reads the same module too** (`PlatformsTab.tsx`'s `biosTooltip`) and takes the
   `sentence`, so hovering a row and opening its pane give one wording rather than two. It was the last one in, and while
@@ -1804,17 +1967,18 @@ it, for the focused platform:
   the resolver could look at the place (no `firmware-path-inaccessible` caveat, no `unreadable` refusal). A place the
   resolver could not look at gets no link, because nobody could see what it would stand beside (#2190;
   `fetched_as_required` leaves it out of `Download required`, and the store's link plan refuses it as `unreadable`) —
-  and neither `bios_level` nor `required_withheld` is read anywhere among them. One table asks it for both pages
-  (`frontend/src/bigpicture/bios/BiosFiles.tsx`), so a platform's pane and a game's BIOS tab list the same rows and
-  offer the same buttons on them; neither page has a rule of its own for which rows it shows. Two further inputs sit
-  beside that filter and are of the same two kinds rather than readiness gates: `Download required` counts the shown
-  emulator's rows the backend marks `fetch_for_required`, that emulator's own demand, and `Download all` stops at the
-  library's own finished ratio. Readiness is not an input to any of them, in any of its shapes: what the resolver could
-  establish is the EMULATOR's demand and what is fetchable is what the RomM library holds, and neither answers the
-  other. Gating on the verdict is what took the buttons off PS2, GameCube and PSP when a BIOS answer was first scoped to
-  the emulator that launches — those three launch standalone emulators the resolver holds no card for, so the verdict
-  declines over a library that still holds their files, and the pane then offered nothing to press on exactly the
-  platforms that need one.
+  and neither `bios_level` nor `required_withheld` is read anywhere among them. Both Big Picture surfaces
+  (`frontend/src/bigpicture/bios/BiosFiles.tsx`) and the desktop Emulation card
+  (`frontend/src/desktop/gameview/EmulationSettings.tsx`) ask it through `useBiosTable` and `biosBulkOffer` in
+  `frontend/src/utils/useBiosActions.ts`, so every surface lists the same rows and offers the same buttons on them; none
+  has a rule of its own for which rows it shows. Two further inputs sit beside that filter and are of the same two kinds
+  rather than readiness gates: `Download required` counts the shown emulator's rows the backend marks
+  `fetch_for_required`, that emulator's own demand, and `Download all` stops at the library's own finished ratio.
+  Readiness is not an input to any of them, in any of its shapes: what the resolver could establish is the EMULATOR's
+  demand and what is fetchable is what the RomM library holds, and neither answers the other. Gating on the verdict is
+  what took the buttons off PS2, GameCube and PSP when a BIOS answer was first scoped to the emulator that launches —
+  those three launch standalone emulators the resolver holds no card for, so the verdict declines over a library that
+  still holds their files, and the pane then offered nothing to press on exactly the platforms that need one.
 
   **A running download is said by the button that started it.** The pressed button — bulk or per-row — becomes a
   spinner, every other download button on the pane disables, and when it finishes the rows re-read. There is no
@@ -1841,9 +2005,11 @@ it, for the focused platform:
   or dropped records before the file it stopped on. The platform-wide one names no file; the rows still offering Delete
   after the re-read are the files that stayed. An open game page is told of a BIOS change (`romm_data_changed`, `bios`)
   only when a run moved a file — a download that fetched one, a delete that removed one — because each page that matches
-  pays a live BIOS read for it. The spinner is keyed on the run's slug as well as the button's identity, so walking to
-  another platform mid-download shows disabled buttons and the "Working on _X_" line rather than a spinner that belongs
-  elsewhere.
+  pays a live BIOS read for it. The event carries the platform's slug and its `fs_slug`, and every open game page whose
+  platform has that slug reads its answer again, because platforms that share a slug share their emulators' places
+  ([#2452](https://github.com/danielcopper/romm-tender/issues/2452) D16). The spinner is keyed on the run's platform as
+  well as the button's identity, so walking to another platform mid-download shows disabled buttons and the "Working on
+  _X_" line rather than a spinner that belongs elsewhere.
 
   **The per-row Delete is authorised by Tender's own records and nothing else** — the row carries `deletable_count` and
   the `delete_name` the delete is asked by, which the backend derives from the same records the platform count comes
@@ -1894,8 +2060,8 @@ it, for the focused platform:
   replacement**: a present file you could not fetch again keeps its green `✓` and gains the `⊘`, and a required missing
   one keeps its red `✗`. Folding the two axes into one colour channel is what would collapse required and optional among
   exactly the rows that cannot be downloaded. It reads the field only for display; the readiness count, the progress
-  ratio and the download affordance each read it their own way, and the invariant register in `CLAUDE.md` owns that
-  rule.
+  ratio and the download affordance each read it their own way, and the invariant register's entry on it
+  ([firmware](invariants/firmware.md)) owns that rule.
 
   A legend under the table names the marks it actually contains, **one entry per line** — an entry for a state no row is
   in explains nothing and costs a row, and mark 2 is inside that filter with one line of its own rather than one per
@@ -1931,8 +2097,8 @@ it, for the focused platform:
   nothing was settled either way; the cause is the note's.
 
   The file name is printed once. The description under it is **not RomM's** — `_server_files` builds no description at
-  all and `_wanted_fields` overwrites what came in, so what arrives is the core's own `firmwareN_desc`, or the file name
-  itself for a row no placement covers.
+  all and `_wanted_fields` overwrites what came in, so what arrives is the core's own `firmwareN_desc`, the description
+  of a declaration atlas packages (hidden by the rule below), or the file name itself for a row no placement covers.
 
   **Only a `read` declaration's prose is shown at all**, which `biosFileDescription` decides first and the table
   therefore applies on both pages. The row carries the resolver's own word for how the emulator that supplied the
@@ -2008,12 +2174,14 @@ it, for the focused platform:
 Six reads feed the tab. Three run once per page mount: `get_platforms` (RomM's platforms with ROMs, the list itself),
 `get_firmware_status` (whether RomM's firmware listing could be read, which the BIOS downloads stand on, and nothing
 about any platform) and `get_registry_platforms` (ROMs bound to a Steam shortcut per platform — the shortcut counts, and
-what "has synced games" means here). Only the first gates the list; the other two fill in beside it. A failed
-`get_firmware_status` leaves the downloads offered, as they are while it is in flight, and a download the server cannot
-serve says so itself. A failed `get_registry_platforms` **says so on the pane**, because a failure and an answer arrive
-the same way — as an absence: read as zero shortcuts would print `0 in Steam` in the header and disable the removal, two
-claims about a platform nothing was learned about; the counts go to `null` instead, which is not zero, and a line under
-the header says the number is missing while the removal stays live (it needs only the slug).
+what "has synced games" means here; one entry per platform, by its `fs_slug`, and a bound game with no `fs_slug`
+recorded counts on no row, [#2452](https://github.com/danielcopper/romm-tender/issues/2452) D17). Only the first gates
+the list; the other two fill in beside it. A failed `get_firmware_status` leaves the downloads offered, as they are
+while it is in flight, and a download the server cannot serve says so itself. A failed `get_registry_platforms` **says
+so on the pane**, because a failure and an answer arrive the same way — as an absence: read as zero shortcuts would
+print `0 versions in Steam` in the header and disable the removal, two claims about a platform nothing was learned
+about; the counts go to `null` instead, which is not zero, and a line under the header says the number is missing while
+the removal stays live (it needs only the platform's `fs_slug`).
 
 The fourth is `get_platform_firmware_status`, and it is asked **once per platform** rather than once per page — for
 **every platform the list shows**, whether or not the RomM library holds firmware for it or any of its games is synced
@@ -2037,8 +2205,8 @@ reads and the answers arrive underneath it, and five rules hold:
   read state (`pending` against `answered`) does. Drawn off the level, both would be the grey dot that means "unknown" —
   an ANSWER, and the wrong one, over most of the list for the first seconds of every visit. A waiting row draws the dot
   as an **outline** and says "Checking…"; the solid grey dot keeps its meaning. Its pane says "Checking what this
-  platform needs…" behind Steam's spinner (`WaitingLine`), as a game's BIOS tab waits for its own answer. The read state
-  is derived in `frontend/src/utils/biosReadState.ts`, which the game page's BIOS tab reads too.
+  platform needs…" behind the throbber (`WaitingLine`), as a game's BIOS tab waits for its own answer. The read state is
+  derived in `frontend/src/utils/biosReadState.ts`, which the game page's BIOS tab reads too.
 - **Leaving the page stops the work.** No further platform is asked for, and an answer already in flight is dropped
   rather than written — a visit's answers belong to that visit, and a fresh one has re-read them.
 - **A BIOS download or delete, and a core change, re-read that platform and no other.** The files (or the emulator)
@@ -2054,31 +2222,33 @@ is a failed **re-read**: an answer already held is not taken back, the pane goes
 may be out of date — and only that platform's pane says so, because only that platform's read failed. Picking the
 platform again retries it, which is what the line says; only that and the save count recover without reopening the page.
 
-The last two are **per-platform-slug reads issued once per selection** and cached for the life of the page.
-`get_system_core_info` exists because neither the list reads nor the BIOS read can answer for the focused platform at
-the moment it is focused: `get_platform_core_info` is keyed by ROM and layers that ROM's own pin on top, and the
-per-platform BIOS answer carries the same emulator fields but arrives whenever the walk reaches that platform — which is
-not when the reader opens its pane. It costs one ES-DE options read and a `settings.json` lookup, and opens no database
-transaction. `count_platform_saves` answers how many save files the platform holds, for the Delete _N_ save files
-button: nothing else knows the number, because the delete finds its files through the platform's installed ROMs and
-counts only what it removed, afterwards. It walks that same path without deleting — and like the delete it first follows
-each ROM's moved save directory, so it can move files, back up a collision and write a ROM's record before it counts.
-**That path is 6N+1 short `BEGIN IMMEDIATE` transactions** for N installed ROMs, not one: 7N+1 where no ROM's directory
-is recorded yet, 4N+1 with save sync off, when nothing is followed. Counting rule: `SqliteUnitOfWork.__enter__` calls
-during one `count_platform_saves` call, over the contract harness's real wiring — the real `ActiveCoreResolver`, no
-per-game pin — with only the save resolver's reading of the machine faked. The platform's id read opens one
+The last two are **per-platform reads issued once per selection** and cached for the life of the page: the core read
+asked by the platform's slug and its `fs_slug`, the save count by its `fs_slug`
+([#2452](https://github.com/danielcopper/romm-tender/issues/2452) D11). `get_system_core_info` exists because neither
+the list reads nor the BIOS read can answer for the focused platform at the moment it is focused:
+`get_platform_core_info` is keyed by ROM and layers that ROM's own pin on top, and the per-platform BIOS answer carries
+the same emulator fields but arrives whenever the walk reaches that platform — which is not when the reader opens its
+pane. It costs one ES-DE options read and a `settings.json` lookup, and opens no database transaction.
+`count_platform_saves` answers how many save files the platform holds, for the Delete _N_ save files button: nothing
+else knows the number, because the delete finds its files through the platform's installed ROMs and counts only what it
+removed, afterwards. It walks that same path without deleting — and like the delete it first follows each ROM's moved
+save directory, so it can move files, back up a collision and write a ROM's record before it counts. **That path is 6N+1
+short `BEGIN IMMEDIATE` transactions** for N installed ROMs, not one: 7N+1 where no ROM's directory is recorded yet,
+4N+1 with save sync off, when nothing is followed. Counting rule: `SqliteUnitOfWork.__enter__` calls during one
+`count_platform_saves` call, over the contract harness's real wiring — the real `ActiveCoreResolver`, no per-game pin —
+with only the save resolver's reading of the machine faked. The platform's id read opens one
 (`SaveService._installed_rom_ids_on_platform`); then, per ROM and under its lock, the live reading opens three —
 `RomInfo.is_content_installed`'s install row, the save answer's own install row, and
 `ActiveCoreResolver.active_emulator_for_rom`'s read of the ROM and its install, after which it resolves through
-`get_emulator_options(system)` (the heavy read, which globs each option's emulator install through the find rules) and
+`get_emulator_options(system)` (the heavy read, in which the resolver looks up each entry's emulator on the machine) and
 the resolver reads the machine for the answer itself; the follow opens two — the pending-home-migration check and the
 record's read, plus the record's write at first sight; and `find_save_files` opens one more for the install row. On a
 128-ROM platform that is 769 lock acquisitions. That cost is deliberate and is not the read's to fix: it must walk
 exactly what the delete walks, or the number offered stops being the number taken. What keeps it out of the way is that
 it is offloaded off the event loop and asked once per selection, and that a failure — `SQLITE_BUSY` among them —
-degrades to a line saying the count could not be read rather than to a wrong number — and that failure forgets the slug,
-so re-selecting the platform asks again, which is what the line says and is the only failure on this pane that does not
-need the page reopened. It is asked again after a delete, so the button stops offering saves that are gone.
+degrades to a line saying the count could not be read rather than to a wrong number — and that failure forgets the
+platform, so re-selecting the platform asks again, which is what the line says and is the only failure on this pane that
+does not need the page reopened. It is asked again after a delete, so the button stops offering saves that are gone.
 
 **Collections** is list and detail too, and **the list holds the kinds, not the collections**: kind is where a reader
 already navigates, so it becomes the list, and a collection is a row in its kind's pane. The layout study the shape was
@@ -2230,17 +2400,17 @@ service under Connections, and the save-sort migration the narrow page carried i
 its own save directory the next time Tender touches its saves — and Emulator sources, Tender folder, Updates and
 Interface are new.
 
-| Section          | Holds                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Connections      | the services Tender talks to: RomM (URL, account, Sign out, Allow insecure SSL) and SteamGridDB (the API key), one group each, titled by service. Home of every sign-in.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
-| Save Sync        | the toggle, device, before-launch and after-exit, default slot, history limit, Sync all now; then the registered devices as a table                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| Controller       | Steam Input mode, Apply to all shortcuts.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| Steam Library    | preferred region, collection games in platform groups, collection types in Steam names — the narrow page's **Library** section, renamed because a Library page now exists: the page is the RomM side (what is synced), the section is the Steam side (which version, in which groups, under which name)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
-| Emulator sources | every emulator source the resolver detects, in the user's order, one card each: a round badge with its place in the order (filled with the selection accent while the source is switched on, a grey ring with a grey name while it is off), its name with two icon buttons at the end of the same line to move it, since a controller cannot drag — chevron up and down, showing no text and carrying **Move _source_ up** / **Move _source_ down** as their accessible names; dead at either end and while a change is in flight, in the handler too — the folder it lives in (left out while its settings file is missing or broken, or while the source has not been set up yet, since that folder is then a default), a line per health finding — or, with none, **No problems found.** where its emulator list was read — and **_Source_'s emulator list is not established.** where it was not and no line says why (a finding about ES-DE's systems file, or that the source has not been set up yet, does; any other finding leaves the line standing beside it) — and, where they hold, **_Source_'s emulator list cannot be read yet.** and **Tender cannot start games through _source_ yet.** — each line led by an icon of its tone, which the wording module returns with it (`sourceRowLines`): a green check for **No problems found.**, an information sign for the cannot-start line, a warning sign for every other; then, under a hairline, **Use this source**. The two arrows are one horizontal focus group; the folder-and-health lines are no stop of their own, since the arrows above them and the switch below bring them into view (§ Two widths states the rule). A switch or a move answers the listing as it now stands, and one that is accepted has every open game page read its emulators, its active emulator, its BIOS state and its save details again (`romm_data_changed` `emulator_sources`), since which source answers for the game may have changed; a refused one reads the listing again and tells no game page. On a move, every card whose place changed slides from its old place to its new one, about 200 ms eased out — nothing slides on the first render or when the list comes back after a notice — and once the new order has arrived focus goes back to the arrow that was pressed, or to the card's other arrow where the source reached the end its own arrow is dead at, so a source moves several places by pressing again; a reader who went outside the cards in the meantime is left where they are. While the listing loads the section says **Reading the emulator sources…**, where it cannot be read **Could not read the emulator sources. Reopen the page to try again.**, and with no source **No emulator source was found.**                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
-| Tender folder    | where Tender keeps its own files (`useTenderFolder`, `settings/TenderFolderSection.tsx`, `settings/AnotherFolderModal.tsx`): a status line naming the place in use (**In use: Internal storage**, **In use: _kind_ · _name_**, **In use: Another folder**), a small pill with its state (**Reachable**, **Not connected**, **Missing**, **Not writable**) and the folder under it, set off by a divider. It is no stop of its own: it sits above the first tile, and the detail column's `ScrollRegion` brings it into view when focus reaches that tile. A drive's name comes from what was stored with the choice (`drive` in the state), and its kind from the drive itself while it is connected, as its tile reads it, or from what was stored once it is gone, so a drive that is gone is still named. Then a warning card with the sentence of a refused tile; then one tile per place, two to a row, each row one horizontal focus group — the internal storage, then each writable drive — each headed by its kind (**Internal storage**, or **SD card**, **USB drive** or **Drive**, read off the block device behind the mount by the folder adapter), clear of the **In use** badge's corner; under it one pill tag, green **Default** on the internal tile and violet with the drive's name on a drive's (neither blue, which the badge and outline are); then the folder it would use, and at the tile's foot, on its right, **_size_ free**, so the tiles of a row line up. The tiles and the row after them are `Focusable` stops that draw their own look rather than `DialogButton`s, whose focused state Steam paints white: a dark fill, and under focus a lighter fill with the selection accent as an outline. The tile of the place in use keeps an accent border in both states, carries **In use** in its top-right corner, and does nothing when pressed; a drive in use that is not connected keeps its tile, greyed, with **Not connected** in place of the free space, and one that is connected but not among the writable drives (mounted read-only, say) keeps its tile outlined and not greyed, without a free-space line, its state on the pill. A path breaks only after a slash. With no drive, a line says to insert an SD card or connect a drive. Last one row, **Another folder…** with the line under its label and a chevron. It opens one window built on `ValidatingModalShell` that stays open until a place is accepted: an empty text field labelled that Tender puts its folder named Tender inside the place entered, the example under it, then under the field either a refusal in amber with the text kept, or one of the two questions with its buttons — **Use _parent_** / **Keep as typed** / Cancel for a place whose last folder is named Tender, **Create** / Cancel for folders that do not exist yet — and the footer's OK and Cancel. Enter in the field and R2 — Steam's own OK for the window — do what OK does, held back like the button (the shell's `dialogOKSubmits`, whose docstring says what Steam does without it). Editing the text drops a shown refusal or question, and an answer that arrives after an edit is dropped too, so a question's buttons act on the text that was checked — all but a choice that went through, which has switched the folder and still closes the window; a question's Cancel drops the question; an accepted place closes the window, and the footer's Cancel closes it with nothing chosen. Nothing can be pressed while a change is in flight, and a switch raises no toast: the status line and the outlined tile say where the folder now is. The sentences are `utils/tenderFolderWording.ts`'s; a refusal naming an emulator source is worded there with the source's name, every other one as the backend worded it |
-| Updates          | installed and available version, the install (below), "Development build — install updates with the installer." where this is a run from a checkout, the daily-check switch, Check now and what it found where the rows above do not say it. Home of the update notice.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
-| Interface        | where Tender's Quick Access entry sits beside Decky Loader's: above it (the default) or below it — § The entry                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
-| Advanced         | log level                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| Section          | Holds                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Connections      | the services Tender talks to: RomM (URL, account, Sign out, Allow insecure SSL) and SteamGridDB (the API key), one group each, titled by service. Home of every sign-in.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| Save Sync        | the toggle, device, before-launch and after-exit, default slot, history limit, Sync all now; then the registered devices as a table                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| Controller       | Steam Input mode, Apply to all shortcuts.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| Steam Library    | preferred region, collection games in platform groups, collection types in Steam names — the narrow page's **Library** section, renamed because a Library page now exists: the page is the RomM side (what is synced), the section is the Steam side (which version, in which groups, under which name)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| Emulator sources | every emulator source the resolver detects, in the user's order, one card each: a round badge with its place in the order (filled with the selection accent while the source is switched on, a grey ring with a grey name while it is off), its name with two icon buttons at the end of the same line to move it, since a controller cannot drag — chevron up and down, showing no text and carrying **Move _source_ up** / **Move _source_ down** as their accessible names; dead at either end and while a change is in flight, in the handler too — the folder it lives in (left out while its settings file is missing or broken, or while the source has not been set up yet, since that folder is then a default), a line per health finding — or, with none, **No problems found.** where its emulator list was read — and **_Source_'s emulator list is not established.** where it was not and no line says why (a finding about ES-DE's systems file, or that the source has not been set up yet, does; any other finding leaves the line standing beside it) — and, where they hold, **_Source_'s emulator list cannot be read yet.** and **Tender cannot start games through _source_ yet.** — each line led by an icon of its tone, which the wording module returns with it (`sourceRowLines`): a green check for **No problems found.**, an information sign for the cannot-start line, a warning sign for every other; then, under a hairline, **Use this source**. The two arrows are one focus group laid out as a row; the folder-and-health lines are no stop of their own, since the arrows above them and the switch below bring them into view (§ Two widths states the rule). A switch or a move answers the listing as it now stands, and one that is accepted has every open game page read its emulators, its active emulator, its BIOS state and its save details again (`romm_data_changed` `emulator_sources`), since which source answers for the game may have changed; a refused one reads the listing again and tells no game page. On a move, every card whose place changed slides from its old place to its new one, about 200 ms eased out — nothing slides on the first render or when the list comes back after a notice — and once the new order has arrived focus goes back to the arrow that was pressed, or to the card's other arrow where the source reached the end its own arrow is dead at, so a source moves several places by pressing again; a reader who went outside the cards in the meantime is left where they are. While the listing loads the section says **Reading the emulator sources…**, where it cannot be read **Could not read the emulator sources. Reopen the page to try again.**, and with no source **No emulator source was found.**                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| Tender folder    | where Tender keeps its own files (`useTenderFolder`, `settings/TenderFolderSection.tsx`, `settings/AnotherFolderModal.tsx`): a status line naming the place in use (**In use: Internal storage**, **In use: _kind_ · _name_**, **In use: Another folder**), a small pill with its state (**Reachable**, **Not connected**, **Missing**, **Not writable**) and the folder under it, set off by a divider. It is no stop of its own: it sits above the first tile, and the detail column's `ScrollRegion` brings it into view when focus reaches that tile. A drive's name comes from what was stored with the choice (`drive` in the state), and its kind from the drive itself while it is connected, as its tile reads it, or from what was stored once it is gone, so a drive that is gone is still named. Then a warning card with the sentence of a refused tile; then one tile per place, two to a row, each row one focus group laid out as a row — the internal storage, then each writable drive — each headed by its kind (**Internal storage**, or **SD card**, **USB drive** or **Drive**, read off the block device behind the mount by the folder adapter), clear of the **In use** badge's corner; under it one pill tag, green **Default** on the internal tile and violet with the drive's name on a drive's (neither blue, which the badge and outline are); then the folder it would use, and at the tile's foot, on its right, **_size_ free**, so the tiles of a row line up. The tiles and the row after them are `Focusable` stops that draw their own look rather than `DialogButton`s, whose focused state Steam paints white: a dark fill, and under focus a lighter fill with the selection accent as an outline. The tile of the place in use keeps an accent border in both states, carries **In use** in its top-right corner, and does nothing when pressed; a drive in use that is not connected keeps its tile, greyed, with **Not connected** in place of the free space, and one that is connected but not among the writable drives (mounted read-only, say) keeps its tile outlined and not greyed, without a free-space line, its state on the pill. A path breaks only after a slash. With no drive, a line says to insert an SD card or connect a drive. Last one row, **Another folder…** with the line under its label and a chevron. It opens one window built on `ValidatingModalShell` that stays open until a place is accepted: an empty text field labelled that Tender puts its folder named Tender inside the place entered, the example under it, then under the field either a refusal in amber with the text kept, or one of the two questions with its buttons — **Use _parent_** / **Keep as typed** / Cancel for a place whose last folder is named Tender, **Create** / Cancel for folders that do not exist yet — and the footer's OK and Cancel. Enter in the field and R2 — Steam's own OK for the window — do what OK does, held back like the button (the shell's `dialogOKSubmits`, whose docstring says what Steam does without it). Editing the text drops a shown refusal or question, and an answer that arrives after an edit is dropped too, so a question's buttons act on the text that was checked — all but a choice that went through, which has switched the folder and still closes the window; a question's Cancel drops the question; an accepted place closes the window, and the footer's Cancel closes it with nothing chosen. Nothing can be pressed while a change is in flight, and a switch raises no toast: the status line and the outlined tile say where the folder now is. The sentences are `utils/tenderFolderWording.ts`'s; a refusal naming an emulator source is worded there with the source's name, every other one as the backend worded it |
+| Updates          | installed and available version, the install (below), "Development build — install updates with the installer." where this is a run from a checkout, the daily-check switch, Check now and what it found where the rows above do not say it. Home of the update notice.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| Interface        | where Tender's Quick Access entry sits beside Decky Loader's: above it (the default) or below it — § The entry                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| Advanced         | log level                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 
 The registered devices are the one thing on the page with more than two facts per row, so they are a table — Device,
 Client, Last seen — drawn with § Tables' shared one at the pane's default register. The layout study it was chosen from
@@ -2406,12 +2576,18 @@ the device, and the button says which state it is in.
 The RomM URL's modal checks the URL the way **Another folder…** checks a place: OK, Enter in the field and R2 save it
 through the backend, a refusal — or _Failed to save settings_ where the backend could not be reached — is shown under
 the field in amber with the text kept, editing the text drops it, and only a stored URL closes it on OK, Enter or R2.
-Cancel and B close it at once; a save OK already sent still lands, and the page takes up the URL it stored. The **Allow
-Insecure SSL** switch saves the URL again with its flag; a refusal of that save puts its message on the section's status
-line, and the switch goes back to the stored flag, or, where none is known, to where it stood before the press. An
-accepted save of either puts the switch at the flag it sent, and clears the line of a message the switch's save put
-there; what loading the settings or signing in said stays. The status line shows a refusal or a failure — of a save, of
-loading the settings, of signing out — in amber behind a warning sign, and any other message plain.
+One refusal changes the text instead of keeping it: a URL that names no scheme at all is refused `scheme_missing` with
+`completed_url`, the URL with `https://` in front, checked by the backend as any URL is, and the field takes that URL
+with the refusal's line under it, so the next OK saves it. Nothing is saved on the first OK, and Tender never tries http
+by itself. What counts as naming no scheme is `lib/url_host.py::with_https_added`'s; a URL whose completion is no valid
+URL either (a blank one) is refused as before, and one whose completion carries a user name or password gets that
+refusal instead. Like any refusal, a completion that arrives after the text was edited is dropped. Cancel and B close it
+at once; a save OK already sent still lands, and the page takes up the URL it stored. The **Allow Insecure SSL** switch
+saves the URL again with its flag; a refusal of that save puts its message on the section's status line, and the switch
+goes back to the stored flag, or, where none is known, to where it stood before the press. An accepted save of either
+puts the switch at the flag it sent, and clears the line of a message the switch's save put there; what loading the
+settings or signing in said stays. The status line shows a refusal or a failure — of a save, of loading the settings, of
+signing out — in amber behind a warning sign, and any other message plain.
 
 ## Data Management
 
@@ -2428,39 +2604,39 @@ cannot answer at all, while an inventory answers it before anything is pressed. 
 from is [data-management-layouts.html](../assets/data-management-layouts.html). The list needs no headings for the same
 reason Settings needs none: six rows that each name a thing are their own order.
 
-| Row                   | What it says on arrival                                         | What the pane offers                            |
-| --------------------- | --------------------------------------------------------------- | ----------------------------------------------- |
-| Tender's shortcuts    | `total_shortcuts` — the bound shortcuts Main counts every visit | Remove all shortcuts                            |
-| Installed ROMs        | one count per install — two kept versions count twice           | Uninstall all ROM files                         |
-| Grid images           | `scan` until asked — then how many are orphaned                 | Remove the orphaned images                      |
-| Other non-Steam games | Steam's own store less Tender's entries                         | the whitelist, the removal, the RetroDECK guard |
-| Gone from RomM        | `scan` until asked — a local scan, no request to RomM           | Review, which opens the dialog below            |
-| Recovery bundles      | how many are sealed and what they take                          | the bundles one by one, and nothing to press    |
+| Row                   | What it says on arrival                                                              | What the pane offers                            |
+| --------------------- | ------------------------------------------------------------------------------------ | ----------------------------------------------- |
+| Tender's shortcuts    | `total_shortcuts` — the bound shortcuts Main counts every visit                      | Remove all shortcuts                            |
+| Installed ROMs        | one count per install — two kept versions count twice                                | Uninstall all ROM files                         |
+| Grid images           | `scan` until asked — then how many are orphaned                                      | Remove the orphaned images                      |
+| Other non-Steam games | Steam's own store less Tender's entries                                              | the whitelist, the removal, the RetroDECK guard |
+| Gone from RomM        | `scan` until asked — a local scan and one request to RomM, for the ROMs the user hid | Review, which opens the dialog below            |
+| Recovery bundles      | how many are sealed and what they take                                               | the bundles one by one, and nothing to press    |
 
-**Every figure is reading, failed or answered, and its row's count slot shows which**: a spinner while it is being read,
-a dash where the read failed, the number once it is answered. The two scan rows add a fourth state before those three,
-not asked, shown as `scan`. A pane never borrows one state's words for another: under a read still in flight it says
-`Reading…` (a scan's own button says it is scanning and cannot be pressed again), and under a failed one it says what
-could not be read and how to try again — reopening the page for a figure read on arrival, pressing the scan button again
-for a scan.
+**Every figure is reading, failed or answered, and its row's count slot shows which**: the throbber while it is being
+read, a dash where the read failed, the number once it is answered. The two scan rows add a fourth state before those
+three, not asked, shown as `scan`. A pane never borrows one state's words for another: under a read still in flight it
+says `Reading…` behind the throbber (a scan's own button says it is scanning, behind the throbber too, and cannot be
+pressed again), and under a failed one it says what could not be read and how to try again — reopening the page for a
+figure read on arrival, pressing the scan button again for a scan.
 
 **A number that costs a backend scan sits behind a press.** Focus selects on this layout, so a reading that rode on the
 selection would fire under every row the stick passes — a scan of the grid directory for one row, and for the other a
 scan of the library's records, each row against its platform's completion stamp and its gone-from-RomM mark, and of the
-downloaded files' sizes, which sends no request to RomM ([Removed-game cleanup](removed-game-cleanup.md#discovery)).
-Grid images and Gone from RomM therefore read `scan` until they are asked, and keep the answer until something makes it
-wrong, because a stale number is worse than no number. A finished cleanup puts Gone from RomM back to `scan`. Grid
-images goes back to `scan` after any removal of shortcuts from this page — Tender's shortcuts once the backend has
-accepted, other non-Steam games, and a finished Gone from RomM cleanup — because each can leave images the scan did not
-count: a shortcut Tender created but had no record of, or one whose removal report did not complete (that report is what
-deletes a bound shortcut's images), a foreign entry whose art nothing here deletes, or a cleanup run without recovery,
-which leaves its shortcuts' images in place. A grid-image removal re-derives its candidates rather than taking the
-scan's, and answers how many it found beside how many it removed; the row reads `0` only when the two match, since then
-nothing orphaned at the moment of the removal is left. Fewer removed than found means files that would not delete, and
-the row goes back to `scan` with the pane's status line saying how many; so does an answer missing either count or
-removing more than it found, or no answer at all. A refused removal deleted nothing, so the scanned count stands. The
-grid removal holds the page's busy state like the other removals, so no removal button — its own included — can start
-another while it runs.
+downloaded files' sizes, with one request to RomM for the ROMs the user hid
+([Removed-game cleanup](removed-game-cleanup.md#discovery)). Grid images and Gone from RomM therefore read `scan` until
+they are asked, and keep the answer until something makes it wrong, because a stale number is worse than no number. A
+finished cleanup puts Gone from RomM back to `scan`. Grid images goes back to `scan` after any removal of shortcuts from
+this page — Tender's shortcuts once the backend has accepted, other non-Steam games, and a finished Gone from RomM
+cleanup — because each can leave images the scan did not count: a shortcut Tender created but had no record of, or one
+whose removal report did not complete (that report is what deletes a bound shortcut's images), a foreign entry whose art
+nothing here deletes, or a cleanup run without recovery, which leaves its shortcuts' images in place. A grid-image
+removal re-derives its candidates rather than taking the scan's, and answers how many it found beside how many it
+removed; the row reads `0` only when the two match, since then nothing orphaned at the moment of the removal is left.
+Fewer removed than found means files that would not delete, and the row goes back to `scan` with the pane's status line
+saying how many; so does an answer missing either count or removing more than it found, or no answer at all. A refused
+removal deleted nothing, so the scanned count stands. The grid removal holds the page's busy state like the other
+removals, so no removal button — its own included — can start another while it runs.
 
 **The whitelist's search sits inline, above the list it filters**, which the pane expands under **Configure whitelist**
 — the search kind of text input, not the value kind that opens a modal ([Text input](#text-input)).
@@ -2476,13 +2652,15 @@ the row shows a spinner until it lands, and **what it cannot establish it never 
 read at all, nor an entry whose own reading did not arrive. The pane says which of the two happened. An unproven entry
 left alone is a row that under-reports; an unproven entry offered is a library deleted.
 
-**The size is the server's figure and never a walk of the disk.** `Rom.fs_size_bytes` is what RomM reported for a ROM
-(#1395), summed over the installed rows, so the page opens with a number instead of measuring for one — and it is
-written with a `≈` for two reasons: an unpacked archive, a patch beside the original or extras in the same folder are
-not the size the server named — a multi-file game is, which is why it is not on that list — and the field is NULL for a
-row that predates its migration or belongs to a wholesale-skipped platform nobody has re-applied, so the sum understates
-rather than fails. The cleanup goes on measuring the disk for itself, because its free-space line has to hold for a
-bundle it is about to write rather than for a figure a server once reported.
+**The size is the server's figure and never a walk of the disk.** Each install records what RomM states for the files a
+download of the game fetches (`RomInstall.fetched_size_bytes`; an adoption records the same figure,
+[#2732](https://github.com/danielcopper/romm-tender/issues/2732) D1) — a download leaves a game's manuals, soundtracks
+and other extras on the server, so this is not RomM's size of the whole game — and the page sums it over the installs,
+so it opens with a number instead of measuring for one. It is written with a `≈` for two reasons: an unpacked archive, a
+patch beside the original or extras in the same folder are not the size the server named — a multi-file game is, which
+is why it is not on that list — and an install that recorded no size adds nothing, so the sum understates rather than
+fails. The cleanup goes on measuring the disk for itself, because its free-space line has to hold for a bundle it is
+about to write rather than for a figure a server once reported.
 
 **The removed-games review stays a dialog, and the reason is geometry rather than inertia.** A dialog may take up to 720
 × 406 on the Deck — `maxWidth: 720` against `maxHeight: 76vh` of the 534 px viewport, which is the right denominator
@@ -2597,7 +2775,7 @@ The pages land in this order under #1808, each with the open work that already s
 
 1. **The wide frame** ([#1813](https://github.com/danielcopper/romm-tender/issues/1813)) — the two levers and their
    clearing paths, the Back row, tabs, list and detail, the measured height. No page uses it yet; it is the one piece
-   that rests on Steam internals and is reviewed on its own.
+   that rests on Steam's class maps and DOM and is reviewed on its own.
 2. **Library** ([#1815](https://github.com/danielcopper/romm-tender/issues/1815)) — Platforms and Collections; System
    and the Data Management platform modal retire. Carries #164, #1803's column, #1016's frontend half, #1020's
    collections fix. Second on purpose: the emu-atlas work under #1735 renders its BIOS and core changes into the new

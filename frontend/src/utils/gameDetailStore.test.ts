@@ -1,11 +1,13 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { renderHook, act } from "@testing-library/react";
 import * as backend from "../api/backend";
+import { HostTransportError, toaster } from "../api/host";
 import { getBiosStatusShared, _resetSharedReadsForTests } from "../api/sharedReads";
 import * as cachedStore from "./cachedGameDetailStore";
 import {
   getGameDetail,
   noteSaveSyncDisplay,
+  recheckStart,
   refreshBiosStatus,
   refreshCoreAndBios,
   refreshSaveStatus,
@@ -21,6 +23,7 @@ import {
 import { hostEventListenerCount, emitHostEvent } from "../test-utils/host-event-bus";
 import type { CachedGameDetail } from "../api/backend";
 import type { CoreInfo, DownloadCompleteEvent, SaveStatus } from "../types";
+import { coreInfo as coreInfoFixture, libretroEmu, standaloneEmu } from "../test-utils/coreFixtures";
 
 type BiosStatusResult = Awaited<ReturnType<typeof backend.getBiosStatus>>;
 type AchievementProgressResult = Awaited<ReturnType<typeof backend.getAchievementProgress>>;
@@ -103,11 +106,9 @@ const downloadComplete = (romId: number): DownloadCompleteEvent => ({
   rom_name: "Test ROM",
   platform_name: "SNES",
   file_path: "/roms/test.sfc",
-  app_id: null,
-  launch_options: "",
 });
 
-const coreInfo: CoreInfo = {
+const coreInfo: CoreInfo = coreInfoFixture({
   active_core: "snes9x.so",
   active_core_label: "Snes9x",
   platform_core_label: null,
@@ -119,22 +120,21 @@ const coreInfo: CoreInfo = {
   emulators: [
     {
       label: "Snes9x",
-      labels: ["Snes9x"],
-      name: "Snes9x",
-      kind: "libretro",
+      declared_index: null,
+      chosen_in_frontend: false,
+      kind: "core",
       core_so: "snes9x.so",
       emulator: "snes9x.so",
       is_default: true,
-      bakeable: true,
       reason: null,
     },
   ],
-};
+});
 
 /** The answer a second core read returns — after a version switch, or after a
  *  re-read of the same rom — distinct from {@link coreInfo} so a fold of the
  *  first read's answer is visible. */
-const laterCoreInfo: CoreInfo = {
+const laterCoreInfo: CoreInfo = coreInfoFixture({
   active_core: "genesis_plus_gx.so",
   active_core_label: "Genesis Plus GX",
   platform_core_label: null,
@@ -146,17 +146,16 @@ const laterCoreInfo: CoreInfo = {
   emulators: [
     {
       label: "Genesis Plus GX",
-      labels: ["Genesis Plus GX"],
-      name: "Genesis Plus GX",
-      kind: "libretro",
+      declared_index: null,
+      chosen_in_frontend: false,
+      kind: "core",
       core_so: "genesis_plus_gx.so",
       emulator: "genesis_plus_gx.so",
       is_default: true,
-      bakeable: true,
       reason: null,
     },
   ],
-};
+});
 
 const achievementSummary = (earned: number, total: number) => ({ earned, total, earned_hardcore: 0 });
 
@@ -233,6 +232,7 @@ describe("gameDetailStore", () => {
     rom_id: 42,
     rom_name: "Test ROM",
     platform_slug: "snes",
+    platform_fs_slug: "snes",
     ...overrides,
   });
 
@@ -245,7 +245,6 @@ describe("gameDetailStore", () => {
       vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue(
         found({
           installed: true,
-          fs_size_bytes: 4096,
           ra_id: 7,
           achievement_summary: { earned: 3, total: 50, earned_hardcore: 0 },
         }),
@@ -261,11 +260,23 @@ describe("gameDetailStore", () => {
         romName: "Test ROM",
         platformSlug: "snes",
         installed: true,
-        fsSizeBytes: 4096,
         raId: 7,
         achievementEarned: 3,
         achievementTotal: 50,
       });
+    });
+
+    it("holds the platform's display name the cached detail carries, and none where it carries none", async () => {
+      vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue(found({ platform_name: "Super Nintendo" }));
+      subscribe(nextAppId);
+      await flush();
+      expect(getGameDetail(nextAppId)).toMatchObject({ platformSlug: "snes", platformName: "Super Nintendo" });
+
+      const other = ++appIdSeq;
+      vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue(found());
+      subscribe(other);
+      await flush();
+      expect(getGameDetail(other)).toMatchObject({ platformSlug: "snes", platformName: "" });
     });
 
     it("joins the info panel's open BIOS read rather than opening a second round trip", async () => {
@@ -397,12 +408,11 @@ describe("gameDetailStore", () => {
 
     it("folds the read into the shared state", async () => {
       subscribe(nextAppId);
-      vi.mocked(backend.getSaveStatus).mockResolvedValue(saveStatus({ savefiles_in_content_dir: true }));
+      vi.mocked(backend.getSaveStatus).mockResolvedValue(saveStatus());
       await flush();
 
       expect(vi.mocked(backend.getSaveStatus)).toHaveBeenCalledWith(42);
       expect(getGameDetail(nextAppId)).toMatchObject({
-        savefilesInContentDir: true,
         saveSyncStatus: "synced",
         saveSyncLabel: "Up to date",
       });
@@ -463,13 +473,12 @@ describe("gameDetailStore", () => {
       expect(vi.mocked(backend.getSaveStatus)).toHaveBeenCalledWith(43);
       expect(getGameDetail(nextAppId)).toMatchObject({ romId: 43, saveSyncLabel: "new-version" });
 
-      previousRom.resolve(labelledStatus("old-version", { rom_id: 42, savefiles_in_content_dir: true }));
+      previousRom.resolve(labelledStatus("old-version", { rom_id: 42 }));
       await flush();
 
       expect(getGameDetail(nextAppId)).toMatchObject({
         romId: 43,
         saveSyncLabel: "new-version",
-        savefilesInContentDir: false,
       });
     });
 
@@ -579,7 +588,7 @@ describe("gameDetailStore", () => {
       await flush();
       expect(getGameDetail(nextAppId).romId).toBeNull();
 
-      const foreign = labelledStatus("foreign", { rom_id: 999, savefiles_in_content_dir: true });
+      const foreign = labelledStatus("foreign", { rom_id: 999 });
       vi.mocked(backend.getSaveStatus).mockResolvedValue(foreign);
       await act(async () => {
         dispatchSaveSync({ rom_id: 999 });
@@ -594,7 +603,6 @@ describe("gameDetailStore", () => {
       expect(getGameDetail(nextAppId)).toMatchObject({
         romId: null,
         saveSyncLabel: "",
-        savefilesInContentDir: false,
         saveStatus: null,
       });
 
@@ -616,7 +624,7 @@ describe("gameDetailStore", () => {
 
       await act(async () => {
         dispatchSaveSync({
-          save_status: labelledStatus("foreign", { rom_id: 999, savefiles_in_content_dir: true }),
+          save_status: labelledStatus("foreign", { rom_id: 999 }),
         });
         await Promise.resolve();
       });
@@ -625,7 +633,6 @@ describe("gameDetailStore", () => {
       expect(getGameDetail(nextAppId)).toMatchObject({
         romId: 42,
         saveSyncLabel: "",
-        savefilesInContentDir: false,
         saveStatus: null,
       });
     });
@@ -654,6 +661,24 @@ describe("gameDetailStore", () => {
         }),
       );
 
+    it("disabling drops the time a label was worded from", async () => {
+      const at = "2026-11-01T00:00:00Z";
+      vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue(found({ save_sync_enabled: true }));
+      vi.mocked(backend.getSaveStatus).mockResolvedValue(
+        saveStatus({ save_sync_display: { status: "synced", label: null, last_sync_check_at: at } }),
+      );
+      subscribe(nextAppId);
+      await flush();
+      expect(getGameDetail(nextAppId).saveSyncCheckedAt).toBe(at);
+
+      await act(async () => {
+        dispatchSettings(false);
+        await Promise.resolve();
+      });
+
+      expect(getGameDetail(nextAppId).saveSyncCheckedAt).toBeNull();
+    });
+
     it("enabling re-reads the status", async () => {
       vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue(found());
       subscribe(nextAppId);
@@ -670,12 +695,11 @@ describe("gameDetailStore", () => {
       expect(getGameDetail(nextAppId).saveSyncEnabled).toBe(true);
     });
 
-    it("enabling with a failed status read leaves the content-dir fact unknown, not the old answer", async () => {
+    it("enabling with a failed status read still turns save sync on", async () => {
       vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue(found({ save_sync_enabled: true }));
-      vi.mocked(backend.getSaveStatus).mockResolvedValue(saveStatus({ savefiles_in_content_dir: true }));
+      vi.mocked(backend.getSaveStatus).mockResolvedValue(saveStatus());
       subscribe(nextAppId);
       await flush();
-      expect(getGameDetail(nextAppId).savefilesInContentDir).toBe(true);
 
       await act(async () => {
         dispatchSettings(false);
@@ -689,35 +713,14 @@ describe("gameDetailStore", () => {
       await flush();
 
       expect(vi.mocked(backend.getSaveStatus)).toHaveBeenLastCalledWith(42);
-      expect(getGameDetail(nextAppId)).toMatchObject({ saveSyncEnabled: true, savefilesInContentDir: null });
+      expect(getGameDetail(nextAppId)).toMatchObject({ saveSyncEnabled: true });
     });
 
-    it("enabling takes the content-dir fact from the status read that follows", async () => {
+    it("disabling clears the sync-derived display without a read", async () => {
       vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue(found({ save_sync_enabled: true }));
-      vi.mocked(backend.getSaveStatus).mockResolvedValue(saveStatus({ savefiles_in_content_dir: true }));
+      vi.mocked(backend.getSaveStatus).mockResolvedValue(saveStatus());
       subscribe(nextAppId);
       await flush();
-
-      await act(async () => {
-        dispatchSettings(false);
-        await Promise.resolve();
-      });
-      vi.mocked(backend.getSaveStatus).mockResolvedValue(saveStatus({ savefiles_in_content_dir: false }));
-      await act(async () => {
-        dispatchSettings(true);
-        await Promise.resolve();
-      });
-      await flush();
-
-      expect(getGameDetail(nextAppId).savefilesInContentDir).toBe(false);
-    });
-
-    it("disabling clears the sync-derived display without a read, keeping the content-dir fact", async () => {
-      vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue(found({ save_sync_enabled: true }));
-      vi.mocked(backend.getSaveStatus).mockResolvedValue(saveStatus({ savefiles_in_content_dir: true }));
-      subscribe(nextAppId);
-      await flush();
-      expect(getGameDetail(nextAppId).savefilesInContentDir).toBe(true);
       vi.mocked(backend.getSaveStatus).mockClear();
 
       await act(async () => {
@@ -730,9 +733,6 @@ describe("gameDetailStore", () => {
         saveSyncEnabled: false,
         saveSyncStatus: null,
         saveSyncLabel: "",
-        // The local RetroArch config did not change with the setting, so the
-        // fact stands; whether it is worth showing is each surface's call.
-        savefilesInContentDir: true,
       });
     });
   });
@@ -740,8 +740,75 @@ describe("gameDetailStore", () => {
   describe("core_changed notifications", () => {
     const dispatchCoreChanged = () =>
       globalThis.dispatchEvent(
-        new CustomEvent("romm_data_changed", { detail: { type: "core_changed", platform_slug: "snes" } }),
+        new CustomEvent("romm_data_changed", { detail: { type: "core_changed", platform_fs_slug: "snes" } }),
       );
+
+    const dispatchCoreChangedFor = (folder: string) =>
+      globalThis.dispatchEvent(
+        new CustomEvent("romm_data_changed", { detail: { type: "core_changed", platform_fs_slug: folder } }),
+      );
+
+    it("re-reads the page of a game on the platform whose pick changed (#2452 D16)", async () => {
+      vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue(found({ platform_fs_slug: "snes-hacks" }));
+      subscribe(nextAppId);
+      await flush();
+      vi.mocked(backend.getPlatformCoreInfo).mockClear();
+
+      await act(async () => {
+        dispatchCoreChangedFor("snes-hacks");
+        await Promise.resolve();
+      });
+      await flush();
+
+      expect(vi.mocked(backend.getPlatformCoreInfo)).toHaveBeenCalledWith(42);
+    });
+
+    it("leaves the page of a game on another platform of the same slug (#2452 D16)", async () => {
+      vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue(found({ platform_fs_slug: "snes" }));
+      subscribe(nextAppId);
+      await flush();
+      vi.mocked(backend.getPlatformCoreInfo).mockClear();
+
+      await act(async () => {
+        dispatchCoreChangedFor("snes-hacks");
+        await Promise.resolve();
+      });
+      await flush();
+
+      expect(vi.mocked(backend.getPlatformCoreInfo)).not.toHaveBeenCalled();
+    });
+
+    it("re-reads the page of a game RomM gives no folder on a change announced for no folder", async () => {
+      vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue(found({ platform_fs_slug: null }));
+      subscribe(nextAppId);
+      await flush();
+      vi.mocked(backend.getPlatformCoreInfo).mockClear();
+
+      await act(async () => {
+        globalThis.dispatchEvent(
+          new CustomEvent("romm_data_changed", { detail: { type: "core_changed", platform_fs_slug: null } }),
+        );
+        await Promise.resolve();
+      });
+      await flush();
+
+      expect(vi.mocked(backend.getPlatformCoreInfo)).toHaveBeenCalledWith(42);
+    });
+
+    it("leaves the page of a game RomM gives no folder on a change announced for a platform", async () => {
+      vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue(found({ platform_fs_slug: null }));
+      subscribe(nextAppId);
+      await flush();
+      vi.mocked(backend.getPlatformCoreInfo).mockClear();
+
+      await act(async () => {
+        dispatchCoreChangedFor("snes");
+        await Promise.resolve();
+      });
+      await flush();
+
+      expect(vi.mocked(backend.getPlatformCoreInfo)).not.toHaveBeenCalled();
+    });
 
     it("re-reads core info and BIOS keyed on the rom_id", async () => {
       vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue(found());
@@ -1338,7 +1405,6 @@ describe("gameDetailStore", () => {
       rom_name: "Mount ROM",
       platform_slug: "snes",
       installed: true,
-      fs_size_bytes: 4096,
       save_sync_enabled: true,
       save_sync_display: { status: "conflict", label: "Conflict", last_sync_check_at: null },
       ra_id: 7,
@@ -1350,7 +1416,6 @@ describe("gameDetailStore", () => {
       rom_name: "Other version",
       platform_slug: "genesis",
       installed: false,
-      fs_size_bytes: 2048,
       ra_id: 9,
       achievement_summary: achievementSummary(3, 30),
     });
@@ -1378,7 +1443,6 @@ describe("gameDetailStore", () => {
         romName: "Other version",
         platformSlug: "genesis",
         installed: false,
-        fsSizeBytes: 2048,
         saveSyncEnabled: false,
         saveSyncStatus: null,
         saveSyncLabel: "",
@@ -1395,7 +1459,7 @@ describe("gameDetailStore", () => {
     // ordering fence the page would end up describing a ROM as gone that the
     // download has since put back.
     it("lets a later re-read of the same rom win over an earlier one that lands after it", async () => {
-      vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue(found({ installed: true, fs_size_bytes: 4096 }));
+      vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue(found({ installed: true }));
       subscribe(nextAppId);
       await flush();
 
@@ -1406,7 +1470,7 @@ describe("gameDetailStore", () => {
         await Promise.resolve();
       });
 
-      vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue(found({ installed: true, fs_size_bytes: 8192 }));
+      vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue(found({ installed: true, rom_name: "Re-read" }));
       await act(async () => {
         emitHostEvent<DownloadCompleteEvent>("download_complete", downloadComplete(42));
         await Promise.resolve();
@@ -1414,12 +1478,12 @@ describe("gameDetailStore", () => {
       await flush();
       // The newest load is never the stale one — a deliberate re-read of the same
       // rom lands rather than being refused by its own fence.
-      expect(getGameDetail(nextAppId)).toMatchObject({ romId: 42, installed: true, fsSizeBytes: 8192 });
+      expect(getGameDetail(nextAppId)).toMatchObject({ romId: 42, installed: true, romName: "Re-read" });
 
-      afterUninstall.resolve(found({ installed: false, fs_size_bytes: null }));
+      afterUninstall.resolve(found({ installed: false }));
       await flush();
 
-      expect(getGameDetail(nextAppId)).toMatchObject({ romId: 42, installed: true, fsSizeBytes: 8192 });
+      expect(getGameDetail(nextAppId)).toMatchObject({ romId: 42, installed: true, romName: "Re-read" });
     });
 
     // Same rom throughout, so the rom binding admits the earlier answer — the
@@ -1645,7 +1709,7 @@ describe("gameDetailStore", () => {
       await flush();
       expect(getGameDetail(nextAppId).romId).toBeNull();
 
-      vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue(found({ installed: true, fs_size_bytes: 4096 }));
+      vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue(found({ installed: true }));
       await act(async () => {
         // Another game's download: with no identity the entry cannot tell whose
         // event this is, and the read it needs is about its own appId either way.
@@ -1654,7 +1718,7 @@ describe("gameDetailStore", () => {
       });
       await flush();
 
-      expect(getGameDetail(nextAppId)).toMatchObject({ romId: 42, installed: true, fsSizeBytes: 4096 });
+      expect(getGameDetail(nextAppId)).toMatchObject({ romId: 42, installed: true });
     });
 
     it("retries the read once after a delay, on a page where nothing else happens", async () => {
@@ -1667,13 +1731,13 @@ describe("gameDetailStore", () => {
 
         // No download, no uninstall, no adoption — the user is looking at the
         // game page, which is exactly the situation that produces this failure.
-        vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue(found({ installed: true, fs_size_bytes: 4096 }));
+        vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue(found({ installed: true }));
         await act(async () => {
           vi.advanceTimersByTime(PAST_RETRY_DELAY_MS);
         });
         await flush();
 
-        expect(getGameDetail(nextAppId)).toMatchObject({ romId: 42, installed: true, fsSizeBytes: 4096 });
+        expect(getGameDetail(nextAppId)).toMatchObject({ romId: 42, installed: true });
         // The entry's one attempt goes to the backend rather than to whatever
         // the shared TTL cache is holding by then.
         expect(vi.mocked(cachedStore.invalidateCachedGameDetail)).toHaveBeenCalledExactlyOnceWith(nextAppId);
@@ -1929,9 +1993,55 @@ describe("gameDetailStore", () => {
       subscribe(nextAppId);
       await flush();
 
-      noteSaveSyncDisplay(nextAppId, 42, { status: "synced", label: "Just now", last_sync_check_at: null });
+      const at = new Date().toISOString();
+      noteSaveSyncDisplay(nextAppId, 42, { status: "synced", label: null, last_sync_check_at: at });
 
-      expect(getGameDetail(nextAppId)).toMatchObject({ saveSyncStatus: "synced", saveSyncLabel: "Just now" });
+      expect(getGameDetail(nextAppId)).toMatchObject({
+        saveSyncStatus: "synced",
+        saveSyncLabel: "Just now",
+        saveSyncCheckedAt: at,
+      });
+    });
+
+    it("keeps the time a time-ago label was worded from, and drops it for a label the caller was told", async () => {
+      const at = "2026-11-01T00:00:00Z";
+      vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue(found({ save_sync_enabled: true }));
+      vi.mocked(backend.getSaveStatus).mockResolvedValue(
+        saveStatus({ save_sync_display: { status: "synced", label: null, last_sync_check_at: at } }),
+      );
+      subscribe(nextAppId);
+      await flush();
+      expect(getGameDetail(nextAppId).saveSyncCheckedAt).toBe(at);
+
+      noteSaveSyncDisplay(nextAppId, 42, { status: "none", label: "No saves", last_sync_check_at: null });
+
+      expect(getGameDetail(nextAppId).saveSyncCheckedAt).toBeNull();
+    });
+
+    it("keeps the time a display it is told carries", async () => {
+      const at = "2026-11-01T00:00:00Z";
+      subscribe(nextAppId);
+      await flush();
+
+      noteSaveSyncDisplay(nextAppId, 42, { status: "synced", label: null, last_sync_check_at: at });
+
+      expect(getGameDetail(nextAppId).saveSyncCheckedAt).toBe(at);
+    });
+
+    it("keeps the time the cached detail's display carries, before the save status lands", async () => {
+      const at = "2026-11-01T00:00:00Z";
+      vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue(
+        found({
+          save_sync_enabled: true,
+          save_sync_display: { status: "synced", label: null, last_sync_check_at: at },
+        }),
+      );
+      vi.mocked(backend.getSaveStatus).mockReturnValue(new Promise(() => {}));
+
+      subscribe(nextAppId);
+      await flush();
+
+      expect(getGameDetail(nextAppId).saveSyncCheckedAt).toBe(at);
     });
 
     it("noteSaveSyncDisplay does not record a display for the rom the entry has since left", async () => {
@@ -2218,11 +2328,31 @@ describe("gameDetailStore", () => {
       await flush();
       await flush();
 
-      expect(vi.mocked(backend.updateBiosLinks)).toHaveBeenCalledExactlyOnceWith("snes", 42);
+      expect(vi.mocked(backend.updateBiosLinks)).toHaveBeenCalledExactlyOnceWith("snes", "snes", 42);
       expect(vi.mocked(backend.getBiosStatus)).toHaveBeenCalledWith(42);
       const [asked] = vi.mocked(backend.updateBiosLinks).mock.invocationCallOrder;
       const [loaded] = vi.mocked(cachedStore.getCachedGameDetail).mock.invocationCallOrder;
       expect(asked).toBeGreaterThan(loaded ?? Infinity);
+    });
+
+    it("asks by the folder RomM keeps the platform in, and not at all while that folder is unknown", async () => {
+      vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue(
+        found({ platform_slug: "ngc", platform_fs_slug: "gc" }),
+      );
+      vi.mocked(backend.updateBiosLinks).mockResolvedValue(linked(0));
+      subscribe(nextAppId);
+      await flush();
+      await flush();
+
+      expect(vi.mocked(backend.updateBiosLinks)).toHaveBeenCalledExactlyOnceWith("ngc", "gc", 42);
+
+      vi.mocked(backend.updateBiosLinks).mockClear();
+      vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue(found({ platform_fs_slug: null }));
+      subscribe(nextAppId + 1);
+      await flush();
+      await flush();
+
+      expect(vi.mocked(backend.updateBiosLinks)).not.toHaveBeenCalled();
     });
 
     it("reads nothing again where no link changed", async () => {
@@ -2252,7 +2382,7 @@ describe("gameDetailStore", () => {
         done = refreshCoreAndBios(nextAppId);
         await Promise.resolve();
       });
-      expect(vi.mocked(backend.updateBiosLinks)).toHaveBeenCalledExactlyOnceWith("snes", 42);
+      expect(vi.mocked(backend.updateBiosLinks)).toHaveBeenCalledExactlyOnceWith("snes", "snes", 42);
       expect(vi.mocked(backend.getBiosStatus)).not.toHaveBeenCalled();
 
       await act(async () => {
@@ -2260,6 +2390,335 @@ describe("gameDetailStore", () => {
         await done;
       });
       expect(vi.mocked(backend.getBiosStatus)).toHaveBeenCalledWith(42);
+    });
+  });
+});
+
+describe("gameDetailStore — the page's check of whether the game can start (#2195 D32)", () => {
+  const found = (overrides: Partial<CachedGameDetail> = {}): CachedGameDetail => ({
+    found: true,
+    rom_id: 42,
+    rom_name: "Test ROM",
+    platform_slug: "snes",
+    installed: true,
+    ...overrides,
+  });
+
+  beforeEach(() => {
+    vi.resetAllMocks();
+    nextAppId = ++appIdSeq;
+    installDomEventListenerSpy();
+    _resetSharedReadsForTests();
+    vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue(found());
+    vi.mocked(backend.getSaveStatus).mockResolvedValue(saveStatus());
+    vi.mocked(backend.getBiosStatus).mockResolvedValue({ bios_status: null, bios_level: null, bios_label: null });
+    vi.mocked(backend.debugLog).mockResolvedValue(undefined);
+  });
+
+  afterEach(() => {
+    openSubscriptions.splice(0).forEach((unsubscribe) => unsubscribe());
+    uninstallDomEventListenerSpy();
+    vi.useRealTimers();
+  });
+
+  it("is checking until the core read lands, then answered", async () => {
+    const read = deferred<CoreInfo>();
+    vi.mocked(backend.getPlatformCoreInfo).mockReturnValue(read.promise);
+    subscribe(nextAppId);
+    await flush();
+
+    expect(getGameDetail(nextAppId).startCheck).toEqual({ state: "checking" });
+
+    await act(async () => {
+      read.resolve(coreInfoFixture());
+      await read.promise;
+    });
+    await flush();
+
+    expect(getGameDetail(nextAppId).startCheck).toEqual({ state: "answered" });
+    expect(toaster.toast).not.toHaveBeenCalled();
+  });
+
+  it("another version's answer says nothing about this one: it is checking again until its own lands", async () => {
+    vi.mocked(backend.getPlatformCoreInfo).mockResolvedValue(coreInfoFixture());
+    subscribe(nextAppId);
+    await flush();
+    expect(getGameDetail(nextAppId).startCheck).toEqual({ state: "answered" });
+
+    vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue(found({ rom_id: 43 }));
+    vi.mocked(backend.getPlatformCoreInfo).mockReturnValue(new Promise<never>(() => {}));
+    await act(async () => {
+      await reloadGameDetail(nextAppId);
+    });
+
+    expect(getGameDetail(nextAppId)).toMatchObject({ romId: 43, startCheck: { state: "checking" } });
+  });
+
+  it("a re-read of the same ROM checks again: a reload after a download", async () => {
+    vi.mocked(backend.getPlatformCoreInfo).mockResolvedValue(coreInfoFixture());
+    subscribe(nextAppId);
+    await flush();
+    expect(getGameDetail(nextAppId).startCheck).toEqual({ state: "answered" });
+
+    const read = deferred<CoreInfo>();
+    vi.mocked(backend.getPlatformCoreInfo).mockReturnValue(read.promise);
+    await act(async () => {
+      await reloadGameDetail(nextAppId);
+    });
+    expect(getGameDetail(nextAppId).startCheck).toEqual({ state: "checking" });
+
+    await act(async () => {
+      read.resolve(coreInfoFixture());
+      await read.promise;
+    });
+    await flush();
+    expect(getGameDetail(nextAppId).startCheck).toEqual({ state: "answered" });
+  });
+
+  it("a re-read of the same ROM checks again: an emulator switch", async () => {
+    vi.mocked(backend.getPlatformCoreInfo).mockResolvedValue(coreInfoFixture());
+    vi.mocked(backend.updateBiosLinks).mockResolvedValue({
+      success: true,
+      placed: 0,
+      left_in_place: 0,
+      removed: 0,
+      link_failures: [],
+    });
+    subscribe(nextAppId);
+    await flush();
+
+    const read = deferred<CoreInfo>();
+    vi.mocked(backend.getPlatformCoreInfo).mockReturnValue(read.promise);
+    let done: Promise<void> = Promise.resolve();
+    await act(async () => {
+      done = refreshCoreAndBios(nextAppId);
+      await Promise.resolve();
+    });
+    expect(getGameDetail(nextAppId).startCheck).toEqual({ state: "checking" });
+
+    await act(async () => {
+      read.resolve(coreInfoFixture());
+      await done;
+    });
+    expect(getGameDetail(nextAppId).startCheck).toEqual({ state: "answered" });
+  });
+
+  it("a re-read of the same ROM checks again: a source switch, and a failed one is said", async () => {
+    vi.mocked(backend.getPlatformCoreInfo).mockResolvedValue(coreInfoFixture());
+    subscribe(nextAppId);
+    await flush();
+
+    vi.mocked(backend.getPlatformCoreInfo).mockRejectedValue(new Error("source gone"));
+    await act(async () => {
+      globalThis.dispatchEvent(new CustomEvent("romm_data_changed", { detail: { type: "emulator_sources" } }));
+      await Promise.resolve();
+    });
+    await flush();
+
+    const sentence = "Tender could not check whether this game can start: source gone.";
+    expect(getGameDetail(nextAppId).startCheck).toEqual({ state: "failed", why: sentence });
+    expect(toaster.toast).toHaveBeenCalledWith(expect.objectContaining({ body: sentence }));
+  });
+
+  it("a read that fails is failed, and a notification says what went wrong", async () => {
+    vi.mocked(backend.getPlatformCoreInfo).mockRejectedValue(
+      new HostTransportError("connection_lost", "socket closed"),
+    );
+    subscribe(nextAppId);
+    await flush();
+    await flush();
+
+    const sentence = "Tender could not check whether this game can start: the connection to Tender's backend was lost.";
+    expect(getGameDetail(nextAppId).startCheck).toEqual({ state: "failed", why: sentence });
+    expect(toaster.toast).toHaveBeenCalledWith(expect.objectContaining({ body: sentence }));
+  });
+
+  it("a lost connection's own detail goes to the log, not the notification (#2195 D36)", async () => {
+    const logError = vi.spyOn(backend, "logError").mockImplementation(() => {});
+    try {
+      vi.mocked(backend.getPlatformCoreInfo).mockRejectedValue(
+        new HostTransportError("connection_lost", "socket closed"),
+      );
+      subscribe(nextAppId);
+      await flush();
+      await flush();
+
+      expect(logError).toHaveBeenCalledWith(expect.stringContaining("socket closed"));
+      expect(toaster.toast).not.toHaveBeenCalledWith(
+        expect.objectContaining({ body: expect.stringContaining("socket closed") }),
+      );
+    } finally {
+      logError.mockRestore();
+    }
+  });
+
+  it("a read that gets no answer in time is failed, and the notification says so", async () => {
+    vi.useFakeTimers();
+    vi.mocked(backend.getPlatformCoreInfo).mockReturnValue(new Promise<never>(() => {}));
+    subscribe(nextAppId);
+    await flush();
+    expect(getGameDetail(nextAppId).startCheck).toEqual({ state: "checking" });
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+
+    expect(getGameDetail(nextAppId).startCheck).toMatchObject({ state: "failed" });
+    expect(toaster.toast).toHaveBeenCalledWith(
+      expect.objectContaining({
+        body: "Tender could not check whether this game can start: Tender's backend did not answer in time.",
+      }),
+    );
+  });
+
+  it("an answer at a press after a failed check is the check succeeding: the page shows what stands in the way (#2195 D33)", async () => {
+    vi.mocked(backend.getPlatformCoreInfo).mockRejectedValueOnce(new Error("down"));
+    subscribe(nextAppId);
+    await flush();
+    await flush();
+    expect(getGameDetail(nextAppId).startCheck).toMatchObject({ state: "failed" });
+
+    const launch = {
+      state: "needs_installing" as const,
+      entry: "RPCS3 Directory (Standalone)",
+      system: "ps3",
+      platform_name: "PlayStation 3",
+      file: "Puppeteer.pkg",
+      extension: ".pkg",
+      starts_from: [],
+      other_entries: [],
+      install_in: [],
+      reason: null,
+      contents_unread: false,
+      format_unestablished: false,
+    };
+    vi.mocked(backend.getPlatformCoreInfo).mockResolvedValue(coreInfoFixture({ launch }));
+    let refusal: string | null = null;
+    await act(async () => {
+      refusal = await recheckStart(nextAppId, 42);
+    });
+
+    expect(refusal).toBe("This game has to be installed first.");
+    expect(getGameDetail(nextAppId)).toMatchObject({ startCheck: { state: "answered" }, gameLaunch: launch });
+  });
+
+  it("a press's answer points at the emulator menu or the page only where another entry is choosable", async () => {
+    const cannotStart = coreInfoFixture({
+      start: { state: "cannot_start", reason: "not_installed", entry: "DuckStation" },
+      emulators: [standaloneEmu("DuckStation", true), libretroEmu("swanstation_libretro", "SwanStation")],
+      active_core_label: "DuckStation",
+    });
+    vi.mocked(backend.getPlatformCoreInfo).mockResolvedValue(cannotStart);
+
+    const withMenu = await recheckStart(nextAppId, 42);
+    const onPage = await recheckStart(nextAppId, 42, "page");
+
+    expect(withMenu).toBe(
+      "DuckStation is not installed, so this game cannot start. Choose another emulator in the emulator menu.",
+    );
+    expect(onPage).toBe("DuckStation is not installed, so this game cannot start. Choose another emulator.");
+
+    vi.mocked(backend.getPlatformCoreInfo).mockResolvedValue(
+      coreInfoFixture({
+        start: { state: "cannot_start", reason: "no_find_rule", entry: "DuckStation" },
+        emulators: [
+          { ...standaloneEmu("DuckStation", true), reason: "no_find_rule" },
+          { ...libretroEmu("swanstation_libretro", "SwanStation"), reason: "not_installed" },
+        ],
+        active_core_label: "DuckStation",
+      }),
+    );
+    expect(await recheckStart(nextAppId, 42)).toBe(
+      "Whether DuckStation is installed could not be established: ES-DE has no rule for finding it.",
+    );
+    expect(await recheckStart(nextAppId, 42, "page")).toBe(
+      "Whether DuckStation is installed could not be established: ES-DE has no rule for finding it.",
+    );
+
+    vi.mocked(backend.getPlatformCoreInfo).mockResolvedValue(
+      coreInfoFixture({
+        start: { state: "choose", reason: "no_find_rule", entry: "BlastEm" },
+        emulators: [{ ...standaloneEmu("BlastEm", false), reason: "no_find_rule" }],
+        active_core_label: null,
+      }),
+    );
+    expect(await recheckStart(nextAppId, 42)).toBe(
+      "No emulator is the default, because whether BlastEm is installed could not be established (ES-DE has no rule for finding it).",
+    );
+    expect(await recheckStart(nextAppId, 42, "page")).toBe(
+      "No emulator is the default, because whether BlastEm is installed could not be established (ES-DE has no rule for finding it). Choose an emulator.",
+    );
+  });
+
+  it("a press whose ask fails too writes nothing and lets the start go ahead (#2195 D33)", async () => {
+    vi.mocked(backend.getPlatformCoreInfo).mockRejectedValue(new Error("down"));
+    subscribe(nextAppId);
+    await flush();
+    await flush();
+
+    let refusal: string | null = "unset";
+    await act(async () => {
+      refusal = await recheckStart(nextAppId, 42);
+    });
+
+    expect(refusal).toBeNull();
+    expect(getGameDetail(nextAppId).startCheck).toMatchObject({ state: "failed" });
+  });
+
+  describe("the size a download would fetch (#2732 D1)", () => {
+    it("reads it live for a ROM not installed and holds RomM's answer", async () => {
+      vi.mocked(backend.getDownloadSize).mockResolvedValue({ size_bytes: 1000 });
+      vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue(found({ installed: false }));
+      subscribe(nextAppId);
+      await flush();
+
+      expect(vi.mocked(backend.getDownloadSize)).toHaveBeenCalledExactlyOnceWith(42);
+      expect(getGameDetail(nextAppId)).toMatchObject({ downloadSizeBytes: 1000 });
+    });
+
+    it("does not ask for an installed ROM", async () => {
+      vi.mocked(backend.getDownloadSize).mockResolvedValue({ size_bytes: 1000 });
+      vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue(found({ installed: true }));
+      subscribe(nextAppId);
+      await flush();
+
+      expect(vi.mocked(backend.getDownloadSize)).not.toHaveBeenCalled();
+      expect(getGameDetail(nextAppId)).toMatchObject({ downloadSizeBytes: null });
+    });
+
+    it("leaves it unknown where the read fails", async () => {
+      vi.mocked(backend.getDownloadSize).mockResolvedValue({
+        success: false,
+        reason: "server_unreachable",
+        message: "RomM did not answer",
+      } as never);
+      vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue(found({ installed: false }));
+      subscribe(nextAppId);
+      await flush();
+
+      expect(getGameDetail(nextAppId)).toMatchObject({ romId: 42, downloadSizeBytes: null });
+    });
+
+    it("does not fold an answer read for the rom the entry has since left", async () => {
+      const previousRomSize = deferred<{ size_bytes: number | null }>();
+      vi.mocked(backend.getDownloadSize).mockResolvedValue({ size_bytes: 300 });
+      vi.mocked(backend.getDownloadSize).mockReturnValueOnce(previousRomSize.promise);
+      vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue(found({ installed: false }));
+      subscribe(nextAppId);
+      await flush();
+
+      vi.mocked(cachedStore.getCachedGameDetail).mockResolvedValue(found({ ...switchedDetail, installed: false }));
+      await act(async () => {
+        dispatchVersionSwitch(nextAppId);
+        await Promise.resolve();
+      });
+      await flush();
+      expect(getGameDetail(nextAppId)).toMatchObject({ romId: 43, downloadSizeBytes: 300 });
+
+      previousRomSize.resolve({ size_bytes: 7 });
+      await flush();
+
+      expect(getGameDetail(nextAppId)).toMatchObject({ romId: 43, downloadSizeBytes: 300 });
     });
   });
 });

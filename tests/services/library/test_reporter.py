@@ -1,5 +1,6 @@
-"""Tests for SyncReporter — post-apply roms upserts, finalisation, registry queries."""
+"""Tests for SyncReporter, RunFinalizer and LibraryViews — post-apply roms upserts, finalisation, registry queries."""
 
+import dataclasses
 import json
 import os
 
@@ -22,6 +23,7 @@ def _seed_rom(
     rom = Rom(
         rom_id=rom_id,
         platform_slug=platform_slug,
+        platform_fs_slug=platform_slug,
         name=name,
         fs_name=f"{name}.z64",
         shortcut_app_id=app_id,
@@ -52,7 +54,7 @@ def _stamp_fetch(uow, slug: str, *, rom_count: int, fetch_id: str | None, seen: 
             uow.roms.save(rom)
         uow.platform_sync_state.save(
             PlatformSyncState.stamp(
-                platform_slug=slug, at="2026-01-01T00:00:00", rom_count=rom_count, fetch_id=fetch_id
+                platform_folder=slug, at="2026-01-01T00:00:00", rom_count=rom_count, fetch_id=fetch_id
             )
         )
 
@@ -143,6 +145,71 @@ class TestGetSyncStats:
         with uow:
             assert uow.roms.get(10).shortcut_app_id is None
             assert uow.roms.get(20).shortcut_app_id is None
+
+
+class TestGetSyncStatsCountsThePlatformsOfTheBoundGames:
+    """Main's "N games · M platforms" describes one set of games, whatever the toggles say (#2776 D1)."""
+
+    @pytest.mark.asyncio
+    async def test_no_toggle_ever_saved_counts_the_platforms_of_the_bound_games(self, library):
+        """No toggle saved: the count is still the bound games' platforms."""
+        _seed_rom(library.uow, 10, app_id=1001, platform_slug="n64")
+        _seed_rom(library.uow, 20, app_id=1002, platform_slug="snes")
+        library.settings["enabled_platforms"] = {}
+        library.settings["enabled_platform_ids"] = None
+
+        assert library.sync.get_sync_stats()["platforms"] == 2
+
+    @pytest.mark.asyncio
+    async def test_an_enabled_platform_with_no_bound_shortcut_is_not_counted(self, library):
+        _seed_rom(library.uow, 10, app_id=1001, platform_slug="n64")
+        _seed_rom(library.uow, 20, app_id=None, platform_slug="snes")
+        library.settings["enabled_platforms"] = {"n64": True, "snes": True, "gba": True}
+        library.settings["enabled_platform_ids"] = None
+
+        assert library.sync.get_sync_stats()["platforms"] == 1
+
+    @pytest.mark.asyncio
+    async def test_a_disabled_platform_whose_shortcuts_are_still_bound_is_counted(self, library):
+        _seed_rom(library.uow, 10, app_id=1001, platform_slug="n64")
+        _seed_rom(library.uow, 20, app_id=1002, platform_slug="snes")
+        library.settings["enabled_platforms"] = {"n64": True, "snes": False}
+        library.settings["enabled_platform_ids"] = None
+
+        assert library.sync.get_sync_stats()["platforms"] == 2
+
+    @pytest.mark.asyncio
+    async def test_toggles_still_kept_by_id_do_not_change_the_count(self, library):
+        _seed_rom(library.uow, 10, app_id=1001, platform_slug="n64")
+        library.settings["enabled_platforms"] = {}
+        library.settings["enabled_platform_ids"] = {"1": True, "2": False, "3": True}
+
+        assert library.sync.get_sync_stats()["platforms"] == 1
+
+    @pytest.mark.asyncio
+    async def test_several_games_on_one_platform_count_it_once(self, library):
+        _seed_rom(library.uow, 10, app_id=1001, platform_slug="n64", name="Game A")
+        _seed_rom(library.uow, 20, app_id=1002, platform_slug="n64", name="Game B")
+
+        assert library.sync.get_sync_stats()["platforms"] == 1
+
+    @pytest.mark.asyncio
+    async def test_a_bound_game_with_no_fs_slug_is_on_no_platform(self, library):
+        """As in the Platforms listing, a row with no ``fs_slug`` recorded belongs to no platform (#2452 D17)."""
+        rom = Rom(
+            rom_id=10,
+            platform_slug="n64",
+            platform_fs_slug=None,
+            name="Game",
+            fs_name="Game.z64",
+            shortcut_app_id=1001,
+            last_synced_at="2025-01-01T00:00:00",
+        )
+        with library.uow as uow:
+            uow.roms.save(rom)
+
+        stats = library.sync.get_sync_stats()
+        assert (stats["roms"], stats["platforms"]) == (1, 0)
 
 
 class TestGetSyncStatsLastAttempt:
@@ -544,9 +611,9 @@ class TestCommitUnitResults:
         assert rom.sgdb_id == 999
         assert rom.ra_id == 777
 
-    def test_commit_records_applied_launch_options_for_binding_target(self, library):
-        """A binding target this cycle records the launch command the frontend wrote
-        onto the shortcut, so the next sync skips the now-correct shortcut (#1383)."""
+    def test_commit_records_the_shortcut_applied_for_binding_target(self, library):
+        """A binding target this cycle records its shortcut applied, so the next
+        sync skips the now-correct shortcut (#1383, #2221 D17)."""
         uow = library.uow
         _stage(
             library.sync._box,
@@ -556,7 +623,6 @@ class TestCommitUnitResults:
                 "fs_name": "game.z64",
                 "platform_slug": "n64",
                 "cover_path": "",
-                "launch_options": "flatpak run net.retrodeck.retrodeck /game.z64",
             },
         )
 
@@ -565,20 +631,58 @@ class TestCommitUnitResults:
         with uow:
             rom = uow.roms.get(42)
         assert rom is not None
-        assert rom.applied_launch_options == "flatpak run net.retrodeck.retrodeck /game.z64"
+        assert rom.shortcut_applied is True
+
+    def test_commit_records_the_folder_romm_keeps_the_platform_in(self, library):
+        """The ROM's payload names its platform's folder, and the commit records it (#2223 D45)."""
+        uow = library.uow
+        _stage(
+            library.sync._box,
+            42,
+            {"name": "Game", "fs_name": "game.iso", "platform_slug": "ngc", "platform_fs_slug": "gc", "cover_path": ""},
+        )
+
+        library.sync._reporter._commit_unit_results_io({"42": 100001}, [{"id": 42}])
+
+        with uow:
+            rom = uow.roms.get(42)
+        assert rom is not None
+        assert rom.platform_fs_slug == "gc"
+
+    def test_a_commit_whose_dict_names_no_folder_keeps_the_recorded_one(self, library):
+        """A dict rebuilt from stored rows carries no folder, and committing it leaves the recorded one standing."""
+        uow = library.uow
+        _stage(
+            library.sync._box,
+            42,
+            {"name": "Game", "fs_name": "game.iso", "platform_slug": "ngc", "platform_fs_slug": "gc", "cover_path": ""},
+        )
+        library.sync._reporter._commit_unit_results_io({"42": 100001}, [{"id": 42}])
+        _stage(
+            library.sync._box,
+            42,
+            {"name": "Game", "fs_name": "game.iso", "platform_slug": "ngc", "cover_path": ""},
+        )
+
+        library.sync._reporter._commit_unit_results_io({"42": 100001}, [{"id": 42}])
+
+        with uow:
+            rom = uow.roms.get(42)
+        assert rom is not None
+        assert rom.platform_fs_slug == "gc"
 
     def test_commit_preserves_applied_for_unacked_row(self, library):
         """A row committed this chunk but NOT acked (a skipped-unchanged item riding
         chunk 0's leftover) keeps its binding AND its recorded applied state — save()
-        excludes applied_launch_options, so the un-re-acked value is never wiped."""
+        excludes shortcut_applied, so the un-re-acked record is never wiped."""
         uow = library.uow
         _seed_rom(uow, 43, app_id=100043, platform_slug="n64", name="Keep")
         with uow:
-            uow.roms.set_applied_launch_options(43, "flatpak run … /keep.z64")
+            uow.roms.set_shortcut_applied(43, True)
         _stage(
             library.sync._box,
             43,
-            {"name": "Keep", "fs_name": "keep.z64", "platform_slug": "n64", "cover_path": "", "launch_options": ""},
+            {"name": "Keep", "fs_name": "keep.z64", "platform_slug": "n64", "cover_path": ""},
             emitted=False,
         )
 
@@ -589,7 +693,7 @@ class TestCommitUnitResults:
             rom = uow.roms.get(43)
         assert rom is not None
         assert rom.shortcut_app_id == 100043
-        assert rom.applied_launch_options == "flatpak run … /keep.z64"
+        assert rom.shortcut_applied is True
 
     def test_commit_stamps_confirmed_cover_source(self, library):
         """A fingerprint the artwork layer confirmed for this unit (staged in
@@ -666,7 +770,7 @@ class TestCommitUnitResults:
             42,
             {"name": "Game", "fs_name": "game.z64", "platform_slug": "n64", "cover_path": ""},
         )
-        stamp = PlatformSyncState.stamp(platform_slug="n64", at="2026-01-01T00:00:00+00:00", rom_count=7)
+        stamp = PlatformSyncState.stamp(platform_folder="n64", at="2026-01-01T00:00:00+00:00", rom_count=7)
 
         library.sync._reporter._commit_unit_results_io({"42": 100001}, [{"id": 42}], stamp)
 
@@ -727,7 +831,7 @@ class TestCommitUnitResults:
             {"name": "Game", "fs_name": "game.z64", "platform_slug": "n64", "cover_path": ""},
         )
         stamp = PlatformSyncState.stamp(
-            platform_slug="n64", at="2026-01-01T00:00:00+00:00", rom_count=1, fetch_id="run-new"
+            platform_folder="n64", at="2026-01-01T00:00:00+00:00", rom_count=1, fetch_id="run-new"
         )
 
         library.sync._reporter._commit_unit_results_io({"42": 100001}, [{"id": 42}], stamp, None, "run-new")
@@ -891,9 +995,7 @@ class TestCommitUnitResults:
         assert rom.revision == ""
         assert rom.is_main_sibling is False
 
-    def test_commit_persists_fs_size_bytes_from_pending(self, library):
-        """The server-reported ROM size (#1395) rides the pending entry onto the
-        upserted ``Rom``, refreshed every sync like the version dimensions."""
+    def test_commit_records_no_size_of_the_whole_game(self, library):
         uow = library.uow
         _stage(
             library.sync._box,
@@ -912,28 +1014,7 @@ class TestCommitUnitResults:
         with uow:
             rom = uow.roms.get(42)
         assert rom is not None
-        assert rom.fs_size_bytes == 3_145_728
-
-    def test_commit_defaults_fs_size_bytes_when_pending_omits_it(self, library):
-        """A pending entry with no size upserts a Rom carrying NULL (size unknown)."""
-        uow = library.uow
-        _stage(
-            library.sync._box,
-            42,
-            {
-                "name": "Game",
-                "fs_name": "game.z64",
-                "platform_slug": "gb",
-                "cover_path": "",
-            },
-        )
-
-        library.sync._reporter._commit_unit_results_io({"42": 100001}, [{"id": 42}])
-
-        with uow:
-            rom = uow.roms.get(42)
-        assert rom is not None
-        assert rom.fs_size_bytes is None
+        assert 3_145_728 not in dataclasses.astuple(rom)
 
     @pytest.mark.parametrize(("pending", "stored"), [({"has_file_on_disk": False}, False), ({}, True)])
     def test_commit_persists_whether_romm_has_a_file(self, library, pending, stored):
@@ -1117,7 +1198,7 @@ class TestGroupAwareCommit:
         `_persist_synced_rom` fallback (`existing.shortcut_app_id`) is load-bearing.
 
         Regression guard for the single most dangerous line in #1296: a
-        grandfathered group has rom 11 already bound (app 7777) while rom 10 is the
+        group holding two shortcuts has rom 11 already bound (app 7777) while rom 10 is the
         emitted representative bound this cycle (app 9001). Only rom 10 is acked, so
         the commit must PRESERVE rom 11's 7777 from the existing row — the broken
         `binding.get(rom_id)` variant (no existing fallback) would silently unbind
@@ -1126,7 +1207,7 @@ class TestGroupAwareCommit:
         this one seeds the prior binding and only passes with it.
         """
         uow = library.uow
-        # rom 11 already carries a shortcut (grandfathered duplicate of group "g").
+        # rom 11 already carries a shortcut (a second shortcut of group "g").
         _seed_rom(uow, 11, app_id=7777, platform_slug="n64", name="Game (JP)", group_key="g")
         box = library.sync._box
         rep = {
@@ -1355,7 +1436,7 @@ class TestAckMatchesActiveUnit:
 
 class TestClearSyncCache:
     """Tests for clear_sync_cache() — Force Full Sync clears the per-platform stamps
-    and the recorded launch options but PRESERVES the run history, so the Last-sync
+    and every applied shortcut but PRESERVES the run history, so the Last-sync
     display stays truthful (#1318)."""
 
     async def test_preserves_completed_run_so_last_sync_survives(self, library):
@@ -1379,7 +1460,7 @@ class TestClearSyncCache:
 
     async def test_leaves_run_history_untouched(self, library):
         """Force Full Sync deletes no runs — a completed run AND a running run both
-        survive the reset (it clears stamps + recorded launch options only)."""
+        survive the reset (it clears stamps + applied shortcuts only)."""
         from domain.sync_run import SyncRun
 
         uow = library.uow
@@ -1396,22 +1477,22 @@ class TestClearSyncCache:
             assert uow.sync_runs.get("run-done") is not None
             assert uow.sync_runs.get_running() is not None
 
-    async def test_resets_recorded_launch_options_so_the_next_apply_skips_nothing(self, library):
+    async def test_clears_every_applied_shortcut_so_the_next_apply_skips_nothing(self, library):
         """Force Full Sync must force past the per-item delta skip (ADR-0025).
 
-        The recorded launch command is the skip's evidence; resetting it to NULL
-        (never matches a target) makes the next apply re-touch every shortcut —
-        the repair path for Steam-side drift the recorded value cannot see.
+        The applied record is the skip's evidence; clearing it makes the next
+        apply re-touch every shortcut — the repair path for Steam-side drift the
+        record cannot see (#2221 D17).
         """
         uow = library.uow
         _seed_rom(uow, 7, app_id=111, platform_slug="n64")
         with uow:
-            uow.roms.set_applied_launch_options(7, "flatpak run app 'x.zip'")
+            uow.roms.set_shortcut_applied(7, True)
 
         await library.sync.clear_sync_cache()
 
         with uow:
-            assert uow.roms.get(7).applied_launch_options is None
+            assert uow.roms.get(7).shortcut_applied is False
 
     async def test_preserves_last_sync_and_a_newer_cancelled_attempt(self, library):
         """After Force Full Sync, BOTH a completed run's last_sync AND a newer
@@ -1469,10 +1550,10 @@ class TestClearSyncCache:
         uow = library.uow
         with uow:
             uow.platform_sync_state.save(
-                PlatformSyncState.stamp(platform_slug="n64", at="2025-01-01T00:00:00", rom_count=100)
+                PlatformSyncState.stamp(platform_folder="n64", at="2025-01-01T00:00:00", rom_count=100)
             )
             uow.platform_sync_state.save(
-                PlatformSyncState.stamp(platform_slug="snes", at="2025-01-01T00:00:00", rom_count=200)
+                PlatformSyncState.stamp(platform_folder="snes", at="2025-01-01T00:00:00", rom_count=200)
             )
 
         await library.sync.clear_sync_cache()
@@ -1525,7 +1606,7 @@ def _stamp_platform(uow, slug: str) -> None:
 
     with uow:
         uow.platform_sync_state.save(
-            PlatformSyncState.stamp(platform_slug=slug, at="2025-01-01T00:00:00", rom_count=10)
+            PlatformSyncState.stamp(platform_folder=slug, at="2025-01-01T00:00:00", rom_count=10)
         )
 
 
@@ -1547,12 +1628,12 @@ def _stamp_collection(
         )
 
 
-def _record_launch_options(uow, rom_id: int, launch_options: str = "flatpak run app 'game.zip'") -> None:
-    """Record the launch command a sync ack-commit would have written for this ROM."""
+def _record_applied(uow, rom_id: int) -> None:
+    """Record the shortcut applied, as a sync ack-commit would have for this ROM."""
     with uow:
         rom = uow.roms.get(rom_id)
-        rom.record_applied_launch_options(launch_options)
-        uow.roms.set_applied_launch_options(rom_id, rom.applied_launch_options)
+        rom.record_shortcut_applied()
+        uow.roms.set_shortcut_applied(rom_id, rom.shortcut_applied)
 
 
 class TestGetSyncStatsResumeInputs:
@@ -1560,7 +1641,7 @@ class TestGetSyncStatsResumeInputs:
     progress the panel's "Resume Sync" offer reads (#1789).
 
     A completion stamp makes the next run pass over a whole platform or collection
-    at fetch time; a recorded launch command makes it pass over one game at apply
+    at fetch time; an applied shortcut makes it pass over one game at apply
     time. Both survive a stopped run and both are cleared together by Force Full
     Sync — which is why the run history, deliberately preserved by that clear
     (#1318), cannot carry the offer."""
@@ -1572,19 +1653,19 @@ class TestGetSyncStatsResumeInputs:
         assert stats["has_completion_stamp"] is False
 
     @pytest.mark.asyncio
-    async def test_counts_bound_roms_carrying_a_recorded_launch_command(self, library):
+    async def test_counts_bound_roms_whose_shortcut_was_applied(self, library):
         uow = library.uow
         _seed_rom(uow, 10, app_id=1001, platform_slug="n64")
         _seed_rom(uow, 20, app_id=1002, platform_slug="n64")
-        _record_launch_options(uow, 10)
-        _record_launch_options(uow, 20)
+        _record_applied(uow, 10)
+        _record_applied(uow, 20)
 
         stats = library.sync.get_sync_stats()
         assert stats["resumable_games"] == 2
 
     @pytest.mark.asyncio
-    async def test_a_bound_rom_with_no_recorded_command_is_not_resumable(self, library):
-        """A NULL recorded value never matches a target, so that row is always re-applied."""
+    async def test_a_bound_rom_never_applied_is_not_resumable(self, library):
+        """A row not recorded as applied is always re-applied."""
         uow = library.uow
         _seed_rom(uow, 10, app_id=1001, platform_slug="n64")
 
@@ -1593,33 +1674,19 @@ class TestGetSyncStatsResumeInputs:
         assert stats["resumable_games"] == 0
 
     @pytest.mark.asyncio
-    async def test_the_uninstalled_placeholder_still_counts(self, library):
-        """An empty string is a recorded value (the uninstall placeholder, #1146), not a missing one.
-
-        The shortcut it describes carries an empty launch command and is correct as
-        it stands, so the next run skips it exactly as it skips a full command.
-        """
-        uow = library.uow
-        _seed_rom(uow, 10, app_id=1001, platform_slug="n64")
-        _record_launch_options(uow, 10, "")
-
-        stats = library.sync.get_sync_stats()
-        assert stats["resumable_games"] == 1
-
-    @pytest.mark.asyncio
     async def test_an_unbound_rom_is_not_resumable_however_it_was_recorded(self, library):
         """Removing every shortcut must drop the offer, and unbinding KEEPS the row.
 
         ``Rom.unbind_shortcut`` clears only ``shortcut_app_id`` (ADR-0007), so the
-        recorded command survives Data Management's remove-all. It is not skip authority
+        applied record survives Data Management's remove-all. It is not skip authority
         there: ``classify_roms`` (``domain/sync_diff.py``) sends an unbound row down
-        the NEW branch before it reads the recorded value, because the next run has
+        the NEW branch before it reads the record, because the next run has
         to mint the shortcut regardless. A count over every row would keep offering to resume
         shortcuts that no longer exist.
         """
         uow = library.uow
         _seed_rom(uow, 10, app_id=1001, platform_slug="n64")
-        _record_launch_options(uow, 10)
+        _record_applied(uow, 10)
         assert library.sync.get_sync_stats()["resumable_games"] == 1
 
         await library.shortcut_removal.report_removal_results([10], None)
@@ -1628,19 +1695,19 @@ class TestGetSyncStatsResumeInputs:
         assert stats["roms"] == 0
         assert stats["resumable_games"] == 0
         with uow:
-            assert uow.roms.get(10).applied_launch_options is not None
+            assert uow.roms.get(10).shortcut_applied is True
 
     @pytest.mark.asyncio
     async def test_a_cancel_inside_the_first_platform_is_still_a_resume(self, library):
         """The case the stamp-only rule got wrong.
 
         A run cancelled before any unit reached its final chunk leaves no stamp,
-        but its committed chunks wrote shortcuts and recorded their launch
-        commands. The next run genuinely does less work, so this is a resume.
+        but its committed chunks wrote shortcuts and recorded them applied. The
+        next run genuinely does less work, so this is a resume.
         """
         uow = library.uow
         _seed_rom(uow, 10, app_id=1001, platform_slug="n64")
-        _record_launch_options(uow, 10)
+        _record_applied(uow, 10)
 
         stats = library.sync.get_sync_stats()
         assert stats["resumable_games"] == 1
@@ -1648,11 +1715,11 @@ class TestGetSyncStatsResumeInputs:
 
     @pytest.mark.asyncio
     async def test_a_platform_stamp_alone_is_still_a_resume(self, library):
-        """The mirror case: stamps with no recorded game.
+        """The mirror case: stamps with no applied game.
 
-        A row predating migration 015 carries a NULL recorded value while its
-        platform's stamp survives, so an upgraded install can hold stamps and no
-        recorded games — and those platforms still skip wholesale at fetch time.
+        A row the sync has not applied carries no record while its platform's
+        stamp survives, so an install can hold stamps and no applied games — and
+        those platforms still skip wholesale at fetch time.
         """
         uow = library.uow
         _seed_rom(uow, 10, app_id=1001, platform_slug="n64")
@@ -1699,7 +1766,7 @@ class TestGetSyncStatsResumeInputs:
     async def test_force_full_sync_takes_both_while_the_attempt_survives(self, library):
         """The #1789 case end to end: the clear takes both skip authorities, not the history.
 
-        Before the clear the panel holds an incomplete attempt, recorded games AND
+        Before the clear the panel holds an incomplete attempt, applied games AND
         a stamp — a genuine resume. Afterwards the attempt is still there (it feeds
         the "Last sync" display, #1318) while both authorities are gone, which is
         what takes the resume offer away.
@@ -1712,7 +1779,7 @@ class TestGetSyncStatsResumeInputs:
         with uow:
             uow.sync_runs.save(interrupted)
         _seed_rom(uow, 10, app_id=1001, platform_slug="n64")
-        _record_launch_options(uow, 10)
+        _record_applied(uow, 10)
         _stamp_platform(uow, "n64")
         _stamp_collection(uow, "7")
 
@@ -1731,7 +1798,7 @@ class TestGetSyncStatsResumeInputs:
 
 
 class TestFinalizePerUnitRun:
-    """SyncReporter.finalize_per_unit_run (stale unbind + sync_collections) and the
+    """RunFinalizer.finalize_per_unit_run (the removed rows' stamps + sync_collections) and the
     separate emit_sync_complete (terminal sync_complete + progress frame, emitted
     LAST by the orchestrator after the SyncRun write, #39)."""
 
@@ -1742,11 +1809,11 @@ class TestFinalizePerUnitRun:
         _seed_rom(uow, 2, app_id=1002, platform_slug="snes", name="B")
         library.settings["collection_create_platform_groups"] = True
 
-        await library.sync._reporter.finalize_per_unit_run(
+        await library.run_finalizer.finalize_per_unit_run(
             pending_collection_memberships={},
             pending_platform_rom_ids={1, 2},
             platform_names={"n64": "Nintendo 64", "snes": "Super Nintendo"},
-            processed_platform_slugs={"n64", "snes"},
+            processed_platform_folders={"n64", "snes"},
         )
 
         collections_events = [c for c in emit.call_args_list if c[0][0] == "sync_collections"]
@@ -1768,13 +1835,13 @@ class TestFinalizePerUnitRun:
         _seed_rom(uow, 1, app_id=1001, platform_slug="n64", name="A")
         _seed_rom(uow, 2, app_id=None, platform_slug="snes", name="B (unbound)")
 
-        await library.sync._reporter.finalize_per_unit_run(
+        await library.run_finalizer.finalize_per_unit_run(
             pending_collection_memberships={
                 ("standard", "7"): CollectionMembership(name="Faves", rom_ids=[1, 2], kind="standard")
             },
             pending_platform_rom_ids={1},
             platform_names={"n64": "Nintendo 64"},
-            processed_platform_slugs={"n64"},
+            processed_platform_folders={"n64"},
         )
 
         collections_events = [c for c in emit.call_args_list if c[0][0] == "sync_collections"]
@@ -1792,18 +1859,41 @@ class TestFinalizePerUnitRun:
         _seed_rom(uow, 1, app_id=1001, platform_slug="n64", name="Game (USA)", group_key="g")
         _seed_rom(uow, 2, app_id=None, platform_slug="n64", name="Game (JP)", group_key="g")
 
-        await library.sync._reporter.finalize_per_unit_run(
+        await library.run_finalizer.finalize_per_unit_run(
             # the UNBOUND sibling is collected
             pending_collection_memberships={
                 ("standard", "7"): CollectionMembership(name="Faves", rom_ids=[2], kind="standard")
             },
             pending_platform_rom_ids={1},
             platform_names={"n64": "Nintendo 64"},
-            processed_platform_slugs={"n64"},
+            processed_platform_folders={"n64"},
         )
 
         payload = next(c for c in emit.call_args_list if c[0][0] == "sync_collections")[0][1]
         # rom 2 is unbound, but its group's bound sibling (rom 1 → 1001) stands in.
+        assert payload["romm_collection_app_ids"] == {"Faves": [1001]}
+
+    @pytest.mark.asyncio
+    async def test_romm_collection_group_fallback_takes_the_smallest_bound_rom_id(self, library, emit):
+        """A group still holding two shortcuts files an unbound sibling under the
+        shortcut of its smallest bound rom_id, so the filing does not move between runs."""
+
+        uow = library.uow
+        # Rom 3 is seeded first, so a first-seen rule would file under 3003.
+        _seed_rom(uow, 3, app_id=3003, platform_slug="n64", name="Game (EU)", group_key="g")
+        _seed_rom(uow, 1, app_id=1001, platform_slug="n64", name="Game (USA)", group_key="g")
+        _seed_rom(uow, 2, app_id=None, platform_slug="n64", name="Game (JP)", group_key="g")
+
+        await library.run_finalizer.finalize_per_unit_run(
+            pending_collection_memberships={
+                ("standard", "7"): CollectionMembership(name="Faves", rom_ids=[2], kind="standard")
+            },
+            pending_platform_rom_ids={1, 3},
+            platform_names={"n64": "Nintendo 64"},
+            processed_platform_folders={"n64"},
+        )
+
+        payload = next(c for c in emit.call_args_list if c[0][0] == "sync_collections")[0][1]
         assert payload["romm_collection_app_ids"] == {"Faves": [1001]}
 
     @pytest.mark.asyncio
@@ -1815,14 +1905,14 @@ class TestFinalizePerUnitRun:
         _seed_rom(uow, 1, app_id=1001, platform_slug="n64", name="Game (USA)", group_key="g")
         _seed_rom(uow, 2, app_id=None, platform_slug="n64", name="Game (JP)", group_key="g")
 
-        await library.sync._reporter.finalize_per_unit_run(
+        await library.run_finalizer.finalize_per_unit_run(
             # BOTH siblings collected
             pending_collection_memberships={
                 ("standard", "7"): CollectionMembership(name="Faves", rom_ids=[1, 2], kind="standard")
             },
             pending_platform_rom_ids={1},
             platform_names={"n64": "Nintendo 64"},
-            processed_platform_slugs={"n64"},
+            processed_platform_folders={"n64"},
         )
 
         payload = next(c for c in emit.call_args_list if c[0][0] == "sync_collections")[0][1]
@@ -1842,14 +1932,14 @@ class TestFinalizePerUnitRun:
         _seed_rom(uow, 1, app_id=1001, platform_slug="n64", name="A")
         _seed_rom(uow, 2, app_id=1002, platform_slug="snes", name="B")
 
-        await library.sync._reporter.finalize_per_unit_run(
+        await library.run_finalizer.finalize_per_unit_run(
             pending_collection_memberships={
                 ("standard", "7"): CollectionMembership(name="X", rom_ids=[1], kind="standard"),
                 ("smart", "9"): CollectionMembership(name="X", rom_ids=[2], kind="smart"),
             },
             pending_platform_rom_ids={1, 2},
             platform_names={"n64": "Nintendo 64", "snes": "Super Nintendo"},
-            processed_platform_slugs={"n64", "snes"},
+            processed_platform_folders={"n64", "snes"},
         )
 
         payload = next(c for c in emit.call_args_list if c[0][0] == "sync_collections")[0][1]
@@ -1864,14 +1954,14 @@ class TestFinalizePerUnitRun:
         _seed_rom(uow, 1, app_id=1001, platform_slug="n64", name="A")
         _seed_rom(uow, 2, app_id=1002, platform_slug="snes", name="B")
 
-        await library.sync._reporter.finalize_per_unit_run(
+        await library.run_finalizer.finalize_per_unit_run(
             pending_collection_memberships={
                 ("standard", "7"): CollectionMembership(name="X", rom_ids=[1, 2], kind="standard"),
                 ("smart", "9"): CollectionMembership(name="X", rom_ids=[1], kind="smart"),
             },
             pending_platform_rom_ids={1, 2},
             platform_names={"n64": "Nintendo 64", "snes": "Super Nintendo"},
-            processed_platform_slugs={"n64", "snes"},
+            processed_platform_folders={"n64", "snes"},
         )
 
         payload = next(c for c in emit.call_args_list if c[0][0] == "sync_collections")[0][1]
@@ -1891,14 +1981,14 @@ class TestFinalizePerUnitRun:
         _seed_rom(uow, 1, app_id=1001, platform_slug="n64", name="A")
         _seed_rom(uow, 2, app_id=1002, platform_slug="snes", name="B")
 
-        await library.sync._reporter.finalize_per_unit_run(
+        await library.run_finalizer.finalize_per_unit_run(
             pending_collection_memberships={
                 ("standard", "7"): CollectionMembership(name="Alpha", rom_ids=[1], kind="standard"),
                 ("smart", "9"): CollectionMembership(name="Beta", rom_ids=[2], kind="smart"),
             },
             pending_platform_rom_ids={1, 2},
             platform_names={"n64": "Nintendo 64", "snes": "Super Nintendo"},
-            processed_platform_slugs={"n64", "snes"},
+            processed_platform_folders={"n64", "snes"},
         )
 
         payload = next(c for c in emit.call_args_list if c[0][0] == "sync_collections")[0][1]
@@ -1906,7 +1996,7 @@ class TestFinalizePerUnitRun:
 
     @pytest.mark.asyncio
     async def test_by_label_keys_a_single_collection_with_its_type_label(self, library, emit):
-        """``by_label`` mode appends the type label to the reporter key.
+        """``by_label`` mode appends the type label to the run finalizer's key.
 
         The key becomes ``"<name> (<Label>)"`` so the frontend builds
         ``RomM: [<name> (Label)]``. Default ``merge`` would key by the bare name.
@@ -1916,7 +2006,7 @@ class TestFinalizePerUnitRun:
         uow = library.uow
         _seed_rom(uow, 1, app_id=1001, platform_slug="n64", name="A")
 
-        await library.sync._reporter.finalize_per_unit_run(
+        await library.run_finalizer.finalize_per_unit_run(
             pending_collection_memberships={
                 ("virtual", "vc-1"): CollectionMembership(
                     name="coll-a", rom_ids=[1], kind="virtual", virtual_type="franchise"
@@ -1924,7 +2014,7 @@ class TestFinalizePerUnitRun:
             },
             pending_platform_rom_ids={1},
             platform_names={"n64": "Nintendo 64"},
-            processed_platform_slugs={"n64"},
+            processed_platform_folders={"n64"},
         )
 
         payload = next(c for c in emit.call_args_list if c[0][0] == "sync_collections")[0][1]
@@ -1944,7 +2034,7 @@ class TestFinalizePerUnitRun:
         _seed_rom(uow, 1, app_id=1001, platform_slug="n64", name="A")
         _seed_rom(uow, 2, app_id=1002, platform_slug="snes", name="B")
 
-        await library.sync._reporter.finalize_per_unit_run(
+        await library.run_finalizer.finalize_per_unit_run(
             pending_collection_memberships={
                 ("standard", "7"): CollectionMembership(name="shared-name", rom_ids=[1], kind="standard"),
                 ("virtual", "vc-9"): CollectionMembership(
@@ -1953,7 +2043,7 @@ class TestFinalizePerUnitRun:
             },
             pending_platform_rom_ids={1, 2},
             platform_names={"n64": "Nintendo 64", "snes": "Super Nintendo"},
-            processed_platform_slugs={"n64", "snes"},
+            processed_platform_folders={"n64", "snes"},
         )
 
         payload = next(c for c in emit.call_args_list if c[0][0] == "sync_collections")[0][1]
@@ -1971,7 +2061,7 @@ class TestFinalizePerUnitRun:
         _seed_rom(uow, 1, app_id=1001, platform_slug="n64", name="A")
         _seed_rom(uow, 2, app_id=1002, platform_slug="snes", name="B")
 
-        await library.sync._reporter.finalize_per_unit_run(
+        await library.run_finalizer.finalize_per_unit_run(
             pending_collection_memberships={
                 ("virtual", "vc-f"): CollectionMembership(
                     name="shared-name", rom_ids=[1], kind="virtual", virtual_type="franchise"
@@ -1982,7 +2072,7 @@ class TestFinalizePerUnitRun:
             },
             pending_platform_rom_ids={1, 2},
             platform_names={"n64": "Nintendo 64", "snes": "Super Nintendo"},
-            processed_platform_slugs={"n64", "snes"},
+            processed_platform_folders={"n64", "snes"},
         )
 
         payload = next(c for c in emit.call_args_list if c[0][0] == "sync_collections")[0][1]
@@ -2004,14 +2094,14 @@ class TestFinalizePerUnitRun:
         _seed_rom(uow, 1, app_id=1001, platform_slug="n64", name="A")
         _seed_rom(uow, 2, app_id=1002, platform_slug="snes", name="B")
 
-        await library.sync._reporter.finalize_per_unit_run(
+        await library.run_finalizer.finalize_per_unit_run(
             pending_collection_memberships={
                 ("standard", "7"): CollectionMembership(name="Faves", rom_ids=[1], kind="standard"),
                 ("standard", "8"): CollectionMembership(name="Faves", rom_ids=[2], kind="standard"),
             },
             pending_platform_rom_ids={1, 2},
             platform_names={"n64": "Nintendo 64", "snes": "Super Nintendo"},
-            processed_platform_slugs={"n64", "snes"},
+            processed_platform_folders={"n64", "snes"},
         )
 
         payload = next(c for c in emit.call_args_list if c[0][0] == "sync_collections")[0][1]
@@ -2026,14 +2116,14 @@ class TestFinalizePerUnitRun:
         _seed_rom(uow, 1, app_id=1001, platform_slug="n64", name="A")
         _seed_rom(uow, 2, app_id=1002, platform_slug="snes", name="B")
 
-        await library.sync._reporter.finalize_per_unit_run(
+        await library.run_finalizer.finalize_per_unit_run(
             pending_collection_memberships={
                 ("standard", "7"): CollectionMembership(name="Kids", rom_ids=[1], kind="standard"),
                 ("smart", "9"): CollectionMembership(name="Kids", rom_ids=[2], kind="smart"),
             },
             pending_platform_rom_ids={1, 2},
             platform_names={"n64": "Nintendo 64", "snes": "Super Nintendo"},
-            processed_platform_slugs={"n64", "snes"},
+            processed_platform_folders={"n64", "snes"},
         )
 
         payload = next(c for c in emit.call_args_list if c[0][0] == "sync_collections")[0][1]
@@ -2054,14 +2144,14 @@ class TestFinalizePerUnitRun:
         _seed_rom(uow, 1, app_id=1001, platform_slug="n64", name="A")
         _seed_rom(uow, 2, app_id=1002, platform_slug="snes", name="B")
 
-        await library.sync._reporter.finalize_per_unit_run(
+        await library.run_finalizer.finalize_per_unit_run(
             pending_collection_memberships={
                 ("standard", "7"): CollectionMembership(name="Foo (Smart)", rom_ids=[1], kind="standard"),
                 ("smart", "9"): CollectionMembership(name="Foo", rom_ids=[2], kind="smart"),
             },
             pending_platform_rom_ids={1, 2},
             platform_names={"n64": "Nintendo 64", "snes": "Super Nintendo"},
-            processed_platform_slugs={"n64", "snes"},
+            processed_platform_folders={"n64", "snes"},
         )
 
         payload = next(c for c in emit.call_args_list if c[0][0] == "sync_collections")[0][1]
@@ -2080,7 +2170,7 @@ class TestFinalizePerUnitRun:
         _seed_rom(uow, 1, app_id=1001, platform_slug="n64", name="A")
         _seed_rom(uow, 2, app_id=1002, platform_slug="snes", name="B")
 
-        await library.sync._reporter.finalize_per_unit_run(
+        await library.run_finalizer.finalize_per_unit_run(
             pending_collection_memberships={
                 ("standard", "7"): CollectionMembership(name="shared-name", rom_ids=[1], kind="standard"),
                 ("virtual", "vc-9"): CollectionMembership(
@@ -2089,7 +2179,7 @@ class TestFinalizePerUnitRun:
             },
             pending_platform_rom_ids={1, 2},
             platform_names={"n64": "Nintendo 64", "snes": "Super Nintendo"},
-            processed_platform_slugs={"n64", "snes"},
+            processed_platform_folders={"n64", "snes"},
         )
 
         payload = next(c for c in emit.call_args_list if c[0][0] == "sync_collections")[0][1]
@@ -2100,9 +2190,10 @@ class TestFinalizePerUnitRun:
         """Two names differing ONLY by case union into ONE key under merge (#1569).
 
         The data-loss guard: Steam collapses "7 up" and "7 Up" onto one
-        case-insensitive collection, so the reporter must emit a single key with
+        case-insensitive collection, so the run finalizer must emit a single key with
         BOTH member sets — otherwise the second Steam create overwrites the first
-        and its games are lost. First-seen casing wins for display.
+        and its games are lost. The sorted-first spelling names it, as the
+        preview lists it (#2776 D4).
         """
 
         library.settings["collection_naming_mode"] = "merge"
@@ -2111,7 +2202,7 @@ class TestFinalizePerUnitRun:
         for rid, aid in [(1, 1001), (2, 1002), (3, 1003), (4, 1004), (5, 1005), (6, 1006), (7, 1007)]:
             _seed_rom(uow, rid, app_id=aid, platform_slug="n64", name=f"g{rid}")
 
-        await library.sync._reporter.finalize_per_unit_run(
+        await library.run_finalizer.finalize_per_unit_run(
             pending_collection_memberships={
                 ("standard", "7"): CollectionMembership(name="7 up", rom_ids=[1, 2], kind="standard"),
                 ("virtual", "vc-1"): CollectionMembership(
@@ -2120,12 +2211,12 @@ class TestFinalizePerUnitRun:
             },
             pending_platform_rom_ids=set(range(1, 8)),
             platform_names={"n64": "Nintendo 64"},
-            processed_platform_slugs={"n64"},
+            processed_platform_folders={"n64"},
         )
 
         payload = next(c for c in emit.call_args_list if c[0][0] == "sync_collections")[0][1]
-        # ONE key (first-seen casing "7 up"), 2 + 5 = 7 apps unioned, neither set dropped.
-        assert payload["romm_collection_app_ids"] == {"7 up": [1001, 1002, 1003, 1004, 1005, 1006, 1007]}
+        # ONE key (sorted-first spelling "7 Up"), 2 + 5 = 7 apps unioned, neither set dropped.
+        assert payload["romm_collection_app_ids"] == {"7 Up": [1001, 1002, 1003, 1004, 1005, 1006, 1007]}
 
     @pytest.mark.asyncio
     async def test_merge_unions_names_joined_only_through_upper_case(self, library, emit):
@@ -2136,18 +2227,18 @@ class TestFinalizePerUnitRun:
         _seed_rom(uow, 1, app_id=1001, platform_slug="n64", name="A")
         _seed_rom(uow, 2, app_id=1002, platform_slug="n64", name="B")
 
-        await library.sync._reporter.finalize_per_unit_run(
+        await library.run_finalizer.finalize_per_unit_run(
             pending_collection_memberships={
                 ("standard", "7"): CollectionMembership(name="\u0131x", rom_ids=[1], kind="standard"),
                 ("standard", "8"): CollectionMembership(name="Ix", rom_ids=[2], kind="standard"),
             },
             pending_platform_rom_ids={1, 2},
             platform_names={"n64": "Nintendo 64"},
-            processed_platform_slugs={"n64"},
+            processed_platform_folders={"n64"},
         )
 
         payload = next(c for c in emit.call_args_list if c[0][0] == "sync_collections")[0][1]
-        assert payload["romm_collection_app_ids"] == {"\u0131x": [1001, 1002]}
+        assert payload["romm_collection_app_ids"] == {"Ix": [1001, 1002]}
 
     @pytest.mark.asyncio
     async def test_by_label_merges_same_type_case_variants(self, library, emit):
@@ -2158,19 +2249,19 @@ class TestFinalizePerUnitRun:
         _seed_rom(uow, 1, app_id=1001, platform_slug="n64", name="A")
         _seed_rom(uow, 2, app_id=1002, platform_slug="snes", name="B")
 
-        await library.sync._reporter.finalize_per_unit_run(
+        await library.run_finalizer.finalize_per_unit_run(
             pending_collection_memberships={
                 ("standard", "7"): CollectionMembership(name="abc", rom_ids=[1], kind="standard"),
                 ("standard", "8"): CollectionMembership(name="ABC", rom_ids=[2], kind="standard"),
             },
             pending_platform_rom_ids={1, 2},
             platform_names={"n64": "Nintendo 64", "snes": "Super Nintendo"},
-            processed_platform_slugs={"n64", "snes"},
+            processed_platform_folders={"n64", "snes"},
         )
 
         payload = next(c for c in emit.call_args_list if c[0][0] == "sync_collections")[0][1]
-        # One key ("abc", first-seen casing), both apps unioned.
-        assert payload["romm_collection_app_ids"] == {"abc": [1001, 1002]}
+        # One key ("ABC", the sorted-first spelling), both apps unioned.
+        assert payload["romm_collection_app_ids"] == {"ABC": [1001, 1002]}
 
     @pytest.mark.asyncio
     async def test_by_label_keeps_different_type_case_variants_separate(self, library, emit):
@@ -2181,7 +2272,7 @@ class TestFinalizePerUnitRun:
         _seed_rom(uow, 1, app_id=1001, platform_slug="n64", name="A")
         _seed_rom(uow, 2, app_id=1002, platform_slug="snes", name="B")
 
-        await library.sync._reporter.finalize_per_unit_run(
+        await library.run_finalizer.finalize_per_unit_run(
             pending_collection_memberships={
                 ("standard", "7"): CollectionMembership(name="abc", rom_ids=[1], kind="standard"),
                 ("virtual", "vc-9"): CollectionMembership(
@@ -2190,7 +2281,7 @@ class TestFinalizePerUnitRun:
             },
             pending_platform_rom_ids={1, 2},
             platform_names={"n64": "Nintendo 64", "snes": "Super Nintendo"},
-            processed_platform_slugs={"n64", "snes"},
+            processed_platform_folders={"n64", "snes"},
         )
 
         payload = next(c for c in emit.call_args_list if c[0][0] == "sync_collections")[0][1]
@@ -2208,11 +2299,11 @@ class TestFinalizePerUnitRun:
         _seed_rom(uow, 1, app_id=1001, platform_slug="a", name="A")
         _seed_rom(uow, 2, app_id=1002, platform_slug="b", name="B")
 
-        await library.sync._reporter.finalize_per_unit_run(
+        await library.run_finalizer.finalize_per_unit_run(
             pending_collection_memberships={},
             pending_platform_rom_ids={1, 2},
             platform_names={"a": "Retro", "b": "retro"},
-            processed_platform_slugs={"a", "b"},
+            processed_platform_folders={"a", "b"},
         )
 
         payload = next(c for c in emit.call_args_list if c[0][0] == "sync_collections")[0][1]
@@ -2224,6 +2315,24 @@ class TestFinalizePerUnitRun:
         assert set(app_ids) == {1001, 1002}
 
     @pytest.mark.asyncio
+    async def test_a_merged_platform_collection_is_named_by_its_sorted_first_spelling(self, library, emit):
+        """The first bound row is on "retro", the second on "Retro": the bucket is "Retro" (#2776 D8)."""
+
+        uow = library.uow
+        _seed_rom(uow, 1, app_id=1001, platform_slug="a", name="A")
+        _seed_rom(uow, 2, app_id=1002, platform_slug="b", name="B")
+
+        await library.run_finalizer.finalize_per_unit_run(
+            pending_collection_memberships={},
+            pending_platform_rom_ids={1, 2},
+            platform_names={"a": "retro", "b": "Retro"},
+            processed_platform_folders={"a", "b"},
+        )
+
+        payload = next(c for c in emit.call_args_list if c[0][0] == "sync_collections")[0][1]
+        assert payload["platform_app_ids"] == {"Retro": [1001, 1002]}
+
+    @pytest.mark.asyncio
     async def test_platform_names_union_when_joined_only_through_upper_case(self, library, emit):
         """Platform names fold by the rule collection keys do: a dotless i and ``I`` are one bucket."""
 
@@ -2231,11 +2340,11 @@ class TestFinalizePerUnitRun:
         _seed_rom(uow, 1, app_id=1001, platform_slug="a", name="A")
         _seed_rom(uow, 2, app_id=1002, platform_slug="b", name="B")
 
-        await library.sync._reporter.finalize_per_unit_run(
+        await library.run_finalizer.finalize_per_unit_run(
             pending_collection_memberships={},
             pending_platform_rom_ids={1, 2},
             platform_names={"a": "\u0131x", "b": "Ix"},
-            processed_platform_slugs={"a", "b"},
+            processed_platform_folders={"a", "b"},
         )
 
         payload = next(c for c in emit.call_args_list if c[0][0] == "sync_collections")[0][1]
@@ -2244,7 +2353,7 @@ class TestFinalizePerUnitRun:
 
     @pytest.mark.asyncio
     async def test_emit_sync_complete_terminal(self, library, emit):
-        await library.sync._reporter.emit_sync_complete(
+        await library.run_finalizer.emit_sync_complete(
             platform_app_ids={},
             romm_collection_app_ids={},
             total_games=0,
@@ -2263,7 +2372,7 @@ class TestFinalizePerUnitRun:
 
     @pytest.mark.asyncio
     async def test_emit_sync_complete_carries_restart_recommended_on_clean_run(self, library, emit):
-        await library.sync._reporter.emit_sync_complete(
+        await library.run_finalizer.emit_sync_complete(
             platform_app_ids={},
             romm_collection_app_ids={},
             total_games=0,
@@ -2282,7 +2391,7 @@ class TestFinalizePerUnitRun:
 
         library.sync._box.run_interrupted = False
 
-        await library.sync._reporter.emit_sync_complete(
+        await library.run_finalizer.emit_sync_complete(
             platform_app_ids={},
             romm_collection_app_ids={},
             total_games=3,
@@ -2293,7 +2402,7 @@ class TestFinalizePerUnitRun:
 
         complete = [c[0][1] for c in emit.call_args_list if c[0][0] == "sync_complete"]
         assert "interrupted" not in complete[-1]
-        progress = library.sync._sync_progress
+        progress = library.sync._box.sync_progress
         assert progress["stage"] == "cancelled"
         assert progress["message"].startswith("Sync cancelled: ")
 
@@ -2308,7 +2417,7 @@ class TestFinalizePerUnitRun:
         library.sync._box.run_interrupted = True
         library.sync._box.run_total_items = 10
 
-        await library.sync._reporter.emit_sync_complete(
+        await library.run_finalizer.emit_sync_complete(
             platform_app_ids={},
             romm_collection_app_ids={},
             total_games=3,
@@ -2319,7 +2428,7 @@ class TestFinalizePerUnitRun:
 
         complete = [c[0][1] for c in emit.call_args_list if c[0][0] == "sync_complete"]
         assert complete[-1]["interrupted"] is True
-        progress = library.sync._sync_progress
+        progress = library.sync._box.sync_progress
         assert progress["stage"] == "cancelled"
         assert progress["message"] == "Sync interrupted: 3 of 10 games processed"
         assert progress["total"] == 10
@@ -2329,7 +2438,7 @@ class TestFinalizePerUnitRun:
         """A budget-pause interrupt_reason rides the payload AND becomes the terminal
         frame message verbatim (resume-friendly guidance, #1383)."""
 
-        await library.sync._reporter.emit_sync_complete(
+        await library.run_finalizer.emit_sync_complete(
             platform_app_ids={},
             romm_collection_app_ids={},
             total_games=2,
@@ -2343,7 +2452,7 @@ class TestFinalizePerUnitRun:
         # A budget pause sets run_paused + interrupt_reason, never run_interrupted —
         # the payload must not read as a heartbeat interrupt (#1384).
         assert "interrupted" not in complete[-1]
-        assert library.sync._sync_progress["message"] == "Sync paused: restart Steam, then sync again."
+        assert library.sync._box.sync_progress["message"] == "Sync paused: restart Steam, then sync again."
 
     @pytest.mark.asyncio
     async def test_emit_sync_complete_frame_total_falls_back_to_bound_count(self, library, emit):
@@ -2358,7 +2467,7 @@ class TestFinalizePerUnitRun:
         box.run_interrupted = True
         assert box.run_total_items is None
 
-        await library.sync._reporter.emit_sync_complete(
+        await library.run_finalizer.emit_sync_complete(
             platform_app_ids={},
             romm_collection_app_ids={},
             total_games=1,
@@ -2367,9 +2476,32 @@ class TestFinalizePerUnitRun:
             restart_recommended=False,
         )
 
-        progress = library.sync._sync_progress
+        progress = library.sync._box.sync_progress
         assert progress["message"] == "Sync interrupted: 1 of 2 games processed"
         assert progress["total"] == 2
+
+    @pytest.mark.asyncio
+    async def test_emit_sync_complete_counts_a_row_the_run_removes_as_gone(self, library, emit):
+        """#2653 D2: the row keeps its binding until the panel's report, and the terminal frame counts it gone."""
+
+        uow = library.uow
+        _seed_rom(uow, 1, app_id=1001, platform_slug="n64", name="Game A")
+        _seed_rom(uow, 2, app_id=1002, platform_slug="n64", name="Game B")
+        _seed_rom(uow, 3, app_id=None, platform_slug="n64", name="Game C")
+
+        await library.run_finalizer.emit_sync_complete(
+            platform_app_ids={"n64": [1001]},
+            romm_collection_app_ids={},
+            removed_rom_ids=frozenset({2, 3}),
+            total_games=1,
+            cancelled=False,
+            interrupt_reason=None,
+            restart_recommended=False,
+        )
+
+        progress = library.sync._box.sync_progress
+        assert progress["message"] == "Sync complete: 1 games from 1 platforms"
+        assert progress["total"] == 1
 
     @pytest.mark.asyncio
     async def test_emit_sync_complete_counts_only_bound_roms(self, library, emit):
@@ -2381,7 +2513,7 @@ class TestFinalizePerUnitRun:
         _seed_rom(uow, 2, app_id=None, platform_slug="n64", name="Game B")
         _seed_rom(uow, 3, app_id=1003, platform_slug="n64", name="Game C")
 
-        await library.sync._reporter.emit_sync_complete(
+        await library.run_finalizer.emit_sync_complete(
             platform_app_ids={"n64": [1001, 1003]},
             romm_collection_app_ids={},
             total_games=2,
@@ -2390,7 +2522,7 @@ class TestFinalizePerUnitRun:
             restart_recommended=False,
         )
 
-        progress = library.sync._sync_progress
+        progress = library.sync._box.sync_progress
         assert progress["message"] == "Sync complete: 2 games from 1 platforms"
         assert progress["total"] == 2
 
@@ -2399,7 +2531,7 @@ class TestFinalizePerUnitRun:
         """finalize_per_unit_run + emit_sync_complete never touch the run lifecycle (#1202).
 
         The IDLE/None reset lives in the orchestrator's single run-scoped
-        ``finally: box.finish_run(run_id)``; the reporter only unbinds/collects and
+        ``finally: box.finish_run(run_id)``; the run finalizer only settles stamps, collects and
         emits, leaving ``sync_state`` / ``current_sync_id`` untouched.
         """
 
@@ -2408,55 +2540,55 @@ class TestFinalizePerUnitRun:
         library.sync._box.sync_state = SyncState.RUNNING
         library.sync._box.current_sync_id = "sync-xyz"
 
-        await library.sync._reporter.finalize_per_unit_run(
+        await library.run_finalizer.finalize_per_unit_run(
             pending_collection_memberships={},
             pending_platform_rom_ids=set(),
             platform_names={},
-            processed_platform_slugs=set(),
+            processed_platform_folders=set(),
         )
 
-        assert library.sync._sync_state == SyncState.RUNNING
-        assert library.sync._current_sync_id == "sync-xyz"
+        assert library.sync._box.sync_state == SyncState.RUNNING
+        assert library.sync._box.current_sync_id == "sync-xyz"
 
     @pytest.mark.asyncio
-    async def test_unbinds_stale_rom_ids_keeping_rows(self, library, emit):
-        """stale_rom_ids are UNBOUND (NULL app_id) — the rows survive (ADR-0007), never deleted."""
+    async def test_stale_rom_ids_keep_their_binding_and_rows(self, library, emit):
+        """stale_rom_ids keep their binding until the panel reports the removal (#2653); the rows survive (ADR-0007)."""
 
         uow = library.uow
         _seed_rom(uow, 1, app_id=1001, platform_slug="n64", name="A")
         _seed_rom(uow, 2, app_id=1002, platform_slug="snes", name="B")
         _seed_rom(uow, 3, app_id=1003, platform_slug="gba", name="C")
 
-        await library.sync._reporter.finalize_per_unit_run(
+        await library.run_finalizer.finalize_per_unit_run(
             pending_collection_memberships={},
             pending_platform_rom_ids={1},
             platform_names={"n64": "Nintendo 64"},
-            processed_platform_slugs={"n64"},
+            processed_platform_folders={"n64"},
             stale_rom_ids=[2, 3],
         )
 
         assert uow.committed is True
         with uow:
-            # Rows survive but their shortcut binding is cleared.
-            assert uow.roms.get(2).shortcut_app_id is None
-            assert uow.roms.get(3).shortcut_app_id is None
+            # Rows survive, and so does their binding: the report clears it.
+            assert uow.roms.get(2).shortcut_app_id == 1002
+            assert uow.roms.get(3).shortcut_app_id == 1003
             assert uow.roms.get(1).shortcut_app_id == 1001
             assert {r.rom_id for r in uow.roms.iter_all()} == {1, 2, 3}
 
     @pytest.mark.asyncio
-    async def test_stale_unbind_excludes_them_from_collections(self, library, emit):
-        """Collections built from uow.roms must skip NULL-app_id (just-unbound) rows."""
+    async def test_a_stale_removal_is_left_out_of_the_collections(self, library, emit):
+        """Collections built from uow.roms must skip the rows whose shortcut the run removes."""
 
         library.settings["collection_create_platform_groups"] = True
         uow = library.uow
         _seed_rom(uow, 1, app_id=1001, platform_slug="n64", name="A")
         _seed_rom(uow, 2, app_id=1002, platform_slug="snes", name="B")
 
-        await library.sync._reporter.finalize_per_unit_run(
+        await library.run_finalizer.finalize_per_unit_run(
             pending_collection_memberships={},
             pending_platform_rom_ids={1, 2},
             platform_names={"n64": "Nintendo 64", "snes": "Super Nintendo"},
-            processed_platform_slugs={"n64", "snes"},
+            processed_platform_folders={"n64", "snes"},
             stale_rom_ids=[2],
         )
 
@@ -2465,28 +2597,68 @@ class TestFinalizePerUnitRun:
         assert set(payload["platform_app_ids"].keys()) == {"Nintendo 64"}
 
     @pytest.mark.asyncio
-    async def test_stale_unbind_skips_missing_and_already_unbound(self, library, emit):
-        """A stale_rom_id with no row (missing) or already-unbound row is skipped
-        without error; the genuinely-bound stale rows still unbind."""
+    async def test_a_converged_member_files_under_the_shortcut_its_game_keeps(self, library, emit):
+        """#2653: 1 is removed but still bound, and its rom_id is the group's smallest; the group files as 2's."""
+        uow = library.uow
+        _seed_rom(uow, 1, app_id=1001, platform_slug="n64", name="Golf (Europe)", group_key="igdb:3:n64")
+        _seed_rom(uow, 2, app_id=1002, platform_slug="n64", name="Golf (USA)", group_key="igdb:3:n64")
+
+        await library.run_finalizer.finalize_per_unit_run(
+            pending_collection_memberships={
+                ("standard", "7"): CollectionMembership(name="Faves", rom_ids=[1], kind="standard")
+            },
+            pending_platform_rom_ids={1, 2},
+            platform_names={"n64": "Nintendo 64"},
+            processed_platform_folders={"n64"},
+            stale_rom_ids=[1],
+        )
+
+        (payload,) = [c[0][1] for c in emit.call_args_list if c[0][0] == "sync_collections"]
+        assert payload["platform_app_ids"] == {"Nintendo 64": [1002]}
+        assert payload["romm_collection_app_ids"] == {"Faves": [1002]}
+
+    @pytest.mark.asyncio
+    async def test_a_platform_whose_last_bound_row_the_run_removes_drops_out_of_the_name_cache(self, library, emit):
+        uow = library.uow
+        _seed_rom(uow, 1, app_id=1001, platform_slug="n64", name="A")
+        _seed_rom(uow, 2, app_id=1002, platform_slug="snes", name="B")
+        _seed_platform_names(uow, {"n64": "Nintendo 64", "snes": "Super Nintendo"})
+
+        await library.run_finalizer.finalize_per_unit_run(
+            pending_collection_memberships={},
+            pending_platform_rom_ids={1},
+            platform_names={"n64": "Nintendo 64"},
+            processed_platform_folders={"n64"},
+            stale_rom_ids=[2],
+        )
+
+        with uow:
+            assert json.loads(uow.kv_config.get("platform_names")) == {"n64": "Nintendo 64"}
+
+    @pytest.mark.asyncio
+    async def test_a_stale_removal_skips_a_missing_row_and_keeps_an_unbound_one_unbound(self, library, emit):
+        """A stale_rom_id with no row (missing) is skipped without error, an
+        already-unbound row stays unbound, and the genuinely-bound stale rows keep
+        their binding until the report."""
 
         uow = library.uow
         _seed_rom(uow, 1, app_id=1001, platform_slug="n64", name="Kept")
         _seed_rom(uow, 2, app_id=1002, platform_slug="snes", name="Stale bound")
         _seed_rom(uow, 5, app_id=None, platform_slug="gba", name="Already unbound")
 
-        await library.sync._reporter.finalize_per_unit_run(
+        await library.run_finalizer.finalize_per_unit_run(
             pending_collection_memberships={},
             pending_platform_rom_ids={1},
             platform_names={"n64": "Nintendo 64"},
-            processed_platform_slugs={"n64"},
+            processed_platform_folders={"n64"},
             stale_rom_ids=[2, 5, 99],  # 2 bound, 5 already unbound, 99 missing
         )
 
         assert uow.committed is True
         with uow:
-            # rom 2 was genuinely stale → unbound; rom 5 stays unbound (skipped,
-            # no error); rom 99 has no row (skipped); rom 1 stays bound.
-            assert uow.roms.get(2).shortcut_app_id is None
+            # rom 2 was genuinely stale → still bound until the report; rom 5 stays
+            # unbound; rom 99 has no row (skipped, no error); rom 1 stays bound.
+            assert uow.roms.get(2).shortcut_app_id == 1002
             assert uow.roms.get(5).shortcut_app_id is None
             assert uow.roms.get(1).shortcut_app_id == 1001
             assert uow.roms.get(99) is None
@@ -2500,11 +2672,11 @@ class TestFinalizePerUnitRun:
         _seed_rom(uow, 1, app_id=1001, platform_slug="n64", name="A")
         _seed_rom(uow, 2, app_id=1002, platform_slug="snes", name="B")
 
-        await library.sync._reporter.finalize_per_unit_run(
+        await library.run_finalizer.finalize_per_unit_run(
             pending_collection_memberships={},
             pending_platform_rom_ids={1, 2},
             platform_names={},
-            processed_platform_slugs=set(),
+            processed_platform_folders=set(),
         )
 
         with uow:
@@ -2512,23 +2684,23 @@ class TestFinalizePerUnitRun:
             assert uow.roms.get(2).shortcut_app_id == 1002
 
     @pytest.mark.asyncio
-    async def test_stale_unbind_revokes_the_skip_of_a_platform_the_run_did_not_process(self, library, emit):
+    async def test_a_stale_removal_revokes_the_skip_of_a_platform_the_run_did_not_process(self, library, emit):
         uow = library.uow
         _seed_rom(uow, 1, app_id=1001, platform_slug="n64", name="A")
         _seed_rom(uow, 2, app_id=1002, platform_slug="snes", name="B")
         _stamp_fetch(uow, "n64", rom_count=1, fetch_id="run-1", seen=[1])
         _stamp_fetch(uow, "snes", rom_count=1, fetch_id="run-0", seen=[2])
 
-        await library.sync._reporter.finalize_per_unit_run(
+        await library.run_finalizer.finalize_per_unit_run(
             pending_collection_memberships={},
             pending_platform_rom_ids={1},
             platform_names={"n64": "Nintendo 64"},
-            processed_platform_slugs={"n64"},
+            processed_platform_folders={"n64"},
             stale_rom_ids=[2],
         )
 
         with uow:
-            assert uow.roms.get(2).shortcut_app_id is None
+            assert uow.roms.get(2).shortcut_app_id == 1002
             snes = uow.platform_sync_state.get("snes")
             n64 = uow.platform_sync_state.get("n64")
         assert snes is not None
@@ -2537,29 +2709,31 @@ class TestFinalizePerUnitRun:
         assert n64.skip_revoked is False
 
     @pytest.mark.asyncio
-    async def test_stale_unbind_leaves_the_skip_of_a_platform_the_run_processed(self, library, emit):
+    async def test_a_stale_removal_leaves_the_skip_of_a_platform_the_run_processed(self, library, emit):
         """A row RomM dropped goes stale on a platform the run fetched and stamped."""
         uow = library.uow
         _seed_rom(uow, 1, app_id=1001, platform_slug="n64", name="A")
         _seed_rom(uow, 2, app_id=1002, platform_slug="n64", name="Dropped")
         _stamp_fetch(uow, "n64", rom_count=1, fetch_id="run-1", seen=[1])
 
-        await library.sync._reporter.finalize_per_unit_run(
+        await library.run_finalizer.finalize_per_unit_run(
             pending_collection_memberships={},
             pending_platform_rom_ids={1},
             platform_names={"n64": "Nintendo 64"},
-            processed_platform_slugs={"n64"},
+            processed_platform_folders={"n64"},
             stale_rom_ids=[2],
         )
 
         with uow:
-            assert uow.roms.get(2).shortcut_app_id is None
+            assert uow.roms.get(2).shortcut_app_id == 1002
             stamp = uow.platform_sync_state.get("n64")
         assert stamp is not None
         assert (stamp.fetch_id, stamp.skip_revoked) == ("run-1", False)
 
     @pytest.mark.asyncio
-    async def test_a_platform_the_run_did_not_process_keeps_its_skip_when_nothing_on_it_is_unbound(self, library, emit):
+    async def test_an_unprocessed_platform_loses_its_skip_even_for_a_removed_row_a_report_unbound_first(
+        self, library, emit
+    ):
         uow = library.uow
         _seed_rom(uow, 1, app_id=1001, platform_slug="n64", name="A")
         _seed_rom(uow, 5, app_id=None, platform_slug="snes", name="Already unbound")
@@ -2568,11 +2742,11 @@ class TestFinalizePerUnitRun:
         _stamp_fetch(uow, "snes", rom_count=1, fetch_id="run-0", seen=[5])
         _stamp_fetch(uow, "gba", rom_count=1, fetch_id="run-0", seen=[6])
 
-        await library.sync._reporter.finalize_per_unit_run(
+        await library.run_finalizer.finalize_per_unit_run(
             pending_collection_memberships={},
             pending_platform_rom_ids={1},
             platform_names={"n64": "Nintendo 64"},
-            processed_platform_slugs={"n64"},
+            processed_platform_folders={"n64"},
             stale_rom_ids=[5],
         )
 
@@ -2581,7 +2755,7 @@ class TestFinalizePerUnitRun:
             gba = uow.platform_sync_state.get("gba")
             assert uow.roms.get(6).shortcut_app_id == 1006
         assert snes is not None
-        assert snes.skip_revoked is False
+        assert snes.skip_revoked is True
         assert gba is not None
         assert gba.skip_revoked is False
 
@@ -2594,11 +2768,11 @@ class TestFinalizePerUnitRun:
         _stamp_fetch(uow, "n64", rom_count=1, fetch_id="run-1", seen=[1])
         _stamp_fetch(uow, "snes", rom_count=1, fetch_id="run-0", seen=[2])
 
-        await library.sync._reporter.finalize_per_unit_run(
+        await library.run_finalizer.finalize_per_unit_run(
             pending_collection_memberships={},
             pending_platform_rom_ids={1},
             platform_names={"n64": "Nintendo 64", "snes": "Super Nintendo"},
-            processed_platform_slugs={"n64"},
+            processed_platform_folders={"n64"},
             stale_rom_ids=[2],
         )
 
@@ -2609,26 +2783,26 @@ class TestFinalizePerUnitRun:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("kind", ["standard", "smart"])
-    async def test_stale_unbind_deletes_the_stamp_of_a_collection_holding_an_unbound_game(self, library, emit, kind):
+    async def test_a_stale_removal_deletes_the_stamp_of_a_collection_holding_its_game(self, library, emit, kind):
         uow = library.uow
         _seed_rom(uow, 1, app_id=1001, platform_slug="n64", name="A")
         _seed_rom(uow, 2, app_id=1002, platform_slug="snes", name="B")
         _stamp_collection(uow, "7", kind, member_rom_ids=(2, 3))
 
-        await library.sync._reporter.finalize_per_unit_run(
+        await library.run_finalizer.finalize_per_unit_run(
             pending_collection_memberships={},
             pending_platform_rom_ids={1},
             platform_names={"n64": "Nintendo 64"},
-            processed_platform_slugs={"n64"},
+            processed_platform_folders={"n64"},
             stale_rom_ids=[2],
         )
 
         with uow:
-            assert uow.roms.get(2).shortcut_app_id is None
+            assert uow.roms.get(2).shortcut_app_id == 1002
             assert uow.collection_sync_state.get("7", kind) is None
 
     @pytest.mark.asyncio
-    async def test_a_collection_holding_no_game_the_stale_removal_unbinds_keeps_its_stamp(self, library, emit):
+    async def test_a_collection_loses_its_stamp_even_for_a_removed_row_a_report_unbound_first(self, library, emit):
         uow = library.uow
         _seed_rom(uow, 1, app_id=1001, platform_slug="n64", name="A")
         _seed_rom(uow, 2, app_id=1002, platform_slug="snes", name="B")
@@ -2636,22 +2810,22 @@ class TestFinalizePerUnitRun:
         _stamp_collection(uow, "7", "standard", member_rom_ids=(1,))
         _stamp_collection(uow, "8", "smart", member_rom_ids=(5,))
 
-        await library.sync._reporter.finalize_per_unit_run(
+        await library.run_finalizer.finalize_per_unit_run(
             pending_collection_memberships={},
             pending_platform_rom_ids={1},
             platform_names={"n64": "Nintendo 64"},
-            processed_platform_slugs={"n64"},
+            processed_platform_folders={"n64"},
             stale_rom_ids=[2, 5],
         )
 
         with uow:
-            assert uow.roms.get(2).shortcut_app_id is None
+            assert uow.roms.get(2).shortcut_app_id == 1002
             assert uow.collection_sync_state.get("7", "standard") is not None
-            assert uow.collection_sync_state.get("8", "smart") is not None
+            assert uow.collection_sync_state.get("8", "smart") is None
 
     @pytest.mark.asyncio
     async def test_get_sync_stats_reflects_unbound_count(self, library, emit):
-        """After a normal finalize unbinds stale rows, get_sync_stats counts only bound ones."""
+        """get_sync_stats counts a removed row until the panel's report unbinds it (#2653 D2)."""
 
         from domain.sync_run import SyncRun
 
@@ -2664,15 +2838,20 @@ class TestFinalizePerUnitRun:
         with uow:
             uow.sync_runs.save(run)
 
-        await library.sync._reporter.finalize_per_unit_run(
+        await library.run_finalizer.finalize_per_unit_run(
             pending_collection_memberships={},
             pending_platform_rom_ids={1},
             platform_names={"n64": "Nintendo 64"},
-            processed_platform_slugs={"n64"},
+            processed_platform_folders={"n64"},
             stale_rom_ids=[2, 3],
         )
 
+        pending = library.sync.get_sync_stats()
+        await library.shortcut_removal.report_sync_removals(
+            [{"rom_id": 2, "app_id": 1002}, {"rom_id": 3, "app_id": 1003}], []
+        )
         stats = library.sync.get_sync_stats()
+        assert (pending["roms"], pending["total_shortcuts"]) == (3, 3)
         assert stats["roms"] == 1
         assert stats["total_shortcuts"] == 1
 
@@ -2741,7 +2920,7 @@ class TestGetSyncRuns:
 
     @pytest.mark.asyncio
     async def test_newest_first_and_capped_at_the_history_limit(self, library):
-        from services.library.reporter import SYNC_RUN_HISTORY_LIMIT
+        from services.library.views import SYNC_RUN_HISTORY_LIMIT
 
         for minute in range(SYNC_RUN_HISTORY_LIMIT + 3):
             self._save(library.uow, self._start(f"run-{minute:02d}", f"2026-01-01T09:{minute:02d}:00"))

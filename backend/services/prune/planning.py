@@ -1,17 +1,17 @@
 """Decide what one group's cleanup would do, before anything can be changed.
 
-Reads the group as it stands right now — local rows, active downloads, fresh
-liveness, unsynced saves — and either refuses it with a terminal result or
-freezes the decision as a :class:`GroupPlan`. Every later phase re-proves what it
-is about to touch, so nothing decided here is trusted as still true; the plan
-carries only the choices that cannot be re-derived, which is what keeps the
-phases separable.
+Reads the group as it stands right now — local rows, active downloads, whether
+its game is running, fresh liveness, unsynced saves — and either refuses it with
+a terminal result or freezes the decision as a :class:`GroupPlan`. Every later
+phase re-proves what it is about to touch, so nothing decided here is trusted as
+still true; the plan carries only the choices that cannot be re-derived, which
+is what keeps the phases separable.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from domain.prune import selected_prune_ids
 from domain.save_stranding import STRANDING_NONE, STRANDING_UNCHECKED
@@ -22,7 +22,7 @@ if TYPE_CHECKING:
     import logging
 
     from domain.rom import Rom
-    from services.protocols import ActiveDownloadRomIdsFn, SaveDriftProbeFn
+    from services.protocols import ActiveDownloadRomIdsFn, RunningRomIdsFn, SaveDriftProbeFn
     from services.prune._models import PruneOptions
     from services.prune.liveness import LivenessProber
     from services.prune.registry import PruneRegistry
@@ -86,6 +86,41 @@ class GroupPlannerConfig:
     liveness: LivenessProber
     active_downloads: ActiveDownloadRomIdsFn
     drift_probe: SaveDriftProbeFn
+    running_rom_ids: RunningRomIdsFn
+
+
+# The result names the group's game beside its message (``results.group_result``).
+GAME_RUNNING_MESSAGE = "This game is running, so it was left as it is. Quit it and scan again to remove it."
+RUNNING_UNKNOWN_MESSAGE = (
+    "Tender could not read which games Steam is running, so this game was left as it is. Scan again to remove it."
+)
+
+
+class RunningRefusal(NamedTuple):
+    """Why a group whose game may be running is left as it is: the result's reason and message."""
+
+    reason: str
+    message: str
+
+
+def running_refusal(rom_id: int, running: frozenset[int] | None) -> RunningRefusal | None:
+    """What leaves the group whose shortcut is *rom_id*'s as it is, or ``None`` to go on.
+
+    A group is left where Steam lists its game as running, and where no
+    reading of Steam's running apps could be taken (*running* ``None``), since
+    its game may be running then (#2776 D5, D7).
+    """
+    if running is None:
+        return RunningRefusal("running_apps_unknown", RUNNING_UNKNOWN_MESSAGE)
+    if rom_id in running:
+        return RunningRefusal("game_running", GAME_RUNNING_MESSAGE)
+    return None
+
+
+_MULTIPLE_SHORTCUTS_MESSAGE = (
+    "This game has more than one shortcut in Steam, so it was left as it is. "
+    "Delete either of them in Steam, run a sync, then scan again."
+)
 
 
 def _unproven_refusal(reasons: set[str], unproven_count: int) -> tuple[str, str]:
@@ -132,6 +167,7 @@ class GroupPlanner:
         self._liveness = config.liveness
         self._active_downloads = config.active_downloads
         self._drift_probe = config.drift_probe
+        self._running_rom_ids = config.running_rom_ids
 
     async def plan(
         self,
@@ -155,6 +191,10 @@ class GroupPlanner:
         bound_row, unstable = self._admit_group(rows, group_ids)
         if unstable is not None:
             return unstable
+        refusal = None if bound_row is None else running_refusal(bound_row.rom_id, await self._running_rom_ids())
+        if refusal is not None:
+            # Its shortcut, files and saves all stay; the next scan offers it again.
+            return self._results.group_result(rows, "skipped", refusal.reason, refusal.message)
 
         verdicts = await self._liveness.probe_many(group_ids)
         proof = _GroupLiveness.of(group_ids, verdicts)
@@ -219,9 +259,7 @@ class GroupPlanner:
         """Name the group's bound row, or refuse a group nothing may act on yet."""
         bound = [row for row in rows if row.shortcut_app_id is not None]
         if len(bound) > 1:
-            return None, self._results.group_result(
-                rows, "skipped", "multiple_bindings", "The group has multiple shortcuts."
-            )
+            return None, self._results.group_result(rows, "skipped", "multiple_bindings", _MULTIPLE_SHORTCUTS_MESSAGE)
         if self._active_downloads() & group_ids:
             return None, self._results.group_result(
                 rows, "skipped", "download_in_progress", "Cancel active downloads first."
@@ -285,4 +323,4 @@ class GroupPlanner:
         )
 
 
-__all__ = ["GroupPlan", "GroupPlanner", "GroupPlannerConfig"]
+__all__ = ["GroupPlan", "GroupPlanner", "GroupPlannerConfig", "RunningRefusal", "running_refusal"]

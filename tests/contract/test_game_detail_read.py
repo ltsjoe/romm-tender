@@ -13,7 +13,7 @@ import os
 
 import pytest
 
-from domain.platform_system import PLATFORM_IDS_KEY, PlatformIds, encode_platform_ids
+from domain.platform_system import PLATFORM_IDS_KEY, KeptPlatform, encode_platform_ids
 from domain.rom import Rom
 from domain.version_metadata import VersionMetadata
 
@@ -40,8 +40,9 @@ def _seed_versioned_rom(harness, **overrides):
                     tags=overrides.get("tags", ("Demo",)),
                     is_main_sibling=overrides.get("is_main_sibling", True),
                 ),
-                fs_size_bytes=overrides.get("fs_size_bytes", 3_145_728),
                 has_file_on_disk=overrides.get("has_file_on_disk", True),
+                # The sync records RomM's folder for the platform; it is the slug here.
+                platform_fs_slug=overrides.get("platform_slug", "snes"),
             )
         )
     return app_id
@@ -77,27 +78,6 @@ async def test_cached_game_detail_empty_version_metadata_is_empty_shapes(harness
     assert result["revision"] == ""
     assert result["tags"] == []
     assert result["is_main_sibling"] is False
-
-
-async def test_cached_game_detail_carries_fs_size_bytes(harness):
-    """The payload pins the server-reported ROM size as an int (#1395)."""
-    app_id = _seed_versioned_rom(harness, fs_size_bytes=3_145_728)
-
-    result = await harness.endpoints.get_cached_game_detail(app_id)
-
-    assert result["found"] is True
-    assert result["fs_size_bytes"] == 3_145_728
-
-
-async def test_cached_game_detail_null_fs_size_bytes_rides_as_none(harness):
-    """A ROM whose size is unknown (NULL) ships the key as ``None`` so the
-    frontend hides it without probing for undefined."""
-    app_id = _seed_versioned_rom(harness, fs_size_bytes=None)
-
-    result = await harness.endpoints.get_cached_game_detail(app_id)
-
-    assert result["found"] is True
-    assert result["fs_size_bytes"] is None
 
 
 @pytest.mark.parametrize("has_file", [True, False])
@@ -167,7 +147,9 @@ async def test_bios_status_unreachable_server_is_unknown(harness):
     # The platform's ids were kept by an earlier reading, so only the firmware
     # listing, which comes off the same platform list, meets the offline server.
     with harness.uow_factory() as uow:
-        uow.kv_config.set(PLATFORM_IDS_KEY, encode_platform_ids({"psvita": PlatformIds()}))
+        uow.kv_config.set(
+            PLATFORM_IDS_KEY, encode_platform_ids({"psvita": KeptPlatform(slug="psvita", fs_slug="psvita")})
+        )
     harness.romm.list_platforms_side_effect = RuntimeError("offline")
 
     result = await harness.endpoints.get_bios_status(42)

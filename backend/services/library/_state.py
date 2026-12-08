@@ -1,11 +1,10 @@
 """Shared mutable state for the library sync pipeline.
 
-Owned by :class:`LibraryService`; each sub-service receives a reference
-so they can coordinate without back-refs to the façade. The contract:
+Built by ``bootstrap/library.py`` and handed to the façade and to the
+sub-services that share a run's state, so they can coordinate without
+back-refs to the façade. The contract:
 sub-services mutate the box's coordination fields directly (it is the
-single source of truth for in-flight sync run state); the façade exposes
-property accessors over the box so external callers see a flat shape
-rather than reaching through ``service._state.x``.
+single source of truth for in-flight sync run state).
 
 The run-lifecycle pair — ``sync_state`` and ``current_sync_id`` — is the
 one exception: it is mutated **only** through the box's own verb methods
@@ -19,7 +18,7 @@ a half-reset run id (#1202). Enforced by ``scripts/check_sync_lifecycle_owner.py
 preview snapshot is written only through ``stage_preview`` /
 ``read_fresh_preview`` / ``discard_preview``, so its whole lifetime — when it
 appears, when it ages out, when it is consumed — is readable in one place
-rather than inferred from assignments scattered across the orchestrator. The
+rather than inferred from assignments scattered across the sub-services. The
 TTL lives here with it.
 """
 
@@ -29,14 +28,21 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from domain.preview_delta import PreviewDelta, preview_expires_at
+from domain.sibling_resolution import AUTO_REGION
 from domain.sync_state import SyncState
 
 if TYPE_CHECKING:
     import asyncio
     from collections.abc import Mapping
 
+    from domain.sync_diff import ConvergedBinding
     from domain.sync_run_kind import SyncRunKind
 
+
+# What a cancelled run or fetch says, and what a run is refused with while
+# another run holds the slot.
+SYNC_CANCELLED = "Sync cancelled"
+SYNC_IN_PROGRESS = "Sync already in progress"
 
 PREVIEW_MAX_AGE_SECONDS = 1800  # 30 minutes — preview snapshots stale beyond this
 
@@ -62,18 +68,16 @@ def _default_progress() -> dict[str, Any]:
 class CollectionMembership:
     """One enabled collection's full member rom_ids, tagged with its display name.
 
-    The value type of :attr:`LibrarySyncStateBox.pending_collection_memberships`,
-    whose key is a collision-free ``(collection_kind, collection_id)`` identity so
-    two collections that merely SHARE a display name never overwrite each other's
-    members in the finalize accumulator. The name rides here in the value because
-    Steam's collection namespace is by-name: the reporter groups same-named
+    The name rides here in the value rather than in the accumulator's key
+    (:func:`~services.library._unit_roms.collection_membership_key`) because
+    Steam's collection namespace is by-name: the run finalizer groups same-named
     memberships and UNIONs their resolved appIds into the one
     ``RomM: [<name>] (host)`` Steam collection (RomM permits same-named collections
     across kinds/users, so Tender merges rather than owner-filters, #1503).
 
     ``kind`` (``"standard"`` / ``"smart"`` / ``"virtual"``) and — for the virtual
     kind — ``virtual_type`` (``"franchise"`` / ``"collection"``) ride here too so
-    the reporter can build the type label under the ``by_label`` naming
+    the run finalizer can build the type label under the ``by_label`` naming
     mode (``domain.collection_label``); in the default ``merge`` mode they are
     unused and same-named collections still union by name.
     """
@@ -92,11 +96,12 @@ class AbandonedChunk:
     run/unit/chunk identity a late ``report_unit_results`` must match, plus the
     chunk's fetched RomM rows (the ``metadatum`` source the recovery commit
     upserts). The whole-unit staging the commit also reads
-    (``pending_sync`` / ``pending_all_roms`` / ``pending_cover_sources``) is
-    kept live on the box, not copied here — this chunk's identity is what the
-    late ack keys on. Held on :class:`LibrarySyncStateBox` **outside** the
-    run-lifecycle state and cleared at the next run's start, so a frontend that
-    crashes and never acks just leaves inert data until the next run (#1367).
+    (``pending_sync`` / ``pending_all_roms`` / ``pending_cover_sources`` /
+    ``pending_followed_keys``) is kept live on the box, not copied here — this
+    chunk's identity is what the late ack keys on. Held on
+    :class:`LibrarySyncStateBox` **outside** the run-lifecycle state and cleared
+    at the next run's start, so a frontend that crashes and never acks just
+    leaves inert data until the next run (#1367).
     """
 
     run_id: str | None
@@ -154,17 +159,14 @@ class LibrarySyncStateBox:
     # ``ChunkDispatcher`` and reset with it; kept across the heartbeat-timeout
     # abandon window so a late ack still stamps the confirmed values.
     pending_cover_sources: dict[int, str] = field(default_factory=dict)
+    # The new key of every stored row the active unit's listing left out that
+    # follows its group (``domain.sibling_group.compute_group_keys_with_unfetched``),
+    # which the commits write (``services.library._followed_keys.record_followed_keys``).
+    # Populated alongside ``pending_sync`` by ``ChunkDispatcher`` and reset with it.
+    pending_followed_keys: dict[int, str] = field(default_factory=dict)
     # The staged preview snapshot, between ``sync_preview`` and the apply that
     # consumes it. Written only through the preview-lifecycle verbs below.
     pending_delta: PreviewDelta | None = None
-    # Per-run collection-membership accumulator, keyed by a collision-free
-    # ``(collection_kind, collection_id)`` identity (never the display name), so
-    # two collections that share a name each keep their own members. The name
-    # travels in the :class:`CollectionMembership` value; the reporter unions
-    # same-named memberships when it builds the by-name Steam-collection map
-    # (#1503).
-    pending_collection_memberships: dict[tuple[str, str], CollectionMembership] = field(default_factory=dict)
-    pending_platform_rom_ids: set[int] | None = None
     # Per-unit pipeline coordination. ``unit_complete_event`` is set by
     # :meth:`SyncReporter.report_unit_results` when the frontend acks the
     # active chunk; ``ChunkDispatcher`` awaits it (with a heartbeat-based
@@ -230,21 +232,38 @@ class LibrarySyncStateBox:
     # reuses an old appId (CRC32 of unchanged exe+name) can't wipe the shortcut
     # the run just bound (#1036). Reset at the start of each run.
     committed_app_ids: set[int] = field(default_factory=set)
-    # Every platform slug the run's own platform listing named, on in Tender or
-    # not; ``None`` until the run has listed. The stale removal reads this rather
-    # than the kept ids under ``platform_ids``, which a game page's read can
-    # widen mid-run (``PlatformSystemService``). Reset by ``try_begin_run``.
-    run_listed_platform_slugs: frozenset[str] | None = None
-    # Every listed platform's name from that same listing, by slug
+    # The ``fs_slug`` of every platform the run's own platform listing
+    # named, on in Tender or not; ``None`` until the run has listed. The stale
+    # removal reads this rather than the kept platforms under ``platform_ids``,
+    # which a game page's read can widen mid-run (``PlatformSystemService``).
+    # Reset by ``try_begin_run``.
+    run_listed_platform_folders: frozenset[str] | None = None
+    # Every listed platform's name from that same listing, by ``fs_slug``
     # (``domain.platform_names.listed_platform_names``): what the run names a
-    # platform by — in its Steam collections, the name cache and the preview —
-    # whether its sync is on or not. Empty until the run has listed. Reset by
+    # platform by — in its Steam collections, the name cache, the preview, its
+    # platform units and every ROM a collection brings — whether its sync is on
+    # or not. Empty until the run has listed. Reset by
     # ``try_begin_run``.
     run_listed_platform_names: dict[str, str] = field(default_factory=dict)
+    # Every ROM the user hid in RomM (``domain.hidden_roms.hidden_rom_ids``), read
+    # once by the run's work queue: the run's only source of what is hidden.
+    # ``None`` until the run has read it, and when RomM's answer could not be
+    # read, which takes nothing for hidden. Reset by ``try_begin_run``.
+    run_hidden_rom_ids: frozenset[int] | None = None
     # Every bound row a skipped unit of the apply rebuilt from its stored row,
-    # by ``rom_id`` to its platform slug, for the finalize's
+    # by ``rom_id`` to its ``fs_slug``, for the finalize's
     # ``domain.sync_diff.rebuilt_rows_filed_as_kept``. Reset by ``try_begin_run``.
-    run_skip_rebuilt_rows: dict[int, str] = field(default_factory=dict)
+    run_skip_rebuilt_rows: dict[int, str | None] = field(default_factory=dict)
+    # Every bound row the apply converged (``domain.sync_diff.converge_bound_groups``)
+    # — in a platform unit, or once for the run over the collection deliveries
+    # (``services.library._convergence.converge_collection_deliveries``) — by
+    # ``rom_id``: every collection unit's collapse leaves them out, and the
+    # finalize of a run that was not stopped removes their shortcuts.
+    # Reset by ``try_begin_run``.
+    run_converged: dict[int, ConvergedBinding] = field(default_factory=dict)
+    # The preferred region every unit and collection delivery of the run ranks
+    # its sibling groups by. Set by the orchestrator at the run's start.
+    run_preferred_region: str = AUTO_REGION
     # Count of apply chunks emitted so far this run — the session-budget gate
     # skips its very first chunk (this counter still 0) so every run/resume makes
     # at least one chunk of forward progress before it can pause, never an
@@ -319,9 +338,11 @@ class LibrarySyncStateBox:
         self.sync_state = SyncState.RUNNING
         self.current_sync_id = run_id
         self.run_kind = kind
-        self.run_listed_platform_slugs = None
+        self.run_listed_platform_folders = None
         self.run_listed_platform_names = {}
+        self.run_hidden_rom_ids = None
         self.run_skip_rebuilt_rows = {}
+        self.run_converged = {}
         # Bounded stash lifetime: a heartbeat-timed-out chunk whose late ack
         # never arrived is dropped when the next run starts, so stale abandoned
         # data can never outlive one run (#1367).
@@ -399,6 +420,7 @@ class LibrarySyncStateBox:
         preview_id: str,
         created_at: float,
         answer: Mapping[str, Any],
+        preferred_region: str,
     ) -> None:
         """Hold the computed preview for the apply — and for a panel that comes back to it.
 
@@ -410,6 +432,7 @@ class LibrarySyncStateBox:
             preview_id=preview_id,
             created_at=created_at,
             answer=answer,
+            preferred_region=preferred_region,
         )
 
     def preview_deadline(self, created_at: float) -> float:
@@ -471,11 +494,11 @@ class LibrarySyncStateBox:
         and the unit/chunk id) so a late ``report_unit_results`` routes through
         the stash (:meth:`take_abandoned_chunk`) rather than the now-dead
         active-unit path. The whole-unit staging (``pending_sync`` /
-        ``pending_all_roms`` / ``pending_cover_sources``) is deliberately left
-        live so the reporter's late-ack commit can still read it; it is
-        overwritten by the next run's first chunk. Only the heartbeat-timeout
-        branch stashes; a user cancel discards the chunk via
-        :meth:`clear_active_unit`.
+        ``pending_all_roms`` / ``pending_cover_sources`` /
+        ``pending_followed_keys``) is deliberately left live so the reporter's
+        late-ack commit can still read it; it is overwritten by the next run's
+        first chunk. Only the heartbeat-timeout branch stashes; a user cancel
+        discards the chunk via :meth:`clear_active_unit`.
         """
         self.abandoned_chunk = AbandonedChunk(
             run_id=self.current_sync_id,
@@ -516,8 +539,9 @@ class LibrarySyncStateBox:
         """Tear down the active unit's in-flight dispatch state.
 
         Resets the chunk-coordination state: the emitted + all-ROM + cover-
-        fingerprint staging (``pending_sync`` / ``pending_all_roms`` /
-        ``pending_cover_sources``), the ack event (``unit_complete_event``), and
+        fingerprint + followed-key staging (``pending_sync`` /
+        ``pending_all_roms`` / ``pending_cover_sources`` /
+        ``pending_followed_keys``), the ack event (``unit_complete_event``), and
         the unit + chunk identity (``active_unit_id`` / ``active_chunk_index``).
         The single teardown for a unit that finished, was cancelled, or whose
         inter-chunk window closed. NOT called on the heartbeat-timeout branch —
@@ -529,6 +553,7 @@ class LibrarySyncStateBox:
         self.pending_sync = {}
         self.pending_all_roms = {}
         self.pending_cover_sources = {}
+        self.pending_followed_keys = {}
         self.unit_complete_event = None
         self.active_unit_id = None
         self.active_chunk_index = None

@@ -16,22 +16,32 @@ skip".
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
-from domain.collection_skip import CollectionSkip, membership_verdict, probe_verdict, recorded_updated_at
+from domain.collection_skip import (
+    CollectionSkip,
+    holds_a_game_to_converge,
+    holds_a_game_without_its_platform_folder,
+    membership_verdict,
+    probe_verdict,
+    recorded_updated_at,
+)
+from domain.platform_names import platform_tab_name
 from domain.platform_skip import skip_reference
+from domain.sync_stage import SyncStage
 from lib.romm_paging import LIST_PAGE_SIZE
 from services.library._fetch_pages import emit_fetch_page_progress, raise_if_cancelling
 
 if TYPE_CHECKING:
     import asyncio
     import logging
+    from collections.abc import Collection
 
     from domain.collection_sync_state import CollectionSyncState
     from domain.work_unit import WorkUnit
     from services.library._fetch_pages import EmitProgressFn
     from services.library._state import LibrarySyncStateBox
-    from services.protocols import RommLibraryApi, UnitOfWorkFactory
+    from services.protocols import Clock, RommLibraryApi, UnitOfWorkFactory
 
 
 @dataclass(frozen=True)
@@ -40,8 +50,9 @@ class CollectionFetcherConfig:
 
     Holds the Protocol-typed RomM adapter, the loop and logger, the UoW factory
     the stamp read and the registry reconstruction open, the shared
-    ``LibrarySyncStateBox`` (read for the cancel signal), and the progress
-    emitter the per-page ``fetching`` frames go through.
+    ``LibrarySyncStateBox`` (read for the cancel signal), the progress
+    emitter the ``fetching`` frames go through, and the Clock each unit's fetch
+    start is read from.
     """
 
     romm_api: RommLibraryApi
@@ -50,6 +61,36 @@ class CollectionFetcherConfig:
     uow_factory: UnitOfWorkFactory
     sync_state_box: LibrarySyncStateBox
     emit_progress: EmitProgressFn
+    clock: Clock
+
+
+@dataclass(frozen=True)
+class CollectionDelivery:
+    """What one collection unit of a run delivers.
+
+    ``roms``, ``member_rom_ids`` and ``skipped`` are
+    :meth:`CollectionFetcher.fetch_collection_unit`'s answer for ``unit``, until
+    :meth:`~services.library.unit_apply.UnitApplier.fetch_collection_units`
+    replaces ``roms`` with what the unit mints over: its own ROMs, joined by the
+    members later units delivered of a group no binding holds that it delivers
+    first, and without its members of such a group an earlier unit delivers.
+    ``fetch_started_at`` is the clock read before that unit's skip check, which
+    the unit's final chunk stamps as the next skip's reference.
+    """
+
+    unit: WorkUnit
+    roms: list[dict[str, Any]]
+    member_rom_ids: list[int]
+    skipped: bool
+    fetch_started_at: str
+
+
+class _WalkProgress(NamedTuple):
+    """What a walk's page frames carry: :func:`~services.library._fetch_pages.emit_fetch_page_progress`'s arguments."""
+
+    step: int
+    total_steps: int
+    units_fetched: tuple[int, int] | None
 
 
 class CollectionFetcher:
@@ -62,11 +103,26 @@ class CollectionFetcher:
         self._uow_factory = config.uow_factory
         self._sync_state = config.sync_state_box
         self._emit_progress = config.emit_progress
+        self._clock = config.clock
 
     def _read_collection_stamp(self, collection_id: str, collection_kind: str) -> CollectionSyncState | None:
         """Read one collection's completion stamp in a short read UoW."""
         with self._uow_factory() as uow:
             return uow.collection_sync_state.get(collection_id, collection_kind)
+
+    def _read_stored_rows_refusal(self, unit: WorkUnit, member_rom_ids: Collection[int]) -> str | None:
+        """Why the stored rows refuse *unit*'s skip, or ``None``, from one short read UoW.
+
+        :func:`~domain.collection_skip.holds_a_game_to_converge` first, then
+        :func:`~domain.collection_skip.holds_a_game_without_its_platform_folder`.
+        """
+        with self._uow_factory() as uow:
+            rows = list(uow.roms.iter_all())
+        if holds_a_game_to_converge(rows, member_rom_ids, platform_folders=set(unit.unwalked_platform_folders)):
+            return "a game it holds has more than one shortcut"
+        if holds_a_game_without_its_platform_folder(rows, member_rom_ids):
+            return "a game it holds has no fs_slug recorded"
+        return None
 
     def _reconstruct_collection_members(
         self, member_rom_ids: list[int], already_synced: set[int]
@@ -84,6 +140,7 @@ class CollectionFetcher:
         not a shortcut to reconstruct (an unbound sibling maps to its group's
         bound representative at finalize, ADR-0021). One short read UoW.
         """
+        names = self._sync_state.run_listed_platform_names
         with self._uow_factory() as uow:
             reconstructed: list[dict[str, Any]] = []
             for rid in member_rom_ids:
@@ -98,7 +155,8 @@ class CollectionFetcher:
                         "name": rom.name,
                         "fs_name": rom.fs_name,
                         "platform_slug": rom.platform_slug,
-                        "platform_name": rom.platform_slug,
+                        "platform_fs_slug": rom.platform_fs_slug,
+                        "platform_name": platform_tab_name(names, rom.platform_fs_slug, rom.platform_slug),
                         "igdb_id": rom.igdb_id,
                         "sgdb_id": rom.sgdb_id,
                         "ra_id": rom.ra_id,
@@ -122,7 +180,17 @@ class CollectionFetcher:
 
         A probe that raises, or answers with something the verdict cannot read,
         falls open to a fetch, mirroring the platform gate; a fresh stamp settles
-        neither.
+        neither. Nor does it settle a collection the listing would let skip that
+        holds a game still holding more than one bound shortcut
+        (``domain/collection_skip.holds_a_game_to_converge``): it is fetched so
+        the convergence reads RomM's current sibling list (#2661 D1, D3), and is
+        asked before the probe, which it makes moot.
+
+        This gate is the SOLE skip authority (ADR-0023). The plan-time
+        ``predicted_skip`` rider (``domain/skip_prediction.predict_collection_skip``)
+        replays every condition before the probe, in this order, for the
+        ``sync_plan`` estimate only, so a condition added here is added there;
+        it never feeds this decision.
         """
         kind = unit.collection_kind
         if kind is None:
@@ -143,6 +211,10 @@ class CollectionFetcher:
             self._logger.info(f"Per-unit fetch {unit.name}: {listing.reason} — fetch")
             return CollectionSkip(None, restamp_settles=listing.restamp_settles)
 
+        refusal = await self._loop.run_in_executor(None, self._read_stored_rows_refusal, unit, stamp.member_rom_ids)
+        if refusal is not None:
+            self._logger.info(f"Per-unit fetch {unit.name}: {refusal} — fetch")
+            return CollectionSkip(None)
         try:
             delta_resp: object = await self._loop.run_in_executor(
                 None,
@@ -194,8 +266,57 @@ class CollectionFetcher:
             None, self._romm_api.list_roms_by_collection, int(unit.id), limit, offset, platform_ids
         )
 
+    async def fetch_collection_units(
+        self, units: list[WorkUnit], synced_rom_ids: set[int], *, progress_step: int, progress_total_steps: int
+    ) -> list[CollectionDelivery]:
+        """Fetch every collection unit of a run, in queue order, before the run applies the first.
+
+        Each unit is fetched by :meth:`fetch_collection_unit` against the one
+        *synced_rom_ids*, so a ROM two collections list is delivered by the
+        first of them, and each takes its own skip. Each unit's fetch start is
+        the clock read before its skip check, so it is never later than its
+        walk's first page (#743 D1, #2477 D2).
+
+        Every frame carries *progress_step* — the first collection unit's — so
+        no later unit's row reads done before it applies, and counts the units
+        fetched so far as its ``current`` of ``len(units)``, so the bar never
+        steps back when the next unit's walk starts again at page 1.
+
+        Raises :class:`SyncCancelled` once the run is cancelling, between two
+        units as during a walk.
+        """
+        deliveries: list[CollectionDelivery] = []
+        for fetched, unit in enumerate(units):
+            raise_if_cancelling(self._sync_state)
+            units_fetched = (fetched, len(units))
+            await self._emit_progress(
+                SyncStage.FETCHING,
+                current=fetched,
+                total=len(units),
+                message=f"Fetching {unit.name}",
+                step=progress_step,
+                total_steps=progress_total_steps,
+                sub_stage="fetch",
+            )
+            fetch_started_at = self._clock.now().isoformat()
+            roms, member_rom_ids, skipped, _ = await self.fetch_collection_unit(
+                unit,
+                synced_rom_ids,
+                progress_step=progress_step,
+                progress_total_steps=progress_total_steps,
+                units_fetched=units_fetched,
+            )
+            deliveries.append(CollectionDelivery(unit, roms, member_rom_ids, skipped, fetch_started_at))
+        return deliveries
+
     async def fetch_collection_unit(
-        self, unit: WorkUnit, synced_rom_ids: set[int], *, progress_step: int = 0, progress_total_steps: int = 0
+        self,
+        unit: WorkUnit,
+        synced_rom_ids: set[int],
+        *,
+        progress_step: int = 0,
+        progress_total_steps: int = 0,
+        units_fetched: tuple[int, int] | None = None,
     ) -> tuple[list[dict[str, Any]], list[int], bool, bool]:
         """Fetch ROMs for a single collection unit.
 
@@ -237,9 +358,11 @@ class CollectionFetcher:
             on a skip.
 
         ``progress_step`` / ``progress_total_steps`` are the run's coarse unit
-        index / total, threaded through to the throttled per-page ``fetching``
-        frames so a large collection fetch narrates its progress like a
-        platform fetch does.
+        index / total — while every collection unit is fetched, the first
+        collection unit's index for each — threaded through to the throttled
+        per-page ``fetching`` frames so a large collection fetch narrates its
+        progress like a platform fetch does; ``units_fetched`` is
+        :func:`~services.library._fetch_pages.emit_fetch_page_progress`'s.
         """
         if unit.type != "collection":
             raise ValueError(f"fetch_collection_unit called with non-collection unit type={unit.type}")
@@ -257,10 +380,10 @@ class CollectionFetcher:
             synced_rom_ids.update(skip_member_ids)
             return reconstructed, list(skip_member_ids), True, False
 
-        progress = (progress_step, progress_total_steps)
+        progress = _WalkProgress(progress_step, progress_total_steps, units_fetched)
         if unit.collection_kind == "smart" and not unit.is_own:
             new_roms, walked_ids = await self._walk_collection(
-                unit, synced_rom_ids, platform_ids=None, expected_count=unit.rom_count, progress=progress
+                unit, synced_rom_ids, platform_ids=None, expected_count=unit.planned_count(), progress=progress
             )
             return new_roms, walked_ids, False, skip.restamp_settles
 
@@ -268,7 +391,7 @@ class CollectionFetcher:
         return new_roms, member_ids, False, skip.restamp_settles
 
     async def _fetch_collection_leftovers(
-        self, unit: WorkUnit, synced_rom_ids: set[int], *, progress: tuple[int, int]
+        self, unit: WorkUnit, synced_rom_ids: set[int], *, progress: _WalkProgress
     ) -> tuple[list[dict[str, Any]], list[int]]:
         """Fetch the listed members no unit delivered yet; answer ``(new_roms, member_ids)``.
 
@@ -317,7 +440,7 @@ class CollectionFetcher:
         *,
         platform_ids: tuple[int, ...] | None,
         expected_count: int,
-        progress: tuple[int, int],
+        progress: _WalkProgress,
     ) -> tuple[list[dict[str, Any]], list[int]]:
         """Page through the collection, narrowed to *platform_ids* when given; answer ``(new_roms, walked_ids)``.
 
@@ -327,6 +450,7 @@ class CollectionFetcher:
         """
         new_roms: list[dict[str, Any]] = []
         walked_ids: list[int] = []
+        names = self._sync_state.run_listed_platform_names
         offset = 0
         limit = LIST_PAGE_SIZE
         total_pages = (expected_count + limit - 1) // limit if expected_count else 0
@@ -339,8 +463,9 @@ class CollectionFetcher:
                 unit_name=unit.name,
                 page=page_num,
                 total_pages=total_pages,
-                progress_step=progress[0],
-                progress_total_steps=progress[1],
+                progress_step=progress.step,
+                progress_total_steps=progress.total_steps,
+                units_fetched=progress.units_fetched,
             )
             page = await self._fetch_collection_page(unit, limit, offset, platform_ids)
 
@@ -351,8 +476,8 @@ class CollectionFetcher:
                 if rid in synced_rom_ids:
                     continue
                 synced_rom_ids.add(rid)
-                rom["platform_name"] = rom.get("platform_name", rom.get("platform_display_name", "Unknown"))
-                rom["platform_slug"] = rom.get("platform_slug", rom.get("platform_fs_slug", ""))
+                rom.setdefault("platform_slug", "")
+                rom["platform_name"] = platform_tab_name(names, rom.get("platform_fs_slug"), rom["platform_slug"])
                 rom.pop("files", None)
                 new_roms.append(rom)
 

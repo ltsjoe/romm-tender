@@ -8,6 +8,7 @@ import { ADOPTION_POLL_MAX_MS, initSessionManager } from "./sessionManager";
 import { registerLaunchInterceptor } from "./launchInterceptor";
 import type { LaunchPrompts } from "./launchVerdict";
 import { applyCommittedVersionSwitch } from "./versionSwitchApplication";
+import { capturePruneLeaseAdmission, mountPruneLeaseOwner } from "./pruneLease";
 
 // The real interceptor over the real session manager and the real launch gate:
 // only the backend's answers and Steam's shortcut write are stubbed, so the ROM
@@ -28,7 +29,7 @@ vi.mock("../api/backend", () => ({
   probeReachability: vi.fn(),
   preLaunchSync: vi.fn(),
   checkLocalDrift: vi.fn(),
-  getRomRelaunchOptions: vi.fn(),
+  prepareGameStart: vi.fn(),
   getVersionList: vi.fn(),
   fetchCoverBase64: vi.fn(),
   invalidateCachedGameDetail: vi.fn(),
@@ -58,6 +59,7 @@ const prompts: LaunchPrompts = {
   askOfflineDrift: vi.fn(),
   confirmFallbackLaunch: vi.fn(),
   confirmUncheckedSource: vi.fn(),
+  askSyncWait: vi.fn(),
 };
 
 const APP_ID = 3000000001;
@@ -76,7 +78,6 @@ const installRecord = (romId: number) => ({
   system: "snes",
   platform_slug: "snes",
   installed_at: "2026-01-01T00:00:00Z",
-  launchable: true,
 });
 
 const flush = () => new Promise<void>((r) => setTimeout(r, 0));
@@ -86,20 +87,27 @@ const syncRunEnded = (stage: "done" | "cancelled" | "error") => async () => {
   emitHostEvent("sync_progress", { running: false, stage, current: 0, total: 0, message: "" });
 };
 
+/** The owner a version switch below runs under, as a picker would hand it. */
+const SWITCH_OWNER = `version-picker:${APP_ID}`;
+
 /** The ways a binding moves in the running session (D10), each as the panel learns of it. */
 const BINDING_MOVES = {
   "a library sync that completed": syncRunEnded("done"),
   "a library sync that was cancelled or paused": syncRunEnded("cancelled"),
   "a library sync that stopped with an error": syncRunEnded("error"),
   "a version switch": async () => {
-    await applyCommittedVersionSwitch({
-      success: true,
-      app_id: APP_ID,
-      rom_id: NEW_ROM,
-      target_installed: true,
-      launch_options: "new-command",
-      prune_lease_token: "",
-    });
+    mountPruneLeaseOwner(SWITCH_OWNER);
+    await applyCommittedVersionSwitch(
+      {
+        success: true,
+        app_id: APP_ID,
+        rom_id: NEW_ROM,
+        target_installed: true,
+        prune_lease_token: "",
+      },
+      undefined,
+      capturePruneLeaseAdmission(SWITCH_OWNER),
+    );
   },
 } as const;
 
@@ -121,7 +129,7 @@ async function loadMapThenMove(move: () => Promise<void>): Promise<GameActionHan
   await move();
   await flush();
 
-  registerLaunchInterceptor(prompts);
+  registerLaunchInterceptor(() => prompts);
   const calls = vi.mocked(SteamClient.Apps.RegisterForGameActionStart).mock.calls;
   return calls[calls.length - 1]?.[0] as GameActionHandler;
 }
@@ -156,16 +164,16 @@ describe.each(Object.entries(BINDING_MOVES))(
       vi.mocked(backend.fetchCoverBase64).mockResolvedValue({ base64: "" } as never);
       vi.mocked(backend.releasePruneConflictLease).mockResolvedValue({ success: true, message: "released" });
       vi.mocked(backend.renewPruneConflictLease).mockResolvedValue({ success: true, message: "renewed" });
-      // The old row is unbound after the move, so the backend has no launch
-      // command for it (`RelaunchOptionsResolver._bound_install` answers None).
-      vi.mocked(backend.getRomRelaunchOptions).mockImplementation(async (romId: number) =>
+      // The old row is unbound after the move, so the backend has no shortcut
+      // to prepare a start of it for (`GameStartService` refuses `not_found`).
+      vi.mocked(backend.prepareGameStart).mockImplementation(async (romId: number) =>
         romId === NEW_ROM
-          ? { success: true, app_id: APP_ID, launch_options: "new-command", prune_lease_token: "lease" }
-          : null,
+          ? { success: true, app_id: APP_ID, launch_options: String(APP_ID), prune_lease_token: "lease" }
+          : { success: false, reason: "not_found", message: `ROM ${romId} has no shortcut` },
       );
     });
 
-    it("re-confirms the new version's launch command, never the old one's, when both are installed", async () => {
+    it("prepares the new version's start, never the old one's, when both are installed", async () => {
       vi.mocked(backend.getInstalledRom).mockImplementation(async (romId: number) => installRecord(romId));
       const handler = await loadMapThenMove(move);
       vi.mocked(steamShortcuts.setLaunchOptionsConfirmed).mockClear();
@@ -173,8 +181,9 @@ describe.each(Object.entries(BINDING_MOVES))(
       handler(7, GAME_ID, "LaunchApp", 100);
       await flush();
 
-      expect(steamShortcuts.setLaunchOptionsConfirmed).toHaveBeenCalledWith(APP_ID, "new-command");
-      expect(backend.getRomRelaunchOptions).not.toHaveBeenCalledWith(OLD_ROM);
+      expect(steamShortcuts.setLaunchOptionsConfirmed).toHaveBeenCalledWith(APP_ID, String(APP_ID));
+      expect(backend.prepareGameStart).toHaveBeenCalledWith(NEW_ROM);
+      expect(backend.prepareGameStart).not.toHaveBeenCalledWith(OLD_ROM);
       expect(SteamClient.Apps.RunGame).toHaveBeenCalledTimes(1);
     });
 

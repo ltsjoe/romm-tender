@@ -10,17 +10,17 @@ from _factories import _make_conflict_rules
 from fakes.fake_active_core_resolver import FakeActiveCoreResolver
 from fakes.fake_core_info_provider import FakeCoreInfoProvider
 from fakes.fake_firmware_resolver import FakeFirmwareResolver
+from fakes.fake_listing_refiler import FakeListingRefiler
 from fakes.fake_path_exists_reader import FakePathExistsReader
 from fakes.fake_platform_core_reader import FakePlatformCoreReader
-from fakes.fake_platform_systems import RETRODECK_SOURCE, FakePlatformSystems
+from fakes.fake_platform_systems import FakePlatformSystems, platform_answer
 from fakes.fake_retrodeck_folders import FakeRetroDeckFolders
-from fakes.fake_settings_persister import FakeSettingsPersister
 from fakes.fake_unit_of_work import FakeUnitOfWork, FakeUnitOfWorkFactory
 from fakes.running_loop import running_loop
 from fakes.system_time import FakeClock
 
 from adapters.firmware_file import FirmwareFileAdapter
-from domain.platform_system import NO_SYSTEM, PlatformSystem
+from domain.platform_system import NO_SYSTEM, SEVERAL, PlatformKeys, SystemPair
 from domain.retrodeck_folders import GAME_DOWNLOAD, switched_off
 from domain.rom_save_sync_state import FileSyncState
 from services.achievements import AchievementsService, AchievementsServiceConfig
@@ -78,7 +78,7 @@ class GameDetailHarness:
     uow: FakeUnitOfWork
     settings: dict[str, Any]
     candidate_present: bool = False
-    candidate_probe_calls: list[tuple[str, str]] = field(default_factory=list)
+    candidate_probe_calls: list[tuple[PlatformKeys, str]] = field(default_factory=list)
 
 
 @pytest.fixture
@@ -111,6 +111,7 @@ def game_detail(clock, active_core_resolver, path_probe) -> GameDetailHarness:
             romm_api=MagicMock(),
             loop=running_loop(),
             logger=logging.getLogger("test"),
+            log_debug=lambda msg: None,
             clock=FakeClock(now=datetime(2026, 1, 1, tzinfo=UTC)),
             firmware_file_store=FirmwareFileAdapter(),
             platform_firmware_resolver=firmware_resolver,
@@ -135,13 +136,12 @@ def game_detail(clock, active_core_resolver, path_probe) -> GameDetailHarness:
             active_core=FakeActiveCoreResolver(),
             uow_factory=FakeUnitOfWorkFactory(),
             conflict_rules=_make_conflict_rules(),
-            settings={},
-            settings_persister=FakeSettingsPersister(),
+            refiling=FakeListingRefiler(),
         ),
     )
 
-    def candidate_probe(platform_slug: str, fs_name: str) -> bool:
-        harness.candidate_probe_calls.append((platform_slug, fs_name))
+    def candidate_probe(keys: PlatformKeys, fs_name: str) -> bool:
+        harness.candidate_probe_calls.append((keys, fs_name))
         return harness.candidate_present
 
     service = GameDetailService(
@@ -193,6 +193,8 @@ def _seed_rom(
         last_synced_at="2025-01-01T00:00:00",
         ra_id=ra_id,
         regions=regions,
+        # The sync records RomM's folder for the platform; it is the slug here.
+        platform_fs_slug=platform_slug or None,
     )
     with game_detail.uow:
         game_detail.uow.roms.save(rom)
@@ -225,6 +227,7 @@ def _seed_metadata(game_detail, rom_id, *, cached_at, summary="", genres=(), app
     rom = Rom(
         rom_id=rom_id,
         platform_slug=platform_slug,
+        platform_fs_slug=platform_slug,
         name=f"Game {rom_id}",
         fs_name=f"game_{rom_id}.sfc",
         shortcut_app_id=app_id if app_id is not None else 1000 + rom_id,
@@ -248,7 +251,7 @@ def _seed_metadata(game_detail, rom_id, *, cached_at, summary="", genres=(), app
 
 def _install_rom(game_detail, tmp_path, rom_id=42, system="gba", file_name="pokemon.gba"):
     """Helper: seed a ``RomInstall`` record (Rom must already exist for the FK)."""
-    from domain.rom_install import RomInstall
+    from domain.rom_install import InstallOrigin, RomInstall
 
     install_dir = tmp_path / "retrodeck" / "roms" / system
     with game_detail.uow:
@@ -260,6 +263,7 @@ def _install_rom(game_detail, tmp_path, rom_id=42, system="gba", file_name="poke
                 platform_slug=system,
                 system=system,
                 installed_at="2025-01-01T00:00:00",
+                origin=InstallOrigin.DOWNLOADED,
             )
         )
 
@@ -481,7 +485,7 @@ class TestFileMissingAt:
 
     @pytest.mark.asyncio
     async def test_a_folder_backed_download_is_named_by_its_folder(self, game_detail):
-        from domain.rom_install import RomInstall
+        from domain.rom_install import InstallOrigin, RomInstall
 
         _seed_rom(game_detail, 10, app_id=50000, platform_slug="psx")
         rom_dir = f"{_ROMS_BASE}/psx/FF7"
@@ -494,6 +498,7 @@ class TestFileMissingAt:
                     platform_slug="psx",
                     system="psx",
                     installed_at="2025-01-01T00:00:00",
+                    origin=InstallOrigin.DOWNLOADED,
                 )
             )
 
@@ -503,7 +508,7 @@ class TestFileMissingAt:
 
     @pytest.mark.asyncio
     async def test_a_folder_that_is_still_there_is_not_missing(self, game_detail, path_probe):
-        from domain.rom_install import RomInstall
+        from domain.rom_install import InstallOrigin, RomInstall
 
         _seed_rom(game_detail, 10, app_id=50000, platform_slug="psx")
         rom_dir = f"{_ROMS_BASE}/psx/FF7"
@@ -516,6 +521,7 @@ class TestFileMissingAt:
                     platform_slug="psx",
                     system="psx",
                     installed_at="2025-01-01T00:00:00",
+                    origin=InstallOrigin.DOWNLOADED,
                 )
             )
         path_probe.paths.add(rom_dir)
@@ -563,7 +569,7 @@ class TestTargetPathOccupied:
         result = await game_detail.service.get_cached_game_detail(50000)
 
         assert result["adoption_candidate_present"] is True
-        assert game_detail.candidate_probe_calls == [("snes", "game_10.sfc")]
+        assert game_detail.candidate_probe_calls == [(PlatformKeys("snes", "snes"), "game_10.sfc")]
 
     @pytest.mark.asyncio
     async def test_no_candidate_leaves_the_page_saying_download(self, game_detail):
@@ -639,8 +645,12 @@ class TestTargetPathOccupied:
         assert result["target_path_occupied"] is False
 
     @pytest.mark.asyncio
-    async def test_false_where_the_platform_has_no_system_in_retrodeck(self, game_detail, path_probe):
-        platform = PlatformSystem(NO_SYSTEM, "snes", "SNES", source=RETRODECK_SOURCE)
+    @pytest.mark.parametrize(
+        ("state", "system"), [(NO_SYSTEM, None), (SEVERAL, (SystemPair("esde", "snes"), SystemPair("esde", "sfc")))]
+    )
+    async def test_false_where_the_platform_has_no_system_in_retrodeck(self, game_detail, path_probe, state, system):
+        """Several systems are no one folder to look in either."""
+        platform = platform_answer(state, "snes", system, name="SNES")
         game_detail.service._platform_systems = FakePlatformSystems(answers={"snes": platform})
         folders = game_detail.service._retrodeck_folders
         asked_folders: list[object] = []
@@ -658,9 +668,9 @@ class TestTargetPathOccupied:
         asked: list[tuple[str | None, bool]] = []
         original = platform_systems.platform_system
 
-        def recording(platform_slug, *, source=None, reading=None, ask_romm=True):
+        def recording(keys, *, source=None, reading=None, ask_romm=True):
             asked.append((source, ask_romm))
-            return original(platform_slug, source=source, reading=reading, ask_romm=ask_romm)
+            return original(keys, source=source, reading=reading, ask_romm=ask_romm)
 
         platform_systems.platform_system = recording
         game_detail.service._platform_systems = platform_systems
@@ -682,6 +692,7 @@ class TestTargetPathOccupied:
                 Rom(
                     rom_id=10,
                     platform_slug="snes",
+                    platform_fs_slug="snes",
                     name="Game",
                     fs_name="",
                     shortcut_app_id=50000,
@@ -936,7 +947,7 @@ class TestGetBiosStatusFound:
 
         captured = {}
 
-        async def capture_check(slug, launching_emulator=None, rom_regions=(), install=None):
+        async def capture_check(slug, folder, launching_emulator=None, rom_regions=(), install=None):
             captured["slug"] = slug
             captured["launching_emulator"] = launching_emulator
             return {"needs_bios": False}
@@ -955,7 +966,7 @@ class TestGetBiosStatusFound:
         _seed_rom(game_detail, 42, app_id=50000, name="Game", platform_slug="psx", regions=("Japan", "Asia"))
         captured = {}
 
-        async def capture_check(slug, launching_emulator=None, rom_regions=(), install=None):
+        async def capture_check(slug, folder, launching_emulator=None, rom_regions=(), install=None):
             captured["rom_regions"] = rom_regions
             return {"needs_bios": False}
 
@@ -967,7 +978,7 @@ class TestGetBiosStatusFound:
     @pytest.mark.asyncio
     async def test_an_installed_game_hands_its_install_record_to_the_bios_check(self, game_detail):
         """An installed game's BIOS answer is about the system its record holds, not the platform's current one."""
-        from domain.rom_install import RomInstall
+        from domain.rom_install import InstallOrigin, RomInstall
 
         _seed_rom(game_detail, 42, app_id=50000, name="Game", platform_slug="dc")
         install = RomInstall(
@@ -977,12 +988,13 @@ class TestGetBiosStatusFound:
             platform_slug="dc",
             system="naomi",
             installed_at="2026-01-01T00:00:00+00:00",
+            origin=InstallOrigin.DOWNLOADED,
         )
         with game_detail.uow:
             game_detail.uow.rom_installs.save(install)
         captured = {}
 
-        async def capture_check(slug, launching_emulator=None, rom_regions=(), install=None):
+        async def capture_check(slug, folder, launching_emulator=None, rom_regions=(), install=None):
             captured["install"] = install
             return {"needs_bios": False}
 
@@ -1022,7 +1034,7 @@ class TestGetBiosStatusFound:
         active_core_resolver.per_rom[42] = ("gpsp_libretro", "gpSP")
         # rom 43 falls through to the default (None, None) → system default.
 
-        async def fake_check(slug, launching_emulator=None, rom_regions=(), install=None):
+        async def fake_check(slug, folder, launching_emulator=None, rom_regions=(), install=None):
             if launching_emulator is not None and launching_emulator.emulator == "gpsp_libretro.so":
                 return {
                     "needs_bios": True,
@@ -1330,3 +1342,77 @@ class TestStaleFields:
         """When ROM not found, response has no stale_fields."""
         result = await game_detail.service.get_cached_game_detail(99999)
         assert "stale_fields" not in result
+
+
+class TestTheBiosCheckIsAskedByThePlatformsFolder:
+    """The game page's BIOS check reads the store of the folder RomM keeps the game's platform in (#2223 D45)."""
+
+    @staticmethod
+    def _seed(game_detail, platform_fs_slug: str | None) -> None:
+        from domain.rom import Rom
+
+        with game_detail.uow:
+            game_detail.uow.roms.save(
+                Rom(
+                    rom_id=42,
+                    platform_slug="ngc",
+                    name="Game",
+                    fs_name="game.iso",
+                    shortcut_app_id=50000,
+                    last_synced_at="2025-01-01T00:00:00",
+                    platform_fs_slug=platform_fs_slug,
+                )
+            )
+
+    @pytest.mark.asyncio
+    async def test_the_check_is_asked_by_the_slug_and_the_platforms_folder(self, game_detail):
+        self._seed(game_detail, "gc")
+        check = AsyncMock(return_value={"needs_bios": True, "bios_level": "ok", "bios_label": "OK", "files": []})
+        game_detail.service._bios_checker.check_platform_bios = check
+
+        await game_detail.service.get_bios_status(42)
+
+        assert check.await_args is not None
+        assert check.await_args.args[:2] == ("ngc", "gc")
+
+    @pytest.mark.asyncio
+    async def test_a_rom_whose_folder_is_not_recorded_yet_answers_as_a_check_that_could_not_run(self, game_detail):
+        self._seed(game_detail, None)
+        check = AsyncMock()
+        game_detail.service._bios_checker.check_platform_bios = check
+
+        result = await game_detail.service.get_bios_status(42)
+
+        check.assert_not_awaited()
+        assert result == {
+            "bios_status": None,
+            "bios_level": None,
+            "bios_label": None,
+            "bios_status_unknown": True,
+        }
+
+
+class TestTheGamePageNamesThePlatformByItsFolder:
+    """The game page takes its platform's name from the names cache by the game's folder (#2452 D10)."""
+
+    @pytest.mark.asyncio
+    async def test_a_game_in_a_second_folder_is_named_by_that_folder(self, game_detail):
+        from domain.rom import Rom
+
+        with game_detail.uow:
+            game_detail.uow.roms.save(
+                Rom(
+                    rom_id=10,
+                    platform_slug="snes",
+                    platform_fs_slug="snes-hacks",
+                    name="Hack",
+                    fs_name="hack.sfc",
+                    shortcut_app_id=50000,
+                    last_synced_at="2025-01-01T00:00:00",
+                )
+            )
+        _seed_platform_names(game_detail, {"snes": "Super Nintendo", "snes-hacks": "Super Nintendo (snes-hacks)"})
+
+        result = await game_detail.service.get_cached_game_detail(50000)
+
+        assert result["platform_name"] == "Super Nintendo (snes-hacks)"

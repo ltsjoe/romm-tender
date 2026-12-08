@@ -6,29 +6,30 @@ stale), enabled-collection add/remove diffs, the platform-collection
 membership predicate that drives the platform-collection diff, and the platform
 name a ROM is filed under.
 
-State reads (registry, last_synced_*), setting reads, network fetches, and
-Steam interaction stay in LibraryService; this module receives the relevant
-slices as primitive parameters and returns primitives or NamedTuple results.
+It reads no state or settings, fetches nothing and touches no Steam: callers
+hand it the slices it compares.
 """
 
 from __future__ import annotations
 
+from collections import Counter
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
-from domain.collection_name import fold_collection_name
+from domain.collection_name import spelling_by_fold
+from domain.main_sibling import main_sibling_flag
 from domain.rom_file import has_file_on_romm
 from domain.sibling_resolution import AUTO_REGION, canonical_group_name, fs_name_stem, resolve_group_representative
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Iterable, Mapping
+    from collections.abc import Collection, Iterable, Mapping, Sequence
     from collections.abc import Set as AbstractSet
 
-    from domain.rom import DeliveryRoute, GoneEvidence
+    from domain.rom import DeliveryRoute, GoneEvidence, Rom
 
 # Marker key a rebind entry carries so the per-unit commit moves the DB binding
 # from the bound sibling it is keyed by (the entry's ``rom_id``, kept so the
 # frontend reuses its existing shortcut) onto the same dump under the sibling it
-# names. Absent on normal / grandfathered entries. See
+# names. Absent on new and bound entries. See
 # :func:`collapse_sibling_groups`.
 BIND_ROM_ID_KEY = "bind_rom_id"
 
@@ -44,7 +45,7 @@ class ClassificationResult(NamedTuple):
 def classify_roms(
     shortcuts_data: list[dict[str, Any]],
     registry: dict[str, Any],
-    fetched_platform_names: set[str],
+    fetched_platform_folders: set[str],
     *,
     skipped_rom_ids: frozenset[int] = frozenset(),
 ) -> ClassificationResult:
@@ -53,36 +54,33 @@ def classify_roms(
     Returns the ROMs split into new (not in registry), changed (registry
     entry exists but a *persisted* identity field — name, platform_slug, or
     fs_name — differs, OR, for an entry outside *skipped_rom_ids*, either the
-    target ``launch_options`` differs from the recorded
-    ``applied_launch_options`` or the entry is a rebind — it carries
-    ``bind_rom_id`` — whose shortcut keeps its name while its binding and launch
-    command move to the target, which is work the apply does and the preview has
-    to offer),
+    row's shortcut is not recorded as applied (``shortcut_applied``) or the
+    entry is a rebind — it carries ``bind_rom_id`` — whose shortcut keeps its
+    name while its binding moves to the target, which is work the apply does
+    and the preview has to offer),
     unchanged_ids (otherwise), stale (in registry but not in the current
-    fetch), and the count of stale ROMs whose stored platform no longer appears
-    in fetched_platform_names.
+    fetch), and the count of stale ROMs whose stored ``fs_slug`` no longer
+    appears in *fetched_platform_folders*.
 
-    ``applied_launch_options`` is the launch command last written to the ROM's
-    Steam shortcut (recorded by the six writer sites, #1383). Comparing the
-    built target ``launch_options`` against it is what lets the delta-restricted
-    apply skip a content-correct shortcut rather than re-touching it: an identity
-    match with a launch-options match is genuinely unchanged, while an
-    install/uninstall (or core/disc pin change) that leaves identity untouched
-    still flips the item to "changed". Outside *skipped_rom_ids*, no skip is
-    ever taken on unknown recorded state — no data is invented: a NULL recorded
-    value (``None`` — a pre-migration-015 row, or a freshly created row not yet
-    recorded) never matches a target string, so such a row is always "changed"
-    and re-applied once; the writer sites then record the value and the next
-    sync skips it.
+    ``shortcut_applied`` records that the sync's commit applied the ROM's
+    Steam shortcut (#1383, #2221 D17). It is what lets the delta-restricted
+    apply skip a content-correct shortcut rather than re-touching it: an
+    identity match on an applied row is genuinely unchanged. Every bound
+    shortcut carries the same launch options, its appId (#2221 D7, D10), so an
+    install, an uninstall or a core or disc pin changes nothing the apply
+    writes. Outside *skipped_rom_ids*, no skip is ever taken on a row that is
+    not recorded as applied — a freshly created row, or one Force Full Sync
+    cleared — so such a row is "changed" and re-applied once; the commit then
+    records it and the next sync skips it.
 
     *skipped_rom_ids* are the ROMs the preview took from a unit the fetcher
     reported as skipped. Apply returns before it classifies such a unit, so it
-    never rewrites their shortcuts and never records their launch command; a
-    launch command that differs from the recorded one there — NULL included —
-    is no change the apply would make, and counting it would show the same
-    phantom "changed" on every preview. Such an entry is "changed" only for an
-    identity difference; Steam's copy of an installed game's command is kept
-    current by the launch-options reconcile instead. A rebind keyed by one is
+    never rewrites their shortcuts and never records them applied; a row there
+    that is not recorded as applied is no change the apply would make, and
+    counting it would show the same phantom "changed" on every preview. Such an
+    entry is "changed" only for an identity difference; Steam's copy of a
+    shortcut's launch options is kept current by the launch-options reconcile
+    instead. A rebind keyed by one is
     no change either, for the same reason: the apply moves no binding for a
     unit it skipped. That also keeps the stem a skipped platform's rows are
     rebuilt with — the file name without its extension, since the stored row
@@ -91,15 +89,13 @@ def classify_roms(
 
     ``platform_name`` is deliberately excluded from the changed comparison:
     it is a derived display field, never persisted on the ``roms`` row. The
-    registry side resolves it from the enabled-platforms-only slug→name map
+    registry side resolves it from the enabled-platforms-only ``fs_slug``→name map
     (falling back to the bare slug for a disabled platform), while an entry
-    carries RomM's display name, so a divergence between the two can never be
+    carries the name the Platforms tab gives its platform, so a divergence between the two can never be
     healed by an apply (the upsert writes only platform_slug/name/fs_name) —
     comparing it produced a permanent phantom "changed" delta (#1292). Platform
     display renames are diffed separately by
-    ``compute_platform_collection_diff``. ``platform_name`` is still read here
-    for the disabled-platform stale count, which intentionally keys on the
-    live-resolved display name.
+    ``compute_platform_collection_diff``.
 
     Changed ROMs are returned as fresh dicts with an added ``existing_app_id``
     key — the caller's shortcuts_data is not mutated.
@@ -113,8 +109,7 @@ def classify_roms(
         if not reg or not reg.get("app_id"):
             new.append(sd)
         elif _identity_differs(reg, sd) or (
-            sd["rom_id"] not in skipped_rom_ids
-            and (BIND_ROM_ID_KEY in sd or reg.get("applied_launch_options") != sd.get("launch_options", ""))
+            sd["rom_id"] not in skipped_rom_ids and (BIND_ROM_ID_KEY in sd or not reg.get("shortcut_applied"))
         ):
             changed.append({**sd, "existing_app_id": reg["app_id"]})
         else:
@@ -122,15 +117,18 @@ def classify_roms(
 
     current_ids = {sd["rom_id"] for sd in shortcuts_data}
     stale = [int(rid) for rid in registry if int(rid) not in current_ids]
-    disabled_count = count_disabled_platform_removals(stale, registry, fetched_platform_names)
+    disabled_count = count_disabled_platform_removals(stale, registry, fetched_platform_folders)
     return ClassificationResult(new, changed, unchanged_ids, stale, disabled_count)
 
 
 def count_disabled_platform_removals(
-    stale: Iterable[int], registry: dict[str, Any], fetched_platform_names: set[str]
+    stale: Iterable[int], registry: dict[str, Any], fetched_platform_folders: set[str]
 ) -> int:
-    """How many of the *stale* rom ids sit on a platform whose name is not in *fetched_platform_names*."""
-    return sum(1 for rid in stale if registry.get(str(rid), {}).get("platform_name") not in fetched_platform_names)
+    """How many of the *stale* rom ids sit on a platform whose ``fs_slug`` is not in *fetched_platform_folders*.
+
+    A row with no ``fs_slug`` recorded counts: no fetched platform is its own.
+    """
+    return sum(1 for rid in stale if registry.get(str(rid), {}).get("platform_fs_slug") not in fetched_platform_folders)
 
 
 def _identity_differs(reg: dict[str, Any], sd: dict[str, Any]) -> bool:
@@ -153,16 +151,19 @@ def platform_breakdown(
     """Regroup one classification's buckets into per-platform rows.
 
     *new* and *changed* are the built entries :func:`classify_roms` returned,
-    each carrying ``platform_slug``; *stale* are its stale rom ids, whose
+    each carrying ``platform_fs_slug``; *stale* are its stale rom ids, whose
     platform is read off their *registry* entry. *registry* is the
     ``do_read_preview_baseline`` projection keyed by ``str(rom_id)``.
-    *synced_platforms* are the slugs of the run's platform units, so membership
-    in it is what ``synced`` reports.
+    *synced_platforms* are the ``fs_slug`` values of the run's platform units, so
+    membership in it is what ``synced`` reports. A row with no ``fs_slug``
+    recorded counts under ``""``, which is named by the slugs of the rows it
+    counts, as :func:`domain.platform_names.platform_display_name` names such
+    a game.
 
     Returns one row per platform holding at least one of the three counts —
-    ``{"slug", "name", "synced", "new_count", "changed_count", "remove_count"}``
-    — ordered by name (case-insensitively, the slug breaking a tie). The name
-    is the one *platform_names* holds for the slug, else the slug: the names
+    ``{"fs_slug", "name", "synced", "new_count", "changed_count", "remove_count"}``
+    — ordered by name (case-insensitively, the ``fs_slug`` breaking a tie). The name
+    is the one *platform_names* holds for the ``fs_slug``, else the ``fs_slug``: the names
     the preview's platform-collection diff files by, so a row carries the name
     the apply gives the platform's Steam collection, synced or not.
     The ``platform_name`` an entry or the registry carries is not read.
@@ -179,22 +180,31 @@ def platform_breakdown(
     column's sum is that total.
     """
     counts: dict[str, dict[str, int]] = {}
+    unplaced_slugs: set[str] = set()
+
+    def count(entry: Mapping[str, Any], column: str) -> None:
+        folder = entry.get("platform_fs_slug") or ""
+        if not folder and (slug := entry.get("platform_slug")):
+            unplaced_slugs.add(slug)
+        counts.setdefault(folder, _zero_counts())[column] += 1
+
     for column, entries in (("new_count", new), ("changed_count", changed)):
         for sd in entries:
-            counts.setdefault(sd.get("platform_slug") or "", _zero_counts())[column] += 1
+            count(sd, column)
     for rom_id in stale:
-        slug = registry.get(str(rom_id), {}).get("platform_slug") or ""
-        counts.setdefault(slug, _zero_counts())["remove_count"] += 1
+        count(registry.get(str(rom_id), {}), "remove_count")
 
-    names = {slug: platform_names.get(slug, slug) for slug in counts}
+    names = {folder: platform_names.get(folder, folder) for folder in counts if folder}
+    if "" in counts:
+        names[""] = ", ".join(sorted(unplaced_slugs))
     return [
         {
-            "slug": slug,
-            "name": names[slug],
-            "synced": slug in synced_platforms,
-            **counts[slug],
+            "fs_slug": folder,
+            "name": names[folder],
+            "synced": folder in synced_platforms,
+            **counts[folder],
         }
-        for slug in sorted(counts, key=lambda slug: (names[slug].casefold(), slug))
+        for folder in sorted(counts, key=lambda folder: (names[folder].casefold(), folder))
     ]
 
 
@@ -210,20 +220,23 @@ def collapse_sibling_groups(
     *,
     complete_group_view: bool | AbstractSet[str | None],
     preferred_region: str = AUTO_REGION,
+    converged: Collection[int] = (),
 ) -> list[dict[str, Any]]:
     """Collapse per-ROM shortcut entries to one Steam shortcut per sibling group.
 
     A sibling group (same ``sibling_group_key``) is one game = at most one NEW
     Steam shortcut (ADR-0021 §2). *shortcuts_data* is the built entry for every
     fetched ROM; *registry* is the bound ``roms`` rows keyed by ``str(rom_id)``
-    (each carrying ``app_id``, ``name``, ``fs_name``, ``platform_slug`` and
-    ``sibling_group_key``); *installed_rom_ids* are the ROMs currently on disk.
+    (each carrying ``app_id``, ``name``, ``fs_name``, ``platform_slug``,
+    ``platform_fs_slug`` and ``sibling_group_key``); *installed_rom_ids* are the ROMs currently on disk.
 
     *complete_group_view* asserts whether *shortcuts_data* holds the WHOLE
     membership of a group a bound row belongs to — the load-bearing safety
     input: ``True`` for every group, ``False`` for none, or the set of group keys
     it holds whole. A sibling group is per-platform, so a **platform** unit fetch
-    is a complete view; a **collection** unit is a PARTIAL view (it spans
+    is a complete view: it holds every member its platform listing returns, and
+    a bound version hidden in RomM, which that listing leaves out, is collapsed
+    as one gone from RomM; a **collection** unit is a PARTIAL view (it spans
     platforms and may fetch just one unbound sibling of a group whose other
     members — including the bound one — were never in this fetch); the
     whole-library **preview** union holds some groups whole and others not, so
@@ -235,12 +248,15 @@ def collapse_sibling_groups(
     Returns the subset of entries to actually emit as shortcuts, one lane per
     group:
 
-    * **Grandfathered** — the group holds a binding: every surviving bound
-      sibling keeps its own entry (ADR-0021 §5). No new shortcut is minted, and
-      an unbound fetched sibling becomes a tracked row with no shortcut. A bound
+    * **Bound** — the group holds a binding: every surviving bound sibling
+      outside *converged* keeps its own entry. No new shortcut is minted, and an
+      unbound fetched sibling becomes a tracked row with no shortcut. A bound
       sibling that vanished from the server emits nothing here and keeps its
       shortcut and its binding: the stale removal keeps it too, and the game page
-      says the version is gone.
+      says the version is gone. *converged* names the bound rows
+      :func:`converge_bound_groups` takes the shortcut off; such a row emits
+      nothing, and its shortcut still counts as held, so no other sibling's
+      shortcut moves onto it in the same run.
     * **Rebind onto the same dump** (complete view only) — a bound sibling moves
       its binding onto a fetched sibling that has a file, holds no shortcut
       (its own, or one rebound to it earlier in this group) and carries the same
@@ -258,8 +274,8 @@ def collapse_sibling_groups(
       chosen by :func:`resolve_group_representative`, but with its display
       ``name`` replaced by :func:`canonical_group_name` — the region-preferred
       member's name mints the sticky Steam shortcut (ADR-0021 §2/§3), while the
-      representative's ``rom_id`` / launch bake stay the bind target. This is the
-      only lane that renames: an already-bound group (grandfathered / rebind)
+      representative's ``rom_id`` stays the bind target. This is the
+      only lane that renames: an already-bound group (bound / rebind)
       carries its persisted name verbatim, so a live shortcut is never renamed.
     * **Grandfathered untouched** (partial view only) — the group holds a binding
       that is not in THIS fetch: emit nothing. Absence from a partial view is not
@@ -268,12 +284,12 @@ def collapse_sibling_groups(
       that platform unit in the same run; where only collections reach the
       group, the stale removal keeps the binding, since the run delivered a
       member of its group (:func:`sort_stale_rows`). The unbound fetched members
-      still persist via ``pending_all_roms`` and the reporter's collection
+      still persist via ``pending_all_roms`` and the run finalizer's collection
       group-fallback places the group's shortcut in the Steam collection.
 
     Bound rows are grouped by their FETCHED sibling key when the row is in this
     fetch (so a legacy row whose stored key is still NULL is placed in its real
-    group and grandfathered rather than churned), falling back to the stored key
+    group and kept bound rather than churned), falling back to the stored key
     for a vanished bound row.
 
     *preferred_region* re-heads the region ranking that both the representative
@@ -287,16 +303,10 @@ def collapse_sibling_groups(
     for sd in shortcuts_data:
         by_group.setdefault(sd.get("sibling_group_key"), []).append(sd)
 
-    fetched_key_by_id: dict[Any, str | None] = {sd["rom_id"]: sd.get("sibling_group_key") for sd in shortcuts_data}
-    bound_by_group: dict[str | None, list[tuple[int, dict[str, Any]]]] = {}
-    bound_rom_ids: set[int] = set()
-    for rid_str, reg in registry.items():
-        if not reg.get("app_id"):
-            continue
-        rid = int(rid_str)
-        bound_rom_ids.add(rid)
-        group_key = fetched_key_by_id.get(rid, reg.get("sibling_group_key"))
-        bound_by_group.setdefault(group_key, []).append((rid, reg))
+    bound_by_group = _bound_rows_by_group(
+        {sd["rom_id"]: sd.get("sibling_group_key") for sd in shortcuts_data}, registry
+    )
+    bound_rom_ids = {rid for rows in bound_by_group.values() for rid, _ in rows}
 
     emitted: list[dict[str, Any]] = []
     for group_key, members in by_group.items():
@@ -306,7 +316,7 @@ def collapse_sibling_groups(
         if not bound_here:
             # No binding anywhere in the group → mint the single representative,
             # named after the region-preferred (canonical) member. The bind
-            # target stays the representative's rom_id + launch bake; only the
+            # target stays the representative's rom_id; only the
             # sticky Steam name follows the pure region ranking (ADR-0021 §2/§3).
             # Copy so the original member dict (also staged in pending_all_roms
             # for the per-sibling identity upsert) keeps its own real name.
@@ -318,16 +328,288 @@ def collapse_sibling_groups(
         # A partial view (collection unit) may not read a bound sibling's absence
         # as absence from the server: the group's platform unit owns it.
         whole = _holds_whole(complete_group_view, group_key)
+        keeping = [item for item in bound_here if item[0] not in converged]
         emitted.extend(
             _bound_sibling_entries(
                 members,
-                surviving=[item for item in bound_here if item[0] in fetched_ids],
-                vanished=[item for item in bound_here if item[0] not in fetched_ids] if whole else [],
+                surviving=[item for item in keeping if item[0] in fetched_ids],
+                vanished=[item for item in keeping if item[0] not in fetched_ids] if whole else [],
                 chain=_GroupChain(installed_rom_ids, bound_rom_ids, fileless, preferred_region),
                 complete_group_view=whole,
             )
         )
     return emitted
+
+
+class ConvergedBinding(NamedTuple):
+    """A bound row :func:`converge_bound_groups` takes the shortcut off, with the row and appId its game keeps."""
+
+    rom_id: int
+    app_id: int
+    kept_rom_id: int
+    kept_app_id: int
+
+
+def groups_to_converge(bound_group_keys: Iterable[str | None]) -> frozenset[str]:
+    """The sibling-group keys more than one of *bound_group_keys* carries, one key per bound row.
+
+    The groups :func:`converge_bound_groups` converges, and so the one predicate
+    the platform skip gate and its plan-time prediction ask over a platform's
+    stored rows, and the collection skip gate over the rows of the platforms the
+    sync leaves off (:func:`domain.collection_skip.holds_a_game_to_converge`): a
+    platform or collection holding such a group is fetched until it has
+    converged. A NULL key relates its row to nothing
+    (:func:`domain.sibling_resolution.group_rows`), so it is never a group.
+    """
+    counts = Counter(key for key in bound_group_keys if key is not None)
+    return frozenset(key for key, count in counts.items() if count > 1)
+
+
+class BroughtIn(NamedTuple):
+    """What :func:`brought_in_by_delivery` answers.
+
+    ``rows`` are the bound registry rows, keyed by ``str(rom_id)``, of every
+    group in which the collection deliveries bring in more than one;
+    ``undelivered`` maps each of them no collection delivered to whether
+    RomM's sibling list marks it as the default version (``is_main_sibling``).
+    """
+
+    rows: dict[str, dict[str, Any]]
+    undelivered: dict[int, bool]
+
+
+def brought_in_by_delivery(
+    delivered: Sequence[dict[str, Any]],
+    sibling_stubs: Mapping[int, Sequence[Mapping[str, Any]]],
+    registry: dict[str, dict[str, Any]],
+) -> BroughtIn:
+    """The bound rows the run's collection deliveries bring in, in the groups holding more than one (#2661 D1).
+
+    *delivered* is the built entry of every ROM the run's collection units
+    fetched, each carrying its fresh ``sibling_group_key``; *sibling_stubs* maps each
+    one's ``rom_id`` to the ``sibling_roms`` RomM answered with it. A delivered
+    ROM brings in its own bound row, and every bound row of *registry* that it
+    lists as a sibling and whose stored key is its group's: a sibling the
+    agreement gate keys apart is another game (#2625 D2). A bound row of the
+    group that no delivered member lists is not brought in, so a stored key
+    alone never converges one away: it keeps its shortcut while a ROM the run
+    synced carries its stored key, and goes the stale way where the delivered
+    version is the one regrouped (D5).
+    """
+    key_by_id = {entry["rom_id"]: entry.get("sibling_group_key") for entry in delivered}
+    listed_by_key: dict[str | None, dict[int, bool]] = {}
+    for rom_id, key in key_by_id.items():
+        listed = listed_by_key.setdefault(key, {})
+        for stub in sibling_stubs.get(rom_id, ()):
+            sibling_id = int(stub["id"])
+            listed[sibling_id] = listed.get(sibling_id, False) or main_sibling_flag(stub) is True
+    rows: dict[str, dict[str, Any]] = {}
+    undelivered: dict[int, bool] = {}
+    for rid, reg in registry.items():
+        rom_id = int(rid)
+        listed = listed_by_key.get(reg.get("sibling_group_key"), {})
+        if not reg.get("app_id") or (rom_id not in key_by_id and rom_id not in listed):
+            continue
+        rows[rid] = reg
+        if rom_id not in key_by_id:
+            undelivered[rom_id] = listed[rom_id]
+    converging = groups_to_converge(key_by_id.get(int(rid), reg.get("sibling_group_key")) for rid, reg in rows.items())
+    rows = {
+        rid: reg for rid, reg in rows.items() if key_by_id.get(int(rid), reg.get("sibling_group_key")) in converging
+    }
+    return BroughtIn(rows, {rom_id: main for rom_id, main in undelivered.items() if str(rom_id) in rows})
+
+
+def stored_version(rom: Rom, *, is_main_sibling: bool) -> dict[str, Any]:
+    """A bound row no collection delivered, as the member :func:`converge_bound_groups` ranks (#2661 D4).
+
+    Its regions, revision, tags, file and group key are the ones its last fetch
+    stored; whether it is RomM's default comes from the sibling list
+    (:func:`brought_in_by_delivery`). The alphabetical tie-break reads the
+    stored ``fs_name``'s stem, as :func:`domain.shortcut_data.build_shortcuts_data`
+    does where RomM sends no ``fs_name_no_ext``.
+    """
+    return {
+        "rom_id": rom.rom_id,
+        "name": rom.name,
+        "fs_name_no_ext": fs_name_stem(rom.fs_name),
+        "platform_slug": rom.platform_slug,
+        "platform_fs_slug": rom.platform_fs_slug,
+        "sibling_group_key": rom.sibling_group_key,
+        "regions": list(rom.regions),
+        "revision": rom.revision,
+        "tags": list(rom.tags),
+        "is_main_sibling": is_main_sibling,
+        "has_file_on_disk": rom.has_file_on_disk,
+    }
+
+
+def converge_bound_groups(
+    listed: Sequence[dict[str, Any]],
+    registry: dict[str, dict[str, Any]],
+    installed_rom_ids: AbstractSet[int],
+    *,
+    platform_folders: AbstractSet[str],
+    preferred_region: str = AUTO_REGION,
+    hidden_rom_ids: Collection[int] = frozenset(),
+) -> list[ConvergedBinding]:
+    """Every bound row of *platform_folders* whose group keeps another row's shortcut (#2645).
+
+    *listed* is the built entry of every ROM the platform listings of
+    *platform_folders* returned — a complete view of those platforms, since a
+    sibling group is per-platform. *registry* is the bound ``roms`` rows as
+    :func:`collapse_sibling_groups` takes it, grouped as that collapse groups
+    them; a row on another platform is left alone. *installed_rom_ids* must
+    cover the bound rows the listings left out as well as the listed ones. For
+    the run's collection deliveries (#2661), *listed* is every delivered ROM
+    plus, as :func:`stored_version` shapes it, every bound row they bring in
+    that no collection delivered and the user did not hide, and *registry* the
+    rows :func:`brought_in_by_delivery` answers, so every row of a group it
+    converges is listed but one the user hid, which ranks as unlisted (#2502
+    D8).
+
+    A group :func:`groups_to_converge` names keeps the shortcut bound to, in
+    order: an installed listed version, the resolution chain ranking several;
+    else an installed unlisted one; else a listed one, by the chain over the
+    group's bound listed versions, so one RomM holds a file for comes first;
+    else the unlisted one with the lowest ``rom_id`` — also when RomM lists no
+    version of the game at all. An unlisted version is ranked by its install
+    alone, whether the user hid it or RomM no longer has it. Every other bound
+    row of the group is answered, in ``rom_id`` order.
+
+    In a group *listed* holds no version of, a bound row in *hidden_rom_ids*
+    (the run's hidden set) takes no part: the stale removal takes its shortcut
+    (:func:`sort_stale_rows`), so it neither keeps the group's shortcut nor
+    hands it to another row (#2502 D1).
+
+    Whether a group's game runs is not asked here: :func:`without_running_groups`
+    leaves such a group out of the answer.
+    """
+    members_by_id = {sd["rom_id"]: sd for sd in listed}
+    listed_keys = {sd.get("sibling_group_key") for sd in listed}
+    bound_by_group = _bound_rows_by_group(
+        {rom_id: sd.get("sibling_group_key") for rom_id, sd in members_by_id.items()},
+        {rid: reg for rid, reg in registry.items() if reg.get("platform_fs_slug") in platform_folders},
+    )
+    bound_by_group = {
+        key: rows if key in listed_keys else [(rom_id, reg) for rom_id, reg in rows if rom_id not in hidden_rom_ids]
+        for key, rows in bound_by_group.items()
+    }
+    converging = groups_to_converge(key for key, rows in bound_by_group.items() for _row in rows)
+    bindings: list[ConvergedBinding] = []
+    for key in sorted(converging):
+        bound = sorted(bound_by_group[key], key=lambda item: item[0])
+        kept_id = _kept_rom_id([rom_id for rom_id, _reg in bound], members_by_id, installed_rom_ids, preferred_region)
+        kept_app_id = int(dict(bound)[kept_id]["app_id"])
+        bindings.extend(
+            ConvergedBinding(rom_id, int(reg["app_id"]), kept_id, kept_app_id)
+            for rom_id, reg in bound
+            if rom_id != kept_id
+        )
+    return bindings
+
+
+def without_running_groups(
+    converged: Sequence[ConvergedBinding], running_rom_ids: AbstractSet[int]
+) -> list[ConvergedBinding]:
+    """*converged* less every group one of whose shortcuts *running_rom_ids* names, the kept one's included (#2645 D6).
+
+    The bindings of one group share the shortcut it keeps (``kept_app_id``);
+    such a group keeps all its shortcuts and converges on a later run.
+    """
+    running_groups = {
+        binding.kept_app_id
+        for binding in converged
+        if binding.rom_id in running_rom_ids or binding.kept_rom_id in running_rom_ids
+    }
+    return [binding for binding in converged if binding.kept_app_id not in running_groups]
+
+
+def with_kept_rows_rebound(
+    converged: Sequence[ConvergedBinding], emitted: Sequence[dict[str, Any]]
+) -> list[ConvergedBinding]:
+    """*converged*, each ``kept_rom_id`` moved to the row :func:`collapse_sibling_groups` rebinds it onto in *emitted*.
+
+    The kept shortcut stays; a rebind entry keyed by the kept row moves its
+    binding onto the same dump under another id (``bind_rom_id``), and that row
+    is the one bound to the kept shortcut once the run commits.
+    """
+    targets = {entry["rom_id"]: entry[BIND_ROM_ID_KEY] for entry in emitted if BIND_ROM_ID_KEY in entry}
+    return [
+        binding._replace(kept_rom_id=targets.get(binding.kept_rom_id, binding.kept_rom_id)) for binding in converged
+    ]
+
+
+def _kept_rom_id(
+    bound_ids: list[int],
+    members_by_id: Mapping[int, dict[str, Any]],
+    installed_rom_ids: AbstractSet[int],
+    preferred_region: str,
+) -> int:
+    """The ``rom_id`` among one group's *bound_ids* that keeps the shortcut, by :func:`converge_bound_groups`' order."""
+    listed = [members_by_id[rom_id] for rom_id in bound_ids if rom_id in members_by_id]
+    unlisted = [rom_id for rom_id in bound_ids if rom_id not in members_by_id]
+    installed_listed = [m for m in listed if m["rom_id"] in installed_rom_ids]
+    if installed_listed:
+        return resolve_group_representative(installed_listed, set(installed_rom_ids), set(), preferred_region)
+    installed_unlisted = [rom_id for rom_id in unlisted if rom_id in installed_rom_ids]
+    if installed_unlisted:
+        return min(installed_unlisted)
+    if listed:
+        fileless = {m["rom_id"] for m in listed if not has_file_on_romm(m)}
+        return resolve_group_representative(listed, set(), set(), preferred_region, fileless_rom_ids=fileless)
+    return min(unlisted)
+
+
+def gather_unbound_groups(
+    deliveries: Sequence[Sequence[dict[str, Any]]], registry: dict[str, dict[str, Any]]
+) -> list[list[dict[str, Any]]]:
+    """*deliveries* with every member of a group no bound row holds moved into the first delivery holding one.
+
+    *deliveries* is what the collection units of one run deliver, in queue order:
+    each a list of raw ROM dicts carrying their ``sibling_group_key``. *registry*
+    is the bound ``roms`` rows keyed by ``str(rom_id)``, as
+    :func:`collapse_sibling_groups` takes it, and a group counts as bound exactly
+    as that collapse groups it. The unit holding the first delivery of an unbound
+    group then mints it over every member the run delivers, as the preview's
+    union does, instead of over its own members alone. A bound group's members
+    stay where they were delivered. A moved member follows the delivery's own
+    ROMs, in delivery order.
+    """
+    bound_keys = set(
+        _bound_rows_by_group(
+            {rom["id"]: rom.get("sibling_group_key") for delivery in deliveries for rom in delivery}, registry
+        )
+    )
+    first_delivery: dict[str | None, int] = {}
+    for index, delivery in enumerate(deliveries):
+        for rom in delivery:
+            key = rom.get("sibling_group_key")
+            if key not in bound_keys:
+                first_delivery.setdefault(key, index)
+    gathered: list[list[dict[str, Any]]] = [[] for _ in deliveries]
+    for index, delivery in enumerate(deliveries):
+        for rom in delivery:
+            gathered[first_delivery.get(rom.get("sibling_group_key"), index)].append(rom)
+    return gathered
+
+
+def _bound_rows_by_group(
+    fetched_key_by_id: Mapping[int, str | None], registry: dict[str, dict[str, Any]]
+) -> dict[str | None, list[tuple[int, dict[str, Any]]]]:
+    """The bound rows of *registry*, as ``(rom_id, row)`` pairs grouped by sibling-group key.
+
+    A row in *fetched_key_by_id* is grouped by its fetched key, so a legacy row
+    whose stored key is still NULL lands in its real group; any other row by its
+    stored key.
+    """
+    bound_by_group: dict[str | None, list[tuple[int, dict[str, Any]]]] = {}
+    for rid_str, reg in registry.items():
+        if not reg.get("app_id"):
+            continue
+        rid = int(rid_str)
+        bound_by_group.setdefault(fetched_key_by_id.get(rid, reg.get("sibling_group_key")), []).append((rid, reg))
+    return bound_by_group
 
 
 def _holds_whole(complete_group_view: bool | AbstractSet[str | None], group_key: str | None) -> bool:
@@ -420,9 +702,8 @@ def _rebind_entry(rep: dict[str, Any], kept_rom_id: int, kept_reg: dict[str, Any
     Keyed by the bound sibling (*kept_rom_id*) so the frontend REUSES that
     sibling's existing Steam shortcut (its appId is already in the rom_id→appId
     map); outside a unit the run skipped, :func:`classify_roms` counts it as
-    changed, because the binding moves even where the name and launch command
-    stay. The entry carries *rep*'s launch bake (its installed path, or the
-    empty placeholder when it is uninstalled) plus a ``bind_rom_id`` marker so
+    changed, because the binding moves even where the name stays. The entry
+    carries *rep*'s fields plus a ``bind_rom_id`` marker so
     the per-unit commit moves the DB binding onto *rep* — the shortcut's appId,
     artwork, collections and playtime all survive; only the active version
     changes. Identity fields stay the bound sibling's (sticky name — never
@@ -434,6 +715,7 @@ def _rebind_entry(rep: dict[str, Any], kept_rom_id: int, kept_reg: dict[str, Any
         "name": kept_reg.get("name", rep.get("name", "")),
         "fs_name": kept_reg.get("fs_name", ""),
         "platform_slug": kept_reg.get("platform_slug", rep.get("platform_slug", "")),
+        "platform_fs_slug": kept_reg.get("platform_fs_slug") or rep.get("platform_fs_slug"),
         BIND_ROM_ID_KEY: rep["rom_id"],
     }
 
@@ -460,11 +742,15 @@ def select_stale_removals(
 
 
 class StaleRow(NamedTuple):
-    """A bound row no unit of the run returned: its id, its appId, its platform, how it last arrived, and its group."""
+    """A bound row no unit of the run returned: its id, its appId, its platform, how it last arrived, and its group.
+
+    ``platform_folder`` is the row's platform's ``fs_slug``
+    (``roms.platform_fs_slug``), ``None`` where no sync has recorded it.
+    """
 
     rom_id: int
     app_id: int
-    platform_slug: str
+    platform_folder: str | None
     delivered_through: DeliveryRoute | None = None
     sibling_group_key: str | None = None
 
@@ -479,36 +765,55 @@ def group_keys_of(rom_ids: Iterable[int], key_by_rom_id: Mapping[int, str]) -> f
 RomAnswer = Literal["gone", "present", "unknown"]
 
 
+class ExactAnswers(NamedTuple):
+    """RomM's answers to exact-id questions: each ROM's :data:`RomAnswer`, and the ``fs_slug`` each returned one names.
+
+    ``folders`` holds the ROM's ``platform_fs_slug`` for a ``present`` answer
+    that carried one.
+    """
+
+    answers: dict[int, RomAnswer]
+    folders: dict[int, str]
+
+
 class StaleSort(NamedTuple):
     """The stale rows split by what the run knows about each.
 
     :attr:`ask_only` holds the rows RomM is asked about for their mark alone:
     their game was synced, so they stay bound whatever RomM answers.
+    :attr:`unplaced` holds the rows with no ``fs_slug`` recorded, which RomM
+    is asked about so its answer places them (:func:`settle_unplaced_rows`).
+    :attr:`hidden` holds the rows of :attr:`remove` that go because the user
+    hid them in RomM.
     """
 
     remove: list[StaleRow]
     keep: list[StaleRow]
     ask: list[StaleRow]
     ask_only: tuple[StaleRow, ...] = ()
+    hidden: tuple[StaleRow, ...] = ()
+    unplaced: tuple[StaleRow, ...] = ()
 
     def gone_from_romm_marks(
-        self, answers: Mapping[int, RomAnswer], read_platform_slugs: Collection[str]
+        self, answers: Mapping[int, RomAnswer], read_platform_folders: Collection[str]
     ) -> dict[int, GoneEvidence | None]:
         """What an apply records on each stale row about RomM still serving it: a mark, ``None`` to clear one.
 
         *answers* are RomM's to the exact ids of :attr:`ask` and :attr:`ask_only`, and
-        *read_platform_slugs* the platforms :func:`sort_stale_rows` was given as
+        *read_platform_folders* the platforms :func:`sort_stale_rows` was given as
         read whole. A kept row whose platform the run did not read is on a
         platform RomM no longer lists, and is marked ``delisted``. An asked row
         is marked ``not_found`` on a proven 404 and has its mark cleared when
         RomM returned the very ROM; an answer that established nothing is
         absent, so nothing is written for it. A row kept on a platform the run
         read whole is absent too: its platform's stamp already says the fetch
-        did not return it.
+        did not return it. A row removed because the user hid it in RomM has
+        its mark cleared: RomM still serves it.
         """
         marks: dict[int, GoneEvidence | None] = {
-            row.rom_id: "delisted" for row in self.keep if row.platform_slug not in read_platform_slugs
+            row.rom_id: "delisted" for row in self.keep if row.platform_folder not in read_platform_folders
         }
+        marks.update((row.rom_id, None) for row in self.hidden)
         for row in (*self.ask, *self.ask_only):
             answer = answers.get(row.rom_id)
             if answer == "gone":
@@ -521,25 +826,32 @@ class StaleSort(NamedTuple):
 def sort_stale_rows(
     rows: Iterable[StaleRow],
     *,
-    read_platform_slugs: Collection[str],
-    listed_platform_slugs: Collection[str] | None,
+    read_platform_folders: Collection[str],
+    listed_platform_folders: Collection[str] | None,
     collection_listed_rom_ids: Collection[int],
     synced_group_keys: Collection[str] = frozenset(),
+    hidden_rom_ids: Collection[int] = frozenset(),
 ) -> StaleSort:
     """Split the stale rows into the ones to remove, to keep, and to ask RomM about.
 
-    *read_platform_slugs* are the platforms the run read whole, skipped or
-    fetched; *listed_platform_slugs* every platform RomM's listing named this
-    run, on in Tender or not (``None`` where that is not known, which reads as
+    *read_platform_folders* are the ``fs_slug`` values of the platforms the run read whole,
+    skipped or fetched; *listed_platform_folders* those of every platform RomM's
+    listing named this run, on in Tender or not (``None`` where that is not known, which reads as
     every platform listed); *collection_listed_rom_ids* the members every
     collection held at its last completed apply, read before the run rewrote
     any of them; *synced_group_keys* the games the run synced — the group keys
     (:func:`group_keys_of`) of every ROM a unit returned, a skipped unit's stamp
-    members included.
+    members included; *hidden_rom_ids* the run's hidden set
+    (``domain/hidden_roms.py``), empty where RomM's answer could not be read.
 
+    * **remove, hidden** — first: a row the user hid in RomM whose game the
+      run did not sync, on any route and unasked (#2502 D1). A hidden row
+      whose game the run synced lands as any other row below: the game keeps
+      its one shortcut.
     * **keep** — the row's platform was read whole and did not return it, so it
-      is gone from RomM. A skipped platform rebuilds every bound row, so only a
-      fetched one can leave one out. Also kept: a row last delivered through
+      is gone from RomM. A skipped platform rebuilds every bound row but the
+      hidden ones whose game it holds no version of, so only a fetched one can
+      leave another out. Also kept: a row last delivered through
       its platform, or never delivered since the route was recorded, whose
       platform RomM no longer lists — that platform was on, and RomM's listing
       is a complete answer, so the game is gone from RomM rather than turned
@@ -548,7 +860,10 @@ def sort_stale_rows(
       delivered through a collection, or, with no route recorded, a
       collection's last completed apply listed it. Only RomM's answer to its
       exact id tells "gone" from "left the collection".
-    * **ask_only** — a row the rule above asks about whose game the run
+    * **unplaced** — any other row with no ``fs_slug`` recorded: it counts
+      as on a platform the run did not read, never as on one RomM no longer
+      lists, and RomM's answer to its exact id places it (#2452 D5).
+    * **ask_only** — a row the rules above ask about whose game the run
       synced: RomM's answer still sets or clears its mark, and it stays bound
       whatever the answer is.
     * **none of these** — any other row whose game the run synced, on a
@@ -558,22 +873,94 @@ def sort_stale_rows(
     * **remove** — the rest: the row's platform is listed and turned off in
       Tender, no collection reached it, and no unit delivered its game.
     """
-    listed = None if listed_platform_slugs is None else set(listed_platform_slugs)
-    sort = StaleSort(remove=[], keep=[], ask=[])
-    ask_only: list[StaleRow] = []
+    listed = None if listed_platform_folders is None else set(listed_platform_folders)
+    buckets: dict[str, list[StaleRow]] = {
+        name: [] for name in ("remove", "keep", "ask", "ask_only", "hidden", "unplaced")
+    }
     for row in rows:
         game_synced = row.sibling_group_key in synced_group_keys
-        if row.platform_slug in read_platform_slugs:
-            sort.keep.append(row)
-        elif _reached_through_a_collection(row, collection_listed_rom_ids):
-            (ask_only if game_synced else sort.ask).append(row)
-        elif game_synced:
+        if row.rom_id in hidden_rom_ids and not game_synced:
+            buckets["remove"].append(row)
+            buckets["hidden"].append(row)
             continue
-        elif listed is not None and row.platform_slug not in listed:
-            sort.keep.append(row)
-        else:
-            sort.remove.append(row)
-    return sort._replace(ask_only=tuple(ask_only))
+        bucket = _stale_bucket(
+            row,
+            game_synced=game_synced,
+            read_platform_folders=read_platform_folders,
+            listed=listed,
+            collection_listed_rom_ids=collection_listed_rom_ids,
+        )
+        if bucket is not None:
+            buckets[bucket].append(row)
+    return StaleSort(
+        remove=buckets["remove"],
+        keep=buckets["keep"],
+        ask=buckets["ask"],
+        ask_only=tuple(buckets["ask_only"]),
+        hidden=tuple(buckets["hidden"]),
+        unplaced=tuple(buckets["unplaced"]),
+    )
+
+
+_StaleBucket = Literal["keep", "ask", "ask_only", "unplaced", "remove"]
+
+
+def _stale_bucket(
+    row: StaleRow,
+    *,
+    game_synced: bool,
+    read_platform_folders: Collection[str],
+    listed: set[str] | None,
+    collection_listed_rom_ids: Collection[int],
+) -> _StaleBucket | None:
+    """The :class:`StaleSort` list a row the hidden rule passed goes to, or ``None`` for none of them.
+
+    The rules are :func:`sort_stale_rows`'s, in its order.
+    """
+    if row.platform_folder is not None and row.platform_folder in read_platform_folders:
+        return "keep"
+    if _reached_through_a_collection(row, collection_listed_rom_ids):
+        return "ask_only" if game_synced else "ask"
+    if row.platform_folder is None:
+        return "ask_only" if game_synced else "unplaced"
+    if game_synced:
+        return None
+    if listed is not None and row.platform_folder not in listed:
+        return "keep"
+    return "remove"
+
+
+def settle_unplaced_rows(
+    unplaced: Iterable[StaleRow],
+    answers: Mapping[int, RomAnswer],
+    folders: Mapping[int, str],
+    *,
+    read_platform_folders: Collection[str],
+    listed_platform_folders: Collection[str] | None,
+) -> StaleSort:
+    """The verdict on the :attr:`StaleSort.unplaced` rows, once RomM answered their exact ids (#2452 D5).
+
+    *folders* holds the ``fs_slug`` RomM answered each ROM with. A row RomM
+    returned with its ``fs_slug`` is sorted as :func:`sort_stale_rows` sorts a row on
+    that ``fs_slug``: removed on a platform RomM lists and the run did not read, kept
+    otherwise. Every other row — a proven 404, an answer that established
+    nothing, a ROM answered without an ``fs_slug`` — stays bound, in
+    :attr:`StaleSort.ask_only`, so its mark follows RomM's answer.
+    """
+    rows = list(unplaced)
+    placed = [
+        row._replace(platform_folder=folders[row.rom_id])
+        for row in rows
+        if answers.get(row.rom_id) == "present" and row.rom_id in folders
+    ]
+    placed_ids = {row.rom_id for row in placed}
+    sort = sort_stale_rows(
+        placed,
+        read_platform_folders=read_platform_folders,
+        listed_platform_folders=listed_platform_folders,
+        collection_listed_rom_ids=(),
+    )
+    return sort._replace(ask_only=tuple(row for row in rows if row.rom_id not in placed_ids))
 
 
 def _reached_through_a_collection(row: StaleRow, collection_listed_rom_ids: Collection[int]) -> bool:
@@ -584,12 +971,12 @@ def _reached_through_a_collection(row: StaleRow, collection_listed_rom_ids: Coll
 
 
 def rebuilt_rows_filed_as_kept(
-    rebuilt: Mapping[int, str], read_platform_slugs: Collection[str], platform_rom_ids: Collection[int]
+    rebuilt: Mapping[int, str | None], read_platform_folders: Collection[str], platform_rom_ids: Collection[int]
 ) -> list[int]:
     """The rows of *rebuilt* the run files in their platform's Steam collection as it files a kept stale row.
 
     *rebuilt* maps each bound row a skipped unit rebuilt from its stored row to
-    its platform slug, *read_platform_slugs* and *platform_rom_ids* are what
+    its ``fs_slug``, *read_platform_folders* and *platform_rom_ids* are what
     :func:`sort_stale_rows` and the platform-collection filing take as the
     platforms the run read whole and the rows they returned. A rebuilt row
     whose platform the run read whole without returning it is filed: no unit
@@ -599,8 +986,8 @@ def rebuilt_rows_filed_as_kept(
     """
     return [
         rom_id
-        for rom_id, platform_slug in rebuilt.items()
-        if platform_slug in read_platform_slugs and rom_id not in platform_rom_ids
+        for rom_id, platform_folder in rebuilt.items()
+        if platform_folder is not None and platform_folder in read_platform_folders and rom_id not in platform_rom_ids
     ]
 
 
@@ -633,12 +1020,12 @@ def compute_collection_diff(
     one (RomM permits same-named ones across kinds/users, #1503) collapse to one
     entry, matching the by-name Steam collection they merge into.
     ``last_synced_collections`` is the last completed run's record of the same
-    keys. The reporter records no key for a collection none of whose members
+    keys. The run finalizer records no key for a collection none of whose members
     resolved to a Steam appId, so such a collection reads as added.
 
     Names are compared **case-insensitively**
     (:func:`domain.collection_name.fold_collection_name`), because Steam's
-    collection identity ignores case: the reporter merges keys that differ only in
+    collection identity ignores case: the run finalizer merges keys that differ only in
     case into one Steam collection and records one spelling of it. So a change of
     case alone is no change, and case variants on one side count once. An added
     name is spelled as the current side has it and a removed one as the record
@@ -648,8 +1035,8 @@ def compute_collection_diff(
     ``has_changes`` is True if there are any added/removed collections, or if
     there are any current collections at all (covers first-sync case).
     """
-    current = _spelling_by_fold(current_collection_names)
-    previous = _spelling_by_fold(last_synced_collections)
+    current = spelling_by_fold(current_collection_names)
+    previous = spelling_by_fold(last_synced_collections)
     added = sorted(name for fold, name in current.items() if fold not in previous)
     removed = sorted(name for fold, name in previous.items() if fold not in current)
     return {
@@ -657,14 +1044,6 @@ def compute_collection_diff(
         "added": added,
         "removed": removed,
     }
-
-
-def _spelling_by_fold(names: Iterable[str]) -> dict[str, str]:
-    """Map each folded name to its sorted-first spelling among *names*."""
-    spelling: dict[str, str] = {}
-    for name in sorted(names):
-        spelling.setdefault(fold_collection_name(name), name)
-    return spelling
 
 
 def should_include_in_platform_collection(
@@ -688,7 +1067,7 @@ def should_include_in_platform_collection(
 
 def platform_collection_name(
     rom_id: int,
-    platform_slug: str,
+    platform_folder: str | None,
     platform_rom_ids: set[int] | None,
     platform_names: Mapping[str, str],
     create_platform_groups: bool,
@@ -696,13 +1075,15 @@ def platform_collection_name(
     """The platform name *rom_id* is filed under, or ``None`` where it is filed under none.
 
     The name is the platform's display name — the one *platform_names* holds for
-    *platform_slug*, else the slug — not the Steam collection's full name; it is
-    filed under none where :func:`should_include_in_platform_collection` leaves
-    the ROM out.
+    *platform_folder*, else the ``fs_slug`` — not the Steam collection's full name; it
+    is filed under none where :func:`should_include_in_platform_collection` leaves
+    the ROM out, and where no ``fs_slug`` is recorded for it.
     """
+    if platform_folder is None:
+        return None
     if not should_include_in_platform_collection(rom_id, platform_rom_ids, create_platform_groups):
         return None
-    return platform_names.get(platform_slug, platform_slug)
+    return platform_names.get(platform_folder, platform_folder)
 
 
 def compute_platform_collection_diff(
@@ -712,13 +1093,14 @@ def compute_platform_collection_diff(
     create_platform_groups: bool,
     platform_names: Mapping[str, str],
     *,
-    kept_platform_slugs: Collection[str] = (),
+    kept_platform_folders: Collection[str] = (),
+    left_bound_rows: Iterable[StaleRow] = (),
 ) -> dict[str, Any]:
     """Diff future platform-group collections against last-synced platforms.
 
     Returns ``{"has_changes": bool, "added_count": int, "removed_count": int}``.
     Each entry is filed by :func:`platform_collection_name` over
-    *platform_names* and its ``platform_slug``, by the rule the apply files its
+    *platform_names* and its ``platform_fs_slug``, by the rule the apply files its
     bound rows by. The ``platform_name`` an entry carries is not read. Platform
     names are compared case-insensitively, for the reason
     :func:`compute_collection_diff` gives.
@@ -731,27 +1113,36 @@ def compute_platform_collection_diff(
     the predicate on the entry's own ``rom_id`` would drop a fully-rebinding
     platform out of ``future_platforms`` and mis-count it as removed (#1417); the
     apply path, which reads the post-commit bound rows, never had this bug. Its
-    name, unlike its membership, comes from its own ``platform_slug``, the bound
-    version's; the two slugs differ only where RomM renamed a platform's slug
-    under the same platform id, since a sibling group is scoped by platform id,
-    and naming it by the target's would need each entry's pre-collapse slug
-    passed in for that case alone.
+    name, unlike its membership, comes from its own ``platform_fs_slug``, the
+    bound version's, which is the target's: a sibling group is scoped by
+    platform id, and RomM gives one platform one ``fs_slug``.
 
-    *kept_platform_slugs* are the platforms of the stale removal's kept rows — a
+    *kept_platform_folders* are the platforms of the stale removal's kept rows — a
     version gone from RomM, fetched by nothing — whose collections the apply
     keeps whatever the setting, named through the same *platform_names*.
+    *left_bound_rows* are the other stale rows the run leaves bound — one RomM
+    was asked about and did not return, or one whose game the run synced. Each
+    is filed by :func:`platform_collection_name` over its own ``rom_id``, as the
+    apply's end-of-run scan files every bound row. A stale row is in no
+    *platform_rom_ids* set, so with a set only *create_platform_groups* files it.
     """
-    future_platforms = {platform_names.get(slug, slug) for slug in kept_platform_slugs}
+    future_platforms = {platform_names.get(folder, folder) for folder in kept_platform_folders}
+    for row in left_bound_rows:
+        name = platform_collection_name(
+            row.rom_id, row.platform_folder, platform_rom_ids, platform_names, create_platform_groups
+        )
+        if name is not None:
+            future_platforms.add(name)
     for sd in shortcuts_data:
         rid = sd.get(BIND_ROM_ID_KEY, sd["rom_id"])
         name = platform_collection_name(
-            rid, sd["platform_slug"], platform_rom_ids, platform_names, create_platform_groups
+            rid, sd.get("platform_fs_slug"), platform_rom_ids, platform_names, create_platform_groups
         )
         if name is not None:
             future_platforms.add(name)
 
-    future = _spelling_by_fold(future_platforms).keys()
-    previous = _spelling_by_fold(last_synced_platforms).keys()
+    future = spelling_by_fold(future_platforms).keys()
+    previous = spelling_by_fold(last_synced_platforms).keys()
     added_count = len(future - previous)
     removed_count = len(previous - future)
     return {

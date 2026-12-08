@@ -10,11 +10,11 @@ split was for stops being checkable by reading one file.
 Three confinements are enforced here, each recording a promise a module
 docstring already makes:
 
-* ``active_core`` / ``disc_resolver`` belong to ``shortcut_launch_resolver.py``.
-  They are the only reason the sync ever resolves a ROM's emulator or its
-  disc-pinned launch path, and holding them in one module is what keeps the
-  per-ROM UoW the ``active_core`` seam opens out of the read UoW the
-  install-path scan holds (:mod:`services.library.shortcut_launch_resolver`).
+* ``active_core`` / ``disc_resolver`` / ``emulator_sources`` belong to no module
+  of the package. A shortcut carries its appId and nothing about what starts
+  the game, so the sync has no question about a ROM's emulator, its disc or the
+  emulator sources. What starts a game is asked at the start, outside the
+  package (:mod:`services.game_start`).
 * ``renderer_rss`` / ``renderer_gc`` belong to ``session_budget.py``. Its
   contract is that no renderer-RSS **reading** is taken anywhere else in the
   package — every other budget site prices against a reading that module handed
@@ -24,9 +24,8 @@ docstring already makes:
   a unit's covers on the apply path, the reporter asks it to finalise a cover
   path at each chunk's commit, and those are the only two moments a sync run has
   an artwork question. A **two**-owner entry is weaker than a one-owner entry and
-  is not a licence to add a third — the seam was held in three modules until the
-  orchestrator's cover work moved out, and this entry is what stops it drifting
-  back (:mod:`services.library.cover_preparer`).
+  is not a licence to add a third, and this entry is what keeps a third holder
+  out (:mod:`services.library.cover_preparer`).
 
 The scan is AST-shaped and covers the two ways a module takes hold of a seam:
 
@@ -36,15 +35,15 @@ The scan is AST-shaped and covers the two ways a module takes hold of a seam:
 * an **annotation** naming the seam's Protocol type (``ActiveCoreReader``,
   ``RendererRssFn``, …) on a dataclass field, a parameter, or a return.
 
-**A composition root may pass a seam on; it may not use one.** The façade takes
-all four from ``bootstrap`` and hands each to the sub-service that owns it, so
-two shapes are allowed everywhere rather than one file being exempted wholesale:
-a seam attribute that *is* a call's keyword-argument value
-(``ShortcutLaunchResolverConfig(active_core=config.active_core)`` — handed on,
-not held) and a seam annotation on a field of :data:`FACADE_CONFIG_CLASS`, the
-one class ``bootstrap`` delivers into. A façade method that *reaches through*
-the seam (``self._config.active_core.active_emulator_for_rom(...)``) is neither,
-and is a finding — which a blanket file exemption could not tell from wiring.
+**No module but a seam's owner names it.** ``bootstrap/library.py`` builds
+every part and hands each seam straight to its owner's config, so inside the
+package a seam appears only where it is received: the owner's config field and
+the constructor that reads it. Any other mention — a façade or a part handing a
+seam on as a keyword argument, a config of a non-owner declaring it — is a
+finding. The composition root lies outside the scanned tree, and what it wires
+is still checked at the receiving end: a seam handed to the wrong part needs a
+field on that part's config, which is flagged unless that field is both renamed
+and typed through an aliased Protocol (the last blind spot below).
 
 It is a surface-syntax guardrail, not dataflow analysis. What it cannot see:
 
@@ -62,11 +61,10 @@ It is a surface-syntax guardrail, not dataflow analysis. What it cannot see:
 
 The last two are precision in the documented reach rather than a way through:
 whatever the field is called and however its type was imported, the constructor
-that unpacks it reads ``config.<seam>`` outside a keyword argument, and that
-read is flagged. What actually stays on review is a seam reached without ever
-naming it.
+that unpacks it reads ``config.<seam>``, and that read is flagged. What
+actually stays on review is a seam reached without ever naming it.
 
-Exit 0 when every seam is held only by its owner, 1 (one line per offending
+Exit 0 when every seam is held only by its owners, 1 (one line per offending
 site) otherwise.
 """
 
@@ -84,9 +82,9 @@ LIBRARY_DIR = REPO_ROOT / "backend" / "services" / "library"
 # to hold it. A new confinement is a one-line addition here plus its Protocol
 # type in SEAM_PROTOCOLS below.
 SEAM_OWNERS: dict[str, frozenset[str]] = {
-    "active_core": frozenset({"shortcut_launch_resolver.py"}),
-    "disc_resolver": frozenset({"shortcut_launch_resolver.py"}),
-    "emulator_sources": frozenset({"shortcut_launch_resolver.py"}),
+    "active_core": frozenset(),
+    "disc_resolver": frozenset(),
+    "emulator_sources": frozenset(),
     "renderer_rss": frozenset({"session_budget.py"}),
     "renderer_gc": frozenset({"session_budget.py"}),
     "artwork": frozenset({"cover_preparer.py", "reporter.py"}),
@@ -102,11 +100,6 @@ SEAM_PROTOCOLS: dict[str, str] = {
     "RendererGcFn": "renderer_gc",
     "ArtworkManager": "artwork",
 }
-
-# The one config class ``bootstrap`` delivers a seam into. A seam annotation on
-# one of ITS fields is the package's entry point for that seam, not a second
-# holder of it.
-FACADE_CONFIG_CLASS = "LibraryServiceConfig"
 
 
 def _iter_scanned_files(library_dir: Path) -> list[Path]:
@@ -144,28 +137,6 @@ def _annotation_leaf(annotation: ast.expr) -> str | None:
     return None
 
 
-def _passed_on_nodes(tree: ast.AST) -> set[int]:
-    """Node ids a composition root is allowed to name: wiring, not use.
-
-    Two shapes, collected by node identity so nothing else inherits the
-    exemption: an attribute standing as a call's keyword-argument value (the
-    seam handed to a sub-service's config), and an annotation on a field of
-    :data:`FACADE_CONFIG_CLASS` (the seam arriving from ``bootstrap``).
-    """
-    allowed: set[int] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call):
-            allowed.update(id(kw.value) for kw in node.keywords if isinstance(kw.value, ast.Attribute))
-        elif isinstance(node, ast.ClassDef) and node.name == FACADE_CONFIG_CLASS:
-            allowed.update(
-                id(inner)
-                for field in node.body
-                if isinstance(field, ast.AnnAssign)
-                for inner in ast.walk(field.annotation)
-            )
-    return allowed
-
-
 def find_violations(files: list[Path] | None = None) -> list[str]:
     """Return one human-readable line per seam held outside its owner module."""
     if files is None:
@@ -182,21 +153,18 @@ def find_violations(files: list[Path] | None = None) -> list[str]:
             continue
         module = path.relative_to(LIBRARY_DIR).as_posix()
         rel = path.relative_to(REPO_ROOT)
-        passed_on = _passed_on_nodes(tree)
         for node in ast.walk(tree):
-            findings.extend(_node_findings(node, module=module, rel=rel, passed_on=passed_on))
+            findings.extend(_node_findings(node, module=module, rel=rel))
     return sorted(findings)
 
 
-def _node_findings(node: ast.AST, *, module: str, rel: Path, passed_on: set[int]) -> list[str]:
+def _node_findings(node: ast.AST, *, module: str, rel: Path) -> list[str]:
     """Seam violations introduced by a single AST node."""
     findings: list[str] = []
-    if isinstance(node, ast.Attribute) and node.attr in SEAM_OWNERS and id(node) not in passed_on:
+    if isinstance(node, ast.Attribute) and node.attr in SEAM_OWNERS:
         findings.extend(_report(node.attr, node, module=module, rel=rel, held_as=f"holds '....{node.attr}'"))
     for annotation in _annotation_names(node):
         for inner in ast.walk(annotation):
-            if id(inner) in passed_on:
-                continue
             leaf = _annotation_leaf(inner) if isinstance(inner, ast.Name | ast.Attribute) else None
             seam = SEAM_PROTOCOLS.get(leaf) if leaf is not None else None
             if seam is not None:
@@ -209,6 +177,8 @@ def _report(seam: str, node: ast.expr, *, module: str, rel: Path, held_as: str) 
     owners = SEAM_OWNERS[seam]
     if module in owners:
         return []
+    if not owners:
+        return [f"{rel}:{node.lineno}:{node.col_offset} {held_as} — no module of the package holds the '{seam}' seam."]
     owner_list = " / ".join(sorted(owners))
     return [f"{rel}:{node.lineno}:{node.col_offset} {held_as} — the '{seam}' seam is held only by {owner_list}."]
 
@@ -225,7 +195,7 @@ def main(argv: list[str]) -> int:
         print(
             "ERROR: a library-sync seam is held outside its owner module — reach it through the "
             "sub-service that owns it instead of injecting it a second time "
-            "(CLAUDE.md → Invariant register, #1777)."
+            "(docs/architecture/invariants/library-sync.md, #1777)."
         )
         return 1
     print(f"OK: all {len(SEAM_OWNERS)} confined seams are held only by their owners (services/library/).")

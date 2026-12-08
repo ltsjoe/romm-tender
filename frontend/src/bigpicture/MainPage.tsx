@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef, useContext, FC, ReactNode } from "react";
-import { PanelSection, PanelSectionRow, ButtonItem, Field, Focusable, ProgressBar, Spinner } from "@decky/ui";
+import { PanelSection, PanelSectionRow, ButtonItem, Field, Focusable, ProgressBar } from "@decky/ui";
 import { FaCheckCircle, FaTimesCircle, FaExclamationTriangle } from "react-icons/fa";
 import { cancelSync, refreshMigrationState, getSyncStatus, getEmulatorSources, logError } from "../api/backend";
 import { ENTRY_STOP_ATTR, EntryPreferenceContext, preferMarkedChild } from "../utils/entryFocus";
@@ -7,7 +7,7 @@ import { formatTimeAgo } from "../utils/formatters";
 import { pluralize } from "../utils/pluralize";
 import { getSyncProgress, setSyncProgress as setStoredSyncProgress } from "../utils/syncProgress";
 import { useSyncRunView } from "../utils/syncRunView";
-import { useDownloads } from "../utils/downloadStore";
+import { isDownloadUnderWay, useDownloads } from "../utils/downloadStore";
 import { usePendingPreview, getPendingPreviewSnapshot, refreshPendingPreview } from "../utils/pendingPreviewStore";
 import { previewSecondsLeft } from "../utils/previewState";
 import { refreshSyncStats, refreshSyncStatsAfterChange, useSyncStats } from "../utils/syncStatsStore";
@@ -18,7 +18,7 @@ import { requestSyncCancel } from "../utils/syncManager";
 import { useConnectionProbe } from "../utils/connectionProbe";
 import type { BackendFailed, ConnectionFailure } from "../utils/connectionProbe";
 import { mainSourceBanners, type SourceBanner } from "../utils/emulatorSourceWording";
-import { NOTIFICATIONS_UNAVAILABLE_NOTICE, notificationsUnavailable } from "../utils/notificationsHealth";
+import { useStartupMissNotice } from "../utils/startupMissNotice";
 import { VersionErrorCard } from "./VersionErrorCard";
 import { useVersionError } from "../utils/connectionState";
 import { WarningCard } from "./WarningCard";
@@ -36,6 +36,7 @@ import { WithUpdateDot } from "./UpdateDot";
 import type { SyncPreview, SyncProgress, SyncRunKind, SyncStats, NavTarget } from "../types";
 import { detach } from "../utils/detach";
 import { wrapText } from "../utils/textStyles";
+import { Throbber, ThrobberLabel } from "../shared/Throbber";
 
 interface MainPageProps {
   onNavigate: (target: NavTarget) => void;
@@ -87,7 +88,7 @@ export const ConnectionIndicator: FC<{
   if (connected === null) {
     return (
       <>
-        <Spinner width={14} height={14} />
+        <Throbber size="14px" />
         <span style={{ fontSize: "12px", opacity: 0.7 }}>Checking...</span>
       </>
     );
@@ -369,6 +370,7 @@ export const MainPage: FC<MainPageProps> = ({ onNavigate }) => {
   const [sourceBanners, setSourceBanners] = useState<SourceBanner[]>([]);
   const migration = useMigrationStatus();
   const settingsReset = useSettingsResetState();
+  const startupMiss = useStartupMissNotice();
   const tenderFolder = useTenderFolder();
   const playtimeScope = usePlaytimeScopeState();
   const downloads = useDownloads();
@@ -536,9 +538,7 @@ export const MainPage: FC<MainPageProps> = ({ onNavigate }) => {
   };
 
   const activeDownloads = downloads.filter((d) => d.status === "queued" || d.status === "downloading");
-  const completedDownloads = downloads.filter(
-    (d) => d.status === "completed" || d.status === "failed" || d.status === "cancelled",
-  );
+  const completedDownloads = downloads.filter((d) => !isDownloadUnderWay(d));
   const hasDownloads = activeDownloads.length > 0 || completedDownloads.length > 0;
 
   // The conditional slot, absent unless the Sync page has something to report.
@@ -598,14 +598,10 @@ export const MainPage: FC<MainPageProps> = ({ onNavigate }) => {
             </Focusable>
           </PanelSectionRow>
         ))}
-        {notificationsUnavailable() && (
+        {startupMiss && (
           <PanelSectionRow>
             <Focusable onActivate={() => {}}>
-              <WarningCard
-                title={NOTIFICATIONS_UNAVAILABLE_NOTICE.title}
-                message={NOTIFICATIONS_UNAVAILABLE_NOTICE.message}
-                compact
-              />
+              <WarningCard title={startupMiss.title} message={startupMiss.message} compact />
             </Focusable>
           </PanelSectionRow>
         )}
@@ -689,7 +685,7 @@ export const MainPage: FC<MainPageProps> = ({ onNavigate }) => {
                 detach(handleCancel());
               }}
             >
-              {cancelling ? "Cancelling…" : "Cancel Sync"}
+              <ThrobberLabel busy={cancelling}>{cancelling ? "Cancelling…" : "Cancel Sync"}</ThrobberLabel>
             </ButtonItem>
           </PanelSectionRow>
         )}

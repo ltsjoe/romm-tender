@@ -106,7 +106,7 @@ const RowLabel: FC<{ row: PlatformRow; selected: boolean }> = ({ row, selected }
           and goes shifts every name beside it, and the list is meant to be
           scanned down its left edge. */}
       <span
-        data-testid={`bios-dot-${row.slug}`}
+        data-testid={`bios-dot-${row.folder}`}
         style={{
           display: "inline-block",
           width: "8px",
@@ -139,7 +139,9 @@ export const PlatformsTab: FC<{ state: PlatformsPageState }> = ({ state }) => {
   if (state.failed) {
     return (
       <div style={{ padding: "16px", color: "#8f98a0" }}>
-        Could not read your platforms. Check the connection to RomM and open the page again.
+        {state.listingUnreadable
+          ? "RomM answered, but its platform list could not be read. Check your platforms in RomM and open the page again."
+          : "Could not read your platforms. Check the connection to RomM and open the page again."}
       </div>
     );
   }
@@ -150,15 +152,15 @@ export const PlatformsTab: FC<{ state: PlatformsPageState }> = ({ state }) => {
   }
 
   const items: ListDetailItem[] = [];
-  const pushGroup = (slugs: string[], title: string) => {
-    slugs.forEach((slug, index) => {
-      const row = state.rows.get(slug);
+  const pushGroup = (folders: string[], title: string) => {
+    folders.forEach((folder, index) => {
+      const row = state.rows.get(folder);
       if (!row) return;
       items.push({
-        id: slug,
+        id: folder,
         render: (selected: boolean) => (
           <>
-            {index === 0 && <GroupHeading title={title} count={slugs.length} />}
+            {index === 0 && <GroupHeading title={title} count={folders.length} />}
             {/* The marker bar, with room between it and the status dot — flush
                 against the dot it reads as part of it. */}
             <div
@@ -193,7 +195,7 @@ export const PlatformsTab: FC<{ state: PlatformsPageState }> = ({ state }) => {
           that much of the rows' width the buttons do not have. Measured on the
           device through CEF: rows 79.6 → 335.9, buttons 79.9 → 335.9. */}
       <Focusable
-        flow-children="horizontal"
+        flow-children="row"
         style={{ display: "flex", gap: "8px", padding: `4px 0 8px ${ROW_CONTENT_INSET}px` }}
       >
         <DialogButton style={{ flex: 1, minWidth: 0, padding: "8px 0" }} onClick={() => state.setAllSync(true)}>
@@ -229,11 +231,11 @@ export const PlatformsTab: FC<{ state: PlatformsPageState }> = ({ state }) => {
         <ListDetail
           items={items}
           listHeader={listHeader}
-          selectedId={state.selectedSlug}
+          selectedId={state.selectedFolder}
           onSelect={state.select}
           onButtonDown={onButtonDown}
-          renderDetail={(slug) => {
-            const row = slug === null ? undefined : state.rows.get(slug);
+          renderDetail={(folder) => {
+            const row = folder === null ? undefined : state.rows.get(folder);
             if (!row) return <div style={{ padding: "16px", color: "#8f98a0" }}>Pick a platform on the left.</div>;
             return <PlatformDetail row={row} state={state} />;
           }}

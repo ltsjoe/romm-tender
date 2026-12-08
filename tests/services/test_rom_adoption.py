@@ -22,15 +22,13 @@ import pytest
 from _factories import (
     _make_conflict_rules,
     _make_prune_conflicts,
-    _record_operations_at_lease,
     _refused_by_conflict_rule,
 )
 from _spawns import record_spawns
 from fakes.fake_active_core_resolver import FakeActiveCoreResolver
 from fakes.fake_adoption_move import FakeAdoptionMoveStore
-from fakes.fake_disc_resolver import FakeDiscResolver
 from fakes.fake_download_file_store import FakeDownloadFileStore
-from fakes.fake_platform_systems import RETRODECK_SOURCE, FakePlatformSystems
+from fakes.fake_platform_systems import FakePlatformSystems, platform_answer
 from fakes.fake_retrodeck_folders import FakeRetroDeckFolders
 from fakes.fake_romm_api import FakeRommApi
 from fakes.fake_save_backup import FakeSaveBackup
@@ -39,12 +37,12 @@ from fakes.fake_unit_of_work import FakeUnitOfWork, FakeUnitOfWorkFactory
 from fakes.system_time import FakeClock
 
 from domain.adoption_rename import RenameCollisions
-from domain.platform_system import NO_SYSTEM, SWITCHED_OFF, PlatformSystem
+from domain.platform_system import NO_SYSTEM, SEVERAL, SWITCHED_OFF, PlatformKeys, SystemPair, system_key
 from domain.retrodeck_folders import FolderRefused, no_rom_root
 from domain.rom import Rom
 from domain.rom_adoption import TargetOccupied
 from domain.rom_candidates import CANDIDATE_LIMIT, AdoptionCandidates, CandidateVanished, UnusableNamesake
-from domain.rom_install import RomInstall
+from domain.rom_install import InstallOrigin, RomInstall
 from domain.save_answer import build_save_answer, unestablished_answer
 from domain.savestate_location import NoSavestates, SavestateLocation
 from lib.errors import Refused, RommAuthError, RommConnectionError, classify_error
@@ -180,14 +178,8 @@ class Harness:
         self.system_extensions: dict[str, frozenset[str]] = {}
         self.recorder = RomInstallRecorder(
             config=RomInstallRecorderConfig(
-                logger=logging.getLogger("test_rom_adoption"),
                 clock=self.clock,
                 uow_factory=FakeUnitOfWorkFactory(self.uow),
-                system_extensions=lambda system_name, reading=None: self.system_extensions.get(
-                    system_name, frozenset()
-                ),
-                active_core=FakeActiveCoreResolver(default=(None, None)),
-                disc_resolver=FakeDiscResolver(),
             ),
         )
         self.paths = FakeRetroDeckFolders(roms=_ROMS, saves=_SAVES)
@@ -218,11 +210,11 @@ class Harness:
                 install_recorder=self.recorder,
                 m3u_support=lambda system_name: self.m3u_supported,
                 system_extensions=lambda system_name, reading=None: self.system_extensions.get(
-                    system_name, frozenset()
+                    system_key(system_name) or "", frozenset()
                 ),
                 save_locations=self.save_locations,
                 active_core=self.active_core,
-                system_known=lambda system_name: self.known_systems.get(system_name),
+                system_known=lambda system_name: self.known_systems.get(system_key(system_name) or ""),
                 sibling_supersede=lambda: self._supersede,
                 uow_factory=FakeUnitOfWorkFactory(self.uow),
                 loop=loop,
@@ -278,6 +270,7 @@ class Harness:
                     platform_slug="snes",
                     system="snes",
                     installed_at="2026-01-01T00:00:00+00:00",
+                    origin=InstallOrigin.DOWNLOADED,
                 )
             )
 
@@ -483,34 +476,12 @@ class TestReplace:
 
 
 class TestTheAdoptionLease:
-    """A bound ROM's adoption carries an ``adopt_existing_rom`` lease for the frontend's launch-command write.
-
-    An unbound ROM has no shortcut to write to, so its lease would hold off
-    every cleanup until it expired.
-    """
+    """An adoption leaves the prune conflicts as they were, and one its conflict rules refuse records nothing."""
 
     def _stage(self, h, *, app_id: int | None = 1042) -> None:
         h.seed_rom(app_id=app_id)
         h.stage_detail(_single_file_detail())
         h.store.files["/roms/snes/Game.sfc"] = b"x" * 10
-
-    async def test_a_bound_roms_adoption_carries_a_lease(self, h):
-        self._stage(h)
-
-        result = await h.service.adopt_existing_rom(_ROM_ID)
-
-        assert result["success"] is True
-        assert result["prune_lease_token"].startswith("adopt_existing_rom:")
-        assert h.prune_conflicts.conflicting_operations == 1
-
-    async def test_the_lease_is_taken_while_the_adoptions_operation_still_holds(self, h, monkeypatch):
-        """No cleanup can start between the adoption's operation and the lease that outlasts it."""
-        self._stage(h)
-        seen = _record_operations_at_lease(h.prune_conflicts, monkeypatch)
-
-        await h.service.adopt_existing_rom(_ROM_ID)
-
-        assert seen == [["adopt_existing_rom"]]
 
     async def test_an_unbound_roms_adoption_carries_none(self, h):
         self._stage(h, app_id=None)
@@ -554,6 +525,38 @@ class TestAdopt:
         assert install.file_path == "/roms/snes/Game.sfc"
         assert install.rom_dir is None
         assert install.system == "snes"
+        assert (install.origin, install.folder) == (InstallOrigin.RECOGNISED, None)
+
+    async def test_the_folder_is_asked_with_the_pair_the_platform_named_and_the_record_keeps_its_key(self, h):
+        """#2217 D16: a later question names the system as the answer named it; the install record keeps its key."""
+        snes = SystemPair("esde", "snes")
+        h.service._platform_systems = FakePlatformSystems({"snes": snes})
+        h.seed_rom()
+        h.stage_detail(_single_file_detail())
+        h.store.files["/roms/snes/Game.sfc"] = b"x" * 10
+
+        result = await h.service.adopt_existing_rom(_ROM_ID)
+
+        assert result["success"] is True
+        install = h.uow.rom_installs.get(_ROM_ID)
+        assert install is not None
+        assert install.system == "snes"
+        assert snes in h.paths.download_asked
+
+    async def test_a_platform_of_several_systems_adopts_nothing(self, h):
+        """#2225 D8: a download's folder is one system's, so several systems refuse the adoption."""
+        several = (SystemPair("esde", "snes"), SystemPair("esde", "sfc"))
+        h.service._platform_systems = FakePlatformSystems({"snes": several})
+        h.seed_rom()
+        h.stage_detail(_single_file_detail())
+        h.store.files["/roms/snes/Game.sfc"] = b"x" * 10
+
+        with pytest.raises(FolderRefused) as refused:
+            await h.service.adopt_existing_rom(_ROM_ID)
+
+        assert refused.value.reason == "platform_systems_several"
+        assert h.uow.rom_installs.get(_ROM_ID) is None
+        assert h.paths.download_asked == []
 
     async def test_the_rom_is_read_from_rom_m_s_detail_answer(self, h):
         h.seed_rom()
@@ -591,42 +594,47 @@ class TestAdopt:
 
         assert set(h.store.files) == before
 
-    async def test_the_launchable_verdict_uses_the_live_accept_list(self, h):
-        h.seed_rom()
+    async def test_a_file_the_system_does_not_start_is_still_recorded(self, h):
+        # Whether it starts is asked when the game's page reads it (#2195 D26, D28).
+        h.seed_rom(app_id=1042)
         h.system_extensions = {"snes": frozenset({".sfc", ".smc"})}
         h.stage_detail(_single_file_detail(name="Game.pkg"))
         h.store.files["/roms/snes/Game.pkg"] = b"x"
 
-        await h.service.adopt_existing_rom(_ROM_ID)
+        result = await h.service.adopt_existing_rom(_ROM_ID)
 
-        install = h.uow.rom_installs.get(_ROM_ID)
-        assert install is not None
-        assert install.launchable is False
+        assert result["success"] is True
+        assert h.uow.rom_installs.get(_ROM_ID) is not None
 
-    async def test_a_launchable_adopted_install_bakes_the_launch_command(self, h):
+    async def test_an_adoption_answers_its_install_and_records_no_launch_command(self, h):
+        # The shortcut carries its appId; the next start asks with the adopted install.
         h.seed_rom(app_id=1042)
         h.stage_detail(_single_file_detail())
         h.store.files["/roms/snes/Game.sfc"] = b"x"
 
         result = await h.service.adopt_existing_rom(_ROM_ID)
 
-        assert result["app_id"] == 1042
-        assert result["launch_options"].endswith("'/roms/snes/Game.sfc'")
+        assert result == {
+            "success": True,
+            "message": "Using the files already on this device",
+            "file_path": "/roms/snes/Game.sfc",
+            "rom_dir": None,
+        }
         rom = h.uow.roms.get(_ROM_ID)
         assert rom is not None
-        assert rom.applied_launch_options == result["launch_options"]
+        assert rom.shortcut_applied is False
 
-    async def test_an_unbound_rom_records_no_applied_launch_options(self, h):
+    async def test_an_unbound_rom_records_no_applied_shortcut(self, h):
         h.seed_rom(app_id=None)
         h.stage_detail(_single_file_detail())
         h.store.files["/roms/snes/Game.sfc"] = b"x"
 
         result = await h.service.adopt_existing_rom(_ROM_ID)
 
-        assert result["app_id"] is None
+        assert result["success"] is True
         rom = h.uow.roms.get(_ROM_ID)
         assert rom is not None
-        assert rom.applied_launch_options is None
+        assert rom.shortcut_applied is False
 
     async def test_a_vanished_path_is_refused_and_writes_no_row(self, h):
         h.seed_rom()
@@ -778,11 +786,7 @@ class TestAdopt:
             return recorder_record(**kwargs)
 
         h.service._sibling_supersede = lambda: _record_supersede
-        h.service._install_recorder = SimpleNamespace(
-            do_record_install=_record_install,
-            do_resolve_launch_bake=h.recorder.do_resolve_launch_bake,
-            do_record_applied_launch_options=h.recorder.do_record_applied_launch_options,
-        )
+        h.service._install_recorder = SimpleNamespace(do_record_install=_record_install)
 
         assert (await h.service.adopt_existing_rom(_ROM_ID))["success"] is True
 
@@ -1908,7 +1912,7 @@ class TestTheAdmissionRule:
             )
             is None
         )
-        assert h.service.has_adoption_candidate("snes", "Game (USA).sfc") is False
+        assert h.service.has_adoption_candidate(PlatformKeys("snes"), "Game (USA).sfc") is False
 
     async def test_a_real_file_is_still_a_candidate_beside_a_link(self, h):
         h.system_extensions = {"snes": frozenset({".sfc"})}
@@ -1930,7 +1934,7 @@ class TestTheAdmissionRule:
         h.system_extensions = {"snes": frozenset({".sfc"})}
         h.store.links["/roms/snes/Game (U).sfc"] = "/roms/snes/real.sfc"
 
-        assert h.service.has_adoption_candidate("snes", "Game (USA).sfc") is True
+        assert h.service.has_adoption_candidate(PlatformKeys("snes"), "Game (USA).sfc") is True
 
     async def test_downloading_anyway_leaves_the_link_alone(self, h):
         h.system_extensions = {"snes": frozenset({".sfc"})}
@@ -2040,14 +2044,14 @@ class TestSearchableDirectory:
             )
             is None
         )
-        assert h.service.has_adoption_candidate("snes", "Game (USA).sfc") is False
+        assert h.service.has_adoption_candidate(PlatformKeys("snes"), "Game (USA).sfc") is False
 
     async def test_a_real_system_still_answers(self, h):
         h.known_systems = {"snes": True}
         h.system_extensions = {"snes": frozenset({".sfc"})}
         h.store.files["/roms/snes/Game (U).sfc"] = b"x"
 
-        assert h.service.has_adoption_candidate("snes", "Game (USA).sfc") is True
+        assert h.service.has_adoption_candidate(PlatformKeys("snes"), "Game (USA).sfc") is True
 
     async def test_a_source_that_could_not_answer_is_not_a_denial(self, h):
         # ``None`` is "es_systems.xml could not be read", which must not turn the
@@ -2056,7 +2060,7 @@ class TestSearchableDirectory:
         h.system_extensions = {"snes": frozenset({".sfc"})}
         h.store.files["/roms/snes/Game (U).sfc"] = b"x"
 
-        assert h.service.has_adoption_candidate("snes", "Game (USA).sfc") is True
+        assert h.service.has_adoption_candidate(PlatformKeys("snes"), "Game (USA).sfc") is True
 
     async def test_an_unknown_directory_with_no_accept_list_matches_nothing(self, h):
         # The second hole the same check closes: an empty accept-list means
@@ -2066,7 +2070,7 @@ class TestSearchableDirectory:
         h.system_extensions = {}
         h.store.files["/roms/not-a-system/Game (U).sfc"] = b"x"
 
-        assert h.service.has_adoption_candidate("not-a-system", "Game (USA).sfc") is False
+        assert h.service.has_adoption_candidate(PlatformKeys("not-a-system"), "Game (USA).sfc") is False
 
 
 class TestThePlatformsSystemIsAskedOffTheLoop:
@@ -2077,9 +2081,9 @@ class TestThePlatformsSystemIsAskedOffTheLoop:
         platform_systems = FakePlatformSystems()
         original = platform_systems.platform_system
 
-        def recording(platform_slug, *, source=None, reading=None, ask_romm=True):
+        def recording(keys, *, source=None, reading=None, ask_romm=True):
             threads.append(threading.current_thread())
-            return original(platform_slug, source=source, reading=reading, ask_romm=ask_romm)
+            return original(keys, source=source, reading=reading, ask_romm=ask_romm)
 
         platform_systems.platform_system = recording
         h.service._platform_systems = platform_systems
@@ -2109,28 +2113,35 @@ class TestThePlatformsSystemIsAskedOffTheLoop:
 class TestAPlatformWithNoSystem:
     """No system in RetroDECK, so no folder a download would land in to search."""
 
-    @pytest.mark.parametrize("state", [NO_SYSTEM, SWITCHED_OFF])
-    async def test_the_page_finds_no_copy(self, h, state):
+    @pytest.mark.parametrize(
+        ("state", "system"),
+        [
+            (NO_SYSTEM, "snes"),
+            (SWITCHED_OFF, "snes"),
+            (SEVERAL, (SystemPair("esde", "snes"), SystemPair("esde", "sfc"))),
+        ],
+    )
+    async def test_the_page_finds_no_copy(self, h, state, system):
         h.system_extensions = {"snes": frozenset({".sfc"})}
         h.store.files["/roms/snes/Game (U).sfc"] = b"x"
-        platform = PlatformSystem(state, "snes", "SNES", system="snes", source=RETRODECK_SOURCE)
+        platform = platform_answer(state, "snes", system, name="SNES")
         h.service._search._platform_systems = FakePlatformSystems(answers={"snes": platform})
 
-        assert h.service.has_adoption_candidate("snes", "Game (USA).sfc") is False
+        assert h.service.has_adoption_candidate(PlatformKeys("snes"), "Game (USA).sfc") is False
 
     async def test_the_page_never_reads_rom_m_for_the_ids(self, h):
         platform_systems = FakePlatformSystems()
         asked: list[bool] = []
         original = platform_systems.platform_system
 
-        def recording(platform_slug, *, source=None, reading=None, ask_romm=True):
+        def recording(keys, *, source=None, reading=None, ask_romm=True):
             asked.append(ask_romm)
-            return original(platform_slug, source=source, reading=reading, ask_romm=ask_romm)
+            return original(keys, source=source, reading=reading, ask_romm=ask_romm)
 
         platform_systems.platform_system = recording
         h.service._search._platform_systems = platform_systems
 
-        h.service.has_adoption_candidate("snes", "Game (USA).sfc")
+        h.service.has_adoption_candidate(PlatformKeys("snes"), "Game (USA).sfc")
 
         assert asked == [False]
 
@@ -2216,10 +2227,9 @@ class TestSearchUnderBothNames:
         """The payload where the derived name and ``fs_name`` genuinely differ.
 
         ``has_nested_single_file`` is what makes ``resolve_local_file_name`` take
-        the inner file's name; with exactly one file the download still takes the
-        single-file path, so it writes ``Inner Disc.cue`` while ``fs_name`` — and
-        the user's own copy — is named after the game. Without that flag all
-        three wanted names collapse to one string and this class proves nothing.
+        the inner file's name, while ``fs_name`` — and the user's own copy — is
+        named after the game. Without that flag all three wanted names collapse
+        to one string and this class proves nothing.
         """
         h.system_extensions = {"psx": frozenset({".cue"})}
         detail = _single_file_detail(name="Game (USA)", size=10)
@@ -2228,19 +2238,19 @@ class TestSearchUnderBothNames:
         detail["files"] = [{"file_name": "Inner Disc.cue"}]
         return detail
 
-    async def test_the_user_s_copy_is_found_under_the_fs_name(self, h):
+    async def test_the_user_s_flat_copy_is_found_under_the_fs_name_and_cannot_be_used(self, h):
         # The search under the derived name alone finds nothing here: the copy is
-        # named after the game, and no user names a file after the inner disc.
+        # named after the game, and no user names a file after the inner disc. A
+        # game RomM holds as a folder is offered only as a folder (#2732 D2).
         detail = self._nested_single(h)
         h.store.files["/roms/psx/Game (U).cue"] = b"mine"
 
         checking = h.service.check_download_target(detail, "/roms/psx/Inner Disc.cue", replace=False)
 
-        with pytest.raises(AdoptionCandidates) as refused:
+        with pytest.raises(UnusableNamesake) as refused:
             await checking
 
-        assert refused.value.reason == "adoption_candidates"
-        assert [candidate["name"] for candidate in refused.value.details["candidates"]] == ["Game (U).cue"]
+        assert refused.value.reason == "unusable_namesake"
 
     async def test_the_derived_name_still_matches_where_it_is_the_one_on_disk(self, h):
         # The other half: a copy named after the inner file is found too, so
@@ -2250,11 +2260,22 @@ class TestSearchUnderBothNames:
 
         checking = h.service.check_download_target(detail, "/roms/psx/Inner Disc.cue", replace=False)
 
+        with pytest.raises(UnusableNamesake) as refused:
+            await checking
+
+        assert refused.value.reason == "unusable_namesake"
+
+    async def test_the_user_s_folder_copy_is_offered(self, h):
+        detail = self._nested_single(h)
+        h.store.dirs.add("/roms/psx/Game (U)")
+        h.store.files["/roms/psx/Game (U)/Inner Disc.cue"] = b"mine"
+
+        checking = h.service.check_download_target(detail, "/roms/psx/Game (USA)", replace=False)
+
         with pytest.raises(AdoptionCandidates) as refused:
             await checking
 
-        assert refused.value.reason == "adoption_candidates"
-        assert [candidate["name"] for candidate in refused.value.details["candidates"]] == ["Inner Disc (U).cue"]
+        assert [candidate["name"] for candidate in refused.value.details["candidates"]] == ["Game (U)"]
 
     async def test_an_unrelated_file_is_still_not_a_candidate(self, h):
         detail = self._nested_single(h)
@@ -2287,7 +2308,7 @@ class TestSearchLogging:
         h.system_extensions = {"snes": frozenset({".sfc"})}
         h.store.files["/roms/snes/Game (U).sfc"] = b"x"
 
-        h.service.has_adoption_candidate("snes", "Game (USA).sfc")
+        h.service.has_adoption_candidate(PlatformKeys("snes"), "Game (USA).sfc")
 
         (line,) = [entry for entry in h.debug_log if entry.startswith("adopt probe:")]
         assert "dir=/roms/snes" in line
@@ -2298,7 +2319,7 @@ class TestSearchLogging:
         # Every exit from the probe leaves a line, including the ones that give
         # up before reading anything — a probe that logged nothing is a probe
         # that cannot be told apart from one that never ran.
-        h.service.has_adoption_candidate("snes", "")
+        h.service.has_adoption_candidate(PlatformKeys("snes"), "")
 
         (line,) = [entry for entry in h.debug_log if entry.startswith("adopt probe:")]
         assert "slug=snes" in line
@@ -2308,7 +2329,7 @@ class TestSearchLogging:
     async def test_a_name_that_is_only_tags_answers_the_same_way(self, h):
         # It has a name and still nothing to match on, which is the same answer
         # and now the same line.
-        h.service.has_adoption_candidate("snes", "(USA).sfc")
+        h.service.has_adoption_candidate(PlatformKeys("snes"), "(USA).sfc")
 
         (line,) = [entry for entry in h.debug_log if entry.startswith("adopt probe:")]
         assert "name=<empty>" in line
@@ -2323,9 +2344,9 @@ class TestSearchLogging:
         h.system_extensions = {"snes": frozenset({".sfc"})}
         h.store.files["/roms/snes/Example Quest (U).sfc"] = b"x"
 
-        h.service.has_adoption_candidate("snes", "Example Quest (USA).sfc")
-        h.service.has_adoption_candidate("snes", "")
-        h.service.has_adoption_candidate("../escape", "Example Quest (USA).sfc")
+        h.service.has_adoption_candidate(PlatformKeys("snes"), "Example Quest (USA).sfc")
+        h.service.has_adoption_candidate(PlatformKeys("snes"), "")
+        h.service.has_adoption_candidate(PlatformKeys("../escape"), "Example Quest (USA).sfc")
 
         lines = [entry for entry in h.debug_log if entry.startswith("adopt probe:")]
         assert len(lines) == 3
@@ -2499,13 +2520,13 @@ class TestHasAdoptionCandidate:
         h.system_extensions = {"snes": frozenset({".sfc"})}
         h.store.files["/roms/snes/Game (U).sfc"] = b"x"
 
-        assert h.service.has_adoption_candidate("snes", "Game (USA).sfc") is True
+        assert h.service.has_adoption_candidate(PlatformKeys("snes"), "Game (USA).sfc") is True
 
     async def test_a_folder_of_other_games_is_not(self, h):
         h.system_extensions = {"snes": frozenset({".sfc"})}
         h.store.files["/roms/snes/Other Game (USA).sfc"] = b"z"
 
-        assert h.service.has_adoption_candidate("snes", "Game (USA).sfc") is False
+        assert h.service.has_adoption_candidate(PlatformKeys("snes"), "Game (USA).sfc") is False
 
     async def test_a_matching_directory_counts_too(self, h):
         # The page cannot know whether RomM serves this ROM as one file or a
@@ -2514,21 +2535,21 @@ class TestHasAdoptionCandidate:
         h.store.dirs.add("/roms/psx/Game (U)")
         h.store.files["/roms/psx/Game (U)/disc.cue"] = b"x"
 
-        assert h.service.has_adoption_candidate("psx", "Game.zip") is True
+        assert h.service.has_adoption_candidate(PlatformKeys("psx"), "Game.zip") is True
 
     async def test_the_rom_s_own_target_is_not_its_own_candidate(self, h):
         # That is the occupied-target state, which the page answers separately.
         h.system_extensions = {"snes": frozenset({".sfc"})}
         h.store.files["/roms/snes/Game.sfc"] = b"x"
 
-        assert h.service.has_adoption_candidate("snes", "Game.sfc") is False
+        assert h.service.has_adoption_candidate(PlatformKeys("snes"), "Game.sfc") is False
 
     async def test_an_install_row_s_content_is_another_game_s(self, h):
         h.system_extensions = {"snes": frozenset({".sfc"})}
         h.store.files["/roms/snes/Game (U).sfc"] = b"x"
         h.seed_install(rom_id=99, file_path="/roms/snes/Game (U).sfc")
 
-        assert h.service.has_adoption_candidate("snes", "Game (USA).sfc") is False
+        assert h.service.has_adoption_candidate(PlatformKeys("snes"), "Game (USA).sfc") is False
 
     async def test_it_never_reads_an_archive_index(self, h):
         # Ranking evidence is the dialog's cost, not the page's: the page only has
@@ -2543,13 +2564,13 @@ class TestHasAdoptionCandidate:
 
         h.store.list_archive_members = record
 
-        assert h.service.has_adoption_candidate("snes", "Game (USA).zip") is True
+        assert h.service.has_adoption_candidate(PlatformKeys("snes"), "Game (USA).zip") is True
         assert opened == []
 
     async def test_without_a_rom_folder_it_answers_quietly(self, h):
         h.paths.roms = ""
 
-        assert h.service.has_adoption_candidate("snes", "Game (USA).sfc") is False
+        assert h.service.has_adoption_candidate(PlatformKeys("snes"), "Game (USA).sfc") is False
 
     async def test_a_read_that_raises_answers_quietly(self, h, caplog):
         # A search that could not run must never make a game look uninstallable.
@@ -2561,12 +2582,12 @@ class TestHasAdoptionCandidate:
         h.store.list_top_level_names = boom
 
         with caplog.at_level(logging.WARNING):
-            assert h.service.has_adoption_candidate("snes", "Game (USA).sfc") is False
+            assert h.service.has_adoption_candidate(PlatformKeys("snes"), "Game (USA).sfc") is False
 
         assert any("candidate probe failed" in record.message for record in caplog.records)
 
     async def test_an_unsafe_platform_slug_answers_quietly(self, h):
-        assert h.service.has_adoption_candidate("../../etc", "passwd") is False
+        assert h.service.has_adoption_candidate(PlatformKeys("../../etc"), "passwd") is False
 
         # Refused where the directory is derived rather than thrown at the
         # blanket guard, so the log says a probe ran and found nowhere to look —
@@ -3638,3 +3659,37 @@ class TestASingleZipsUnpackedFolder:
         assert result["message"] == (
             "The server does not list what is inside this game's zip, so a folder cannot be confirmed against it"
         )
+
+
+class TestTheDownloadSizeTheDialogShows:
+    """The dialog shows the download's size as what it would fetch (#2732 D5)."""
+
+    @staticmethod
+    def _with_soundtrack() -> dict[str, Any]:
+        return _multi_file_detail(
+            size=1080,
+            files=[
+                {"id": 1, "file_name": "Game.cue", "file_size_bytes": 100, "category": "game"},
+                {"id": 2, "file_name": "Game.bin", "file_size_bytes": 900, "category": "game"},
+                {"id": 3, "file_name": "01.flac", "file_size_bytes": 80, "category": "soundtrack"},
+            ],
+        )
+
+    async def test_an_occupied_path_names_the_size_of_the_files_fetched(self, h):
+        h.store.files["/roms/psx/Game/a.bin"] = b"x"
+        checking = h.service.check_download_target(self._with_soundtrack(), "/roms/psx/Game", replace=False)
+
+        with pytest.raises(TargetOccupied) as refused:
+            await checking
+
+        assert refused.value.details["incoming"]["size_bytes"] == 1000
+
+    async def test_a_found_copy_is_offered_beside_the_size_of_the_files_fetched(self, h):
+        h.store.dirs.add("/roms/psx/Game (U)")
+        h.store.files["/roms/psx/Game (U)/Game.cue"] = b"x"
+        checking = h.service.check_download_target(self._with_soundtrack(), "/roms/psx/Game", replace=False)
+
+        with pytest.raises(AdoptionCandidates) as refused:
+            await checking
+
+        assert refused.value.details["incoming"]["size_bytes"] == 1000

@@ -5,21 +5,27 @@
  * game, and what its trigger shows when a start ends without one.
  */
 
-import { runLaunchGate, type GateVerdict, type LaunchGateOps } from "./launchGate";
+import {
+  runLaunchGate,
+  type GateVerdict,
+  type LaunchGateOps,
+  type SyncFinish,
+  type SyncWaitChoice,
+  type SyncWaitReason,
+} from "./launchGate";
 import { startingSourceOffSentence } from "./emulatorSourceWording";
-import { NO_LAUNCH_TARGET_TOAST_BODY } from "./launchTarget";
 import { announceSaveSync } from "./saveSyncEvents";
 import { showToast } from "./toast";
 import type { SyncConflict } from "../types";
 
 /**
- * The five decisions a game start may have to put to the user, as questions
+ * The six decisions a game start may have to put to the user, as questions
  * rather than widgets. `utils/` owns no UI, so a launch path declares what it
  * needs to ask and its surface supplies the answering dialogs.
  *
  * Asking directly would mean reaching from here into the modal modules, which
  * puts the launch funnel's control flow and its presentation in one knot: every
- * test of a gate branch then has to stand up five modal modules to get at it.
+ * test of a gate branch then has to stand up six modal modules to get at it.
  */
 export interface LaunchPrompts {
   /** Core changed since the last session — proceed with the new core? */
@@ -32,6 +38,12 @@ export interface LaunchPrompts {
   confirmFallbackLaunch(message?: string): Promise<boolean>;
   /** Whether the source that would start the game is switched off could not be checked — start anyway? */
   confirmUncheckedSource(): Promise<boolean>;
+  /**
+   * The pre-launch sync has run past the check's limit — wait longer, give up the start, or play on the local
+   * saves? `finished` settles if the sync answers while the question is open: `ready` turns it into "your saves
+   * are ready" (Play / Cancel), `answered` closes it with `answered`.
+   */
+  askSyncWait(reason: SyncWaitReason, finished: Promise<SyncFinish>): Promise<SyncWaitChoice>;
 }
 
 /**
@@ -39,13 +51,10 @@ export interface LaunchPrompts {
  * at most once per verdict and only on a branch that starts nothing.
  */
 interface VerdictHooks {
-  /** The core-change and unchecked-source questions are asked inside the gate, not here. */
+  /** The core-change, unchecked-source and sync-wait questions are asked inside the gate, not here. */
   prompts: Pick<LaunchPrompts, "resolveConflicts" | "askOfflineDrift" | "confirmFallbackLaunch">;
-  /**
-   * Start the game. Every approving branch ends here; `skipReconfirm` is set
-   * after a check that got no answer in time.
-   */
-  launch(options?: { skipReconfirm?: boolean }): Promise<void>;
+  /** Start the game. Every approving branch ends here. */
+  launch(): Promise<void>;
   /**
    * The start ended without a launch, and the trigger has nothing else to show:
    * the gate aborted (the setup step stopped the start, or the user declined the
@@ -74,6 +83,7 @@ export async function actOnGateVerdict(
 ): Promise<"done" | "retry"> {
   switch (verdict.decision) {
     case "allow":
+    case "play_anyway":
       await hooks.launch();
       return "done";
     case "abort":
@@ -84,11 +94,8 @@ export async function actOnGateVerdict(
         hooks.onMigrationBlocked();
         return "done";
       }
-      // Nothing answers the press itself for a missing launch target (only the
-      // Info tab states it), so a silent bail would read as a dead button; a
-      // switched-off source is stated nowhere on the game page, so the start
+      // A switched-off source is stated nowhere on the game page, so the start
       // says why.
-      if (verdict.reason === "no_launch_target") showToast(NO_LAUNCH_TARGET_TOAST_BODY);
       if (verdict.reason === "source_switched_off") showToast(startingSourceOffSentence(verdict.source));
       hooks.onDeclined();
       return "done";
@@ -116,7 +123,7 @@ export async function actOnGateVerdict(
     }
     case "sync_failed": {
       if (await hooks.prompts.confirmFallbackLaunch(verdict.message)) {
-        await hooks.launch({ skipReconfirm: verdict.noAnswer === true });
+        await hooks.launch();
         return "done";
       }
       hooks.onDeclined();

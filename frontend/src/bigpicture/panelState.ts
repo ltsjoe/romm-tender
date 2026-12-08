@@ -13,6 +13,8 @@ import {
   getInstalledRom,
   getArtworkBase64,
   getSaveSlots,
+  getSaveSyncAvailability,
+  getLocalSaveFiles,
   isSaveTrackingConfigured,
   debugLog,
 } from "../api/backend";
@@ -27,9 +29,12 @@ import type {
   SaveStatus,
   SyncConflict,
   SaveSlotSummary,
+  SaveSyncAvailability,
+  LocalSaveFiles,
   LastKnownSlots,
 } from "../types";
 import { applyRefreshSlotResult } from "../utils/slotState";
+import { biosFieldsFromCache } from "../utils/biosReadState";
 import { detach } from "../utils/detach";
 import { keptArtworkSlot } from "../utils/artworkSlotsStore";
 
@@ -38,6 +43,9 @@ export interface PanelState {
   romId: number | null;
   romName: string;
   platformName: string;
+  /** The folder RomM keeps the game's platform in, which the BIOS tab's presses
+   *  are addressed by; absent or empty until a sync has recorded it. */
+  platformFolder?: string;
   installed: boolean;
   installedRom: InstalledRom | null;
   metadata: RomMetadata | null;
@@ -62,6 +70,15 @@ export interface PanelState {
   // previous emulator against the new emulator's requirements.
   coreInfo: CoreInfo | null;
   saveSyncEnabled: boolean;
+  // Whether this ROM's saves sync (`get_save_sync_availability`): what the SAVES
+  // tab says of them and whether its title is marked (#2149). `null` while no
+  // answer is held — not read yet, or the read failed — and the tab then marks
+  // nothing and shows the slots or the setup as for a game that syncs.
+  saveSyncAnswer: SaveSyncAvailability | null;
+  // This device's save files for the ROM (`get_local_save_files`): what the SAVES
+  // tab lists while save sync is off (#2527 D1). `null` while no answer is held —
+  // not read yet, or the read failed — and the tab then lists nothing.
+  localSaves: LocalSaveFiles | null;
   saveStatus: SaveStatus | null;
   conflicts: SyncConflict[];
   // Why there is no detail to show: `failed` for every miss, the game not being
@@ -183,6 +200,10 @@ export interface PanelReadSeqs {
   slots: number;
   /** `is_save_tracking_configured`, from the slot refresh alone. */
   slotTracking: number;
+  /** `get_save_sync_availability`, from {@link refreshSaveSyncAnswer}. */
+  saveSync: number;
+  /** `get_local_save_files`, from {@link refreshLocalSaves}. */
+  localSaves: number;
   /** `get_bios_status`, from the live re-read every cached-detail fold issues
    *  when the backend marked its BIOS answer stale and from the `bios` event's
    *  re-read — and claimed by the fold itself, see {@link refreshBiosIfStale}. */
@@ -223,6 +244,38 @@ export function refreshSlotState(binding: RomBinding, readSeqs: MutableRefObject
     .catch(() => {});
 }
 
+/** Read whether the ROM's saves sync and fold the answer in. A read that fails
+ *  holds no answer rather than the one from before, which may be about another
+ *  emulator. */
+export async function refreshSaveSyncAnswer(
+  binding: RomBinding,
+  readSeqs: MutableRefObject<PanelReadSeqs>,
+): Promise<void> {
+  const overtaken = takeReadTicket(readSeqs, "saveSync");
+  let answer: SaveSyncAvailability | null = null;
+  try {
+    answer = await getSaveSyncAvailability(binding.romId);
+  } catch (e) {
+    detach(debugLog(`RomMGameInfoPanel: save sync answer error: ${e}`));
+  }
+  if (overtaken()) return;
+  binding.write((prev) => ({ ...prev, saveSyncAnswer: answer }));
+}
+
+/** Read this device's save files for the ROM and fold them in. A read that fails
+ *  holds no answer rather than the one from before. */
+export async function refreshLocalSaves(binding: RomBinding, readSeqs: MutableRefObject<PanelReadSeqs>): Promise<void> {
+  const overtaken = takeReadTicket(readSeqs, "localSaves");
+  let answer: LocalSaveFiles | null = null;
+  try {
+    answer = await getLocalSaveFiles(binding.romId);
+  } catch (e) {
+    detach(debugLog(`RomMGameInfoPanel: local save files error: ${e}`));
+  }
+  if (overtaken()) return;
+  binding.write((prev) => ({ ...prev, localSaves: answer }));
+}
+
 /** Fire-and-forget installed-rom fetch. */
 export function refreshInstalledRomInBackground(binding: RomBinding): Promise<void> {
   return getInstalledRom(binding.romId)
@@ -251,42 +304,6 @@ function refreshMetadataInBackground(binding: RomBinding): Promise<void> {
   return getRomMetadataShared(binding.romId)
     .then((meta) => binding.write((prev) => ({ ...prev, metadata: meta })))
     .catch(() => {});
-}
-
-/** What the BIOS tab's status says when the requirement could not be
- *  established — what {@link biosFieldsFromCache} lays over an answer that ran
- *  and said so (the flag with the `"unknown"` level). `BiosTab` renders the
- *  grey dot off that level, over the sentence `utils/biosSummary.ts` gives a
- *  declined level with no gap it can name. No file rows, because there is
- *  nothing Tender could say about any file; what the answer's own status carries
- *  besides — its emulator entries and delete counts — stands, as on the platform
- *  page. */
-const UNKNOWN_REQUIREMENT_STATUS: BiosStatus = { needs_bios: false, bios_status_unknown: true };
-
-/** The panel's two BIOS fields as a BIOS answer carries them — a cached game
- *  detail or the live `get_bios_status` read below, which ship the identical
- *  shape — or `null` when the payload carries no BIOS answer at all. Which
- *  payloads those are is the wire type's to say (`BiosAnswer` in
- *  `api/backend.ts`); the "unknown" level is an answer and is shown as one.
- *
- *  What a `null` does is each caller's: a live read marks itself failed and
- *  keeps the shown status ({@link foldBiosRead}), a core change keeps the shown
- *  status and reads again (`panelEvents.ts`), and a version switch and the
- *  mount load wait for the live read instead, because what is shown is another
- *  ROM's or nothing.
- *
- *  `bios_level` is computed by the backend (`compute_bios_level`) and threaded
- *  straight through, never re-derived. */
-export function biosFieldsFromCache(cached: BiosAnswer): Pick<PanelState, "biosStatus" | "biosLevel"> | null {
-  if (cached.bios_status_unknown) {
-    if (cached.bios_level !== "unknown") return null;
-    return { biosStatus: { ...cached.bios_status, ...UNKNOWN_REQUIREMENT_STATUS, files: [] }, biosLevel: "unknown" };
-  }
-  if (!cached.bios_status) return null;
-  return {
-    biosStatus: { needs_bios: true, ...cached.bios_status },
-    biosLevel: cached.bios_level ?? null,
-  };
 }
 
 /** Go back for the BIOS answer the cached detail could not give, and fold it in.
@@ -397,6 +414,10 @@ function startBackgroundRefreshes(
     bgPromises.push(refreshPanelCoreInfo(binding));
   }
 
+  if (cached.save_sync_enabled) {
+    bgPromises.push(refreshSaveSyncAnswer(binding, readSeqs));
+  }
+
   return Promise.all(bgPromises);
 }
 
@@ -423,14 +444,20 @@ export function openingTab(appId: number): string {
   return keptArtworkSlot(appId) === null ? "info" : "artwork";
 }
 
+/** The refs the panel's first load fills with the game it found: its ROM, its platform's slug and its folder. */
+export interface LoadedGameRefs {
+  romId: MutableRefObject<number | null>;
+  platformSlug: MutableRefObject<string>;
+  platformFolder: MutableRefObject<string>;
+}
+
 /** Cache-first initial render. Resolves the cached game detail for this appId,
  *  pushes it into PanelState and the game's platform to *onPlatform*, and fires
  *  the background refresh tasks whose results are merged in later. */
 export async function loadData(
   appId: number,
   cancelled: () => boolean,
-  romIdRef: MutableRefObject<number | null>,
-  platformSlugRef: MutableRefObject<string>,
+  refs: LoadedGameRefs,
   readSeqs: MutableRefObject<PanelReadSeqs>,
   setter: Dispatch<SetStateAction<PanelState>>,
   onPlatform: (platformSlug: string) => void,
@@ -449,9 +476,11 @@ export async function loadData(
     const romName = cached.rom_name || "";
     const platformName = cached.platform_name || "";
     const platformSlug = cached.platform_slug || "";
+    const platformFolder = cached.platform_fs_slug || "";
 
-    romIdRef.current = romId;
-    platformSlugRef.current = platformSlug;
+    refs.romId.current = romId;
+    refs.platformSlug.current = platformSlug;
+    refs.platformFolder.current = platformFolder;
     onPlatform(platformSlug);
 
     // Nothing is shown yet on a first render, so a payload carrying no BIOS
@@ -471,6 +500,7 @@ export async function loadData(
       romId,
       romName,
       platformName,
+      platformFolder,
       installed: cached.installed ?? false,
       installedRom: null, // Will be filled by background fetch if installed
       metadata: cached.metadata as RomMetadata | null,
@@ -480,6 +510,8 @@ export async function loadData(
       biosReadFailed: false,
       coreInfo: null, // Will be filled by background fetch (get_platform_core_info)
       saveSyncEnabled: cached.save_sync_enabled ?? false,
+      saveSyncAnswer: null,
+      localSaves: null,
       saveStatus,
       conflicts,
       error: false,
@@ -495,7 +527,7 @@ export async function loadData(
       languages: cached.languages ?? [],
     });
 
-    const binding = bindRom(romId, romIdRef, cancelled, setter);
+    const binding = bindRom(romId, refs.romId, cancelled, setter);
 
     if (cached.save_sync_enabled) {
       refreshSlotState(binding, readSeqs);

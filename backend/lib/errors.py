@@ -152,6 +152,38 @@ class RommRateLimitedError(RommServerError):
         super().__init__(message, status_code=429, url=url, method=method)
 
 
+class RommAcknowledgementNotTaken(RommApiError):
+    """RomM still does not show this device current: after an answer naming other bytes, or two acknowledgements.
+
+    Each request succeeded, so there is no status: RomM answered, and what it
+    recorded is not what was asked.
+    """
+
+    def __init__(self, save_id: int):
+        self.save_id = save_id
+        super().__init__(
+            f"RomM did not record save {save_id} as synced on this device",
+            url=f"/api/saves/{save_id}/downloaded",
+            method="POST",
+        )
+
+
+class RommPlatformListingUnreadable(RommApiError):
+    """RomM answered its platform listing, but not in a form Tender can read.
+
+    The answer is no list, an item of it is no object, or an entry has a folder
+    (``fs_slug``) but no usable ``id`` (#2761 D4); on the firmware read, also an
+    entry whose firmware is no list. RomM answered, so it is no sign
+    that RomM cannot be reached (#2761 D8). Non-retryable: the same answer comes
+    back. Raised with the *detail* alone; the message names the listing.
+    """
+
+    def __init__(self, detail: str):
+        super().__init__(
+            f"RomM's platform list could not be read (/api/platforms): {detail}", url="/api/platforms", method="GET"
+        )
+
+
 class RommConnectionError(RommApiError):
     """Network-level failures: connection refused, DNS failure, reset, etc."""
 
@@ -265,6 +297,15 @@ def _server_error_message(exc: RommServerError) -> str:
     return f"Server error ({exc.status_code or 500}) \u2014 check your RomM server logs"
 
 
+def _unreached_message(exc: RommSSLError | RommTimeoutError | RommConnectionError) -> str:
+    """:func:`classify_error`'s message for a request that never reached RomM."""
+    if isinstance(exc, RommSSLError):
+        return "SSL certificate error \u2014 enable 'Allow Insecure SSL' in settings for self-signed certs"
+    if isinstance(exc, RommTimeoutError):
+        return "Request timed out \u2014 server may be overloaded or network is slow"
+    return "Server unreachable \u2014 check your URL and ensure RomM is running"
+
+
 def _is_client_refusal(exc: Exception) -> bool:
     """Whether *exc* is a RomM error carrying a 4xx status."""
     return isinstance(exc, RommApiError) and exc.status_code is not None and 400 <= exc.status_code < 500
@@ -300,21 +341,8 @@ def classify_error(exc):
         return ErrorCode.AUTH_FAILED.value, "Authentication failed \u2014 check your username and password"
     if isinstance(exc, RommForbiddenError):
         return ErrorCode.AUTH_FAILED.value, "Access denied \u2014 your account lacks permissions for this action"
-    if isinstance(exc, RommSSLError):
-        return (
-            ErrorCode.SERVER_UNREACHABLE.value,
-            "SSL certificate error \u2014 enable 'Allow Insecure SSL' in settings for self-signed certs",
-        )
-    if isinstance(exc, RommTimeoutError):
-        return (
-            ErrorCode.SERVER_UNREACHABLE.value,
-            "Request timed out \u2014 server may be overloaded or network is slow",
-        )
-    if isinstance(exc, RommConnectionError):
-        return (
-            ErrorCode.SERVER_UNREACHABLE.value,
-            "Server unreachable \u2014 check your URL and ensure RomM is running",
-        )
+    if isinstance(exc, RommSSLError | RommTimeoutError | RommConnectionError):
+        return ErrorCode.SERVER_UNREACHABLE.value, _unreached_message(exc)
     if isinstance(exc, RommRateLimitedError):
         return "rate_limited", "RomM is rate-limiting requests \u2014 try again in a moment"
     if isinstance(exc, RommReportedServerError):
@@ -323,10 +351,14 @@ def classify_error(exc):
         return ErrorCode.SERVER_UNREACHABLE.value, _server_error_message(exc)
     if isinstance(exc, RommNotFoundError):
         return ErrorCode.NOT_FOUND.value, "Resource not found on server"
+    if isinstance(exc, RommAcknowledgementNotTaken):
+        return "server_error", "saved on this device, but RomM did not record it yet; the next sync will"
     if isinstance(exc, RommUnsupportedError):
         return ErrorCode.UNSUPPORTED.value, f"This feature requires RomM {exc.min_version} or newer"
     if isinstance(exc, TokenHostMismatchError | TokenUnsendableError):
         return "config_error", _unsent_token_message(exc)
+    if isinstance(exc, RommPlatformListingUnreadable):
+        return "platform_listing_unreadable", str(exc)
     if isinstance(exc, RommSyncDisabledError):
         return (
             "device_sync_disabled",
@@ -438,6 +470,17 @@ class DeviceSyncDisabled(NamedRefused):
     """
 
     reason = "device_sync_disabled"
+
+
+def require_platform_folder(platform_folder: object) -> None:
+    """Refuse ``invalid_value`` for a platform folder that is not a name: not a string, or blank.
+
+    What Tender keeps per platform is keyed by the folder RomM keeps the
+    platform in (its ``fs_slug``); a folder is a name, so a number, RomM's
+    platform id among them, is refused rather than kept as one.
+    """
+    if not isinstance(platform_folder, str) or not platform_folder.strip():
+        raise Refused("invalid_value", f"{platform_folder!r} is not a RomM platform folder")
 
 
 class OperationAbortedError(Exception):

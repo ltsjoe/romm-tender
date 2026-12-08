@@ -111,6 +111,26 @@ _STRANDED_LOG_WORDING = {
 }
 
 
+async def close_without_abandoning(server: asyncio.Server) -> None:
+    """Close *server* without abandoning a connection it has begun to accept.
+
+    An accepted connection becomes a transport only on a later loop turn, and a
+    ``Server.close()`` in between abandons it half-made: outside the server's
+    clients, so nothing closes it. The collector reaching it warns about it as
+    unclosed, and from 3.13 on also raises an unraisable ``TypeError``
+    (python/cpython#109564, fixed by python/cpython#160851). Removing the reader
+    cancels every accept not yet begun, one already queued for this turn
+    included; the yield lets a transport already being built attach, so the
+    caller's closing of the clients reaches it. Closing the clients and waiting
+    for the close are left to the caller.
+    """
+    loop = asyncio.get_running_loop()
+    for listening in server.sockets:
+        loop.remove_reader(listening.fileno())
+    await asyncio.sleep(0)
+    server.close()
+
+
 class HostServer:
     """Binds a loopback port and serves the panel: one file route, one upgrade."""
 
@@ -139,12 +159,6 @@ class HostServer:
         self._port = 0
         self._connection: HostConnection | None = None
         self._panel_present = asyncio.Event()
-        # Summed across connections rather than read off the live one. The case
-        # this counter exists for is a panel and a backend that disagree about
-        # the wire, and the development loop reaches it by swapping the frontend
-        # — which is a NEW connection, so a per-connection count would reset at
-        # exactly the moment it had something to report.
-        self._dropped_by_closed_connections = 0
         # None until the injector is wired: nothing has looked at Steam's context then.
         self._reload_outlook: Callable[[], Awaitable[ReloadOutlook]] | None = None
         self._stranded_sessions: OrderedDict[str, ReloadOutlook] = OrderedDict()
@@ -177,12 +191,6 @@ class HostServer:
     async def wait_connected(self) -> None:
         """Return once a panel is connected — at once, if one already is."""
         await self._panel_present.wait()
-
-    @property
-    def dropped_messages(self) -> int:
-        """How many messages this SERVER could not make sense of, across every connection."""
-        live = self._connection.dropped_messages if self._connection is not None else 0
-        return self._dropped_by_closed_connections + live
 
     def asset_url(self, filename: str) -> str:
         """The complete address *filename* is served at, token included.
@@ -247,13 +255,7 @@ class HostServer:
             self._connection = None
             self._panel_present.clear()
         if self._server is not None:
-            # A connection accepted in the previous tick is still a pending task
-            # building its transport; the yield lets it attach, so the close below
-            # reaches it. One whose accept lands in this same iteration can still
-            # be abandoned half-made, and CPython 3.13 then raises one harmless
-            # unraisable ``TypeError`` when the collector reaches that transport.
-            await asyncio.sleep(0)
-            self._server.close()
+            await close_without_abandoning(self._server)
             # From 3.12.1 ``wait_closed`` waits for every client, so an accepted
             # connection that never sends its request head would hold it open.
             if sys.version_info >= (3, 13):
@@ -269,7 +271,7 @@ class HostServer:
 
         ``asyncio.Server.close_clients()`` is new in 3.13. Without it this server
         reaches only the sockets its handler has begun to serve, and one
-        accepted in the tick before the stop is attached to the listener before
+        accepted in the turn before the stop is attached to the listener before
         its handler runs — so that handler closes its socket on arrival.
         """
         self._closing_clients_by_hand = True
@@ -488,7 +490,6 @@ class HostServer:
             await connection.run()
         finally:
             self._events.detach(sender)
-            self._dropped_by_closed_connections += connection.dropped_messages
             if self._connection is connection:
                 self._connection = None
                 self._panel_present.clear()

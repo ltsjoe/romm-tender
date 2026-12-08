@@ -11,28 +11,10 @@ from, and the fake-RomM seeders the orchestrator and chunk-dispatcher suites
 drive their end-to-end runs through.
 """
 
+from types import EllipsisType
 from unittest.mock import AsyncMock, MagicMock
 
 from services.library.fetcher import _SUPPORTED_VIRTUAL_TYPES
-
-
-def rebind_loop(library_service, loop):
-    """Rebind the event loop on every LibraryService sub-service.
-
-    Five of the façade's sub-services (fetcher, collection fetcher, orchestrator,
-    reporter, session-budget monitor) hold their own ctor-bound ``_loop``. Tests
-    that swap in a mock loop must propagate it to all five so async calls land
-    on the override. ``ShortcutLaunchResolver``, ``LocalLibraryReader``,
-    ``SyncRunRecorder``, ``ChunkDispatcher`` and ``CoverPreparer`` hold none —
-    the first three are synchronous workers their holders offload through
-    *their* loops (the orchestrator's, and for the reader also the fetcher's for
-    the reachable set), and the other two offload nothing themselves.
-    """
-    library_service._fetcher._loop = loop
-    library_service._collection_fetcher._loop = loop
-    library_service._orchestrator._loop = loop
-    library_service._reporter._loop = loop
-    library_service._session_budget._loop = loop
 
 
 def _make_loop_raising(exc):
@@ -78,15 +60,15 @@ def _make_rom(rom_id, name, platform_name, platform_slug="gba"):
         "fs_name": f"{name}.zip",
         "platform_name": platform_name,
         "platform_slug": platform_slug,
+        "platform_fs_slug": platform_slug,
     }
 
 
-def _make_registry_entry(name, platform_name, app_id, platform_slug="gba", applied_launch_options=""):
+def _make_registry_entry(name, platform_name, app_id, platform_slug="gba", shortcut_applied=True):
     """Build a minimal shortcut registry entry.
 
-    ``applied_launch_options`` defaults to ``""`` (the recorded uninstalled
-    placeholder) so an identity-matching fetch with no ``launch_options`` reads as
-    unchanged by the delta-restricted classify (#1383).
+    ``shortcut_applied`` defaults to ``True`` so an identity-matching fetch
+    reads as unchanged by the delta-restricted classify (#1383).
     """
     return {
         "app_id": app_id,
@@ -94,8 +76,9 @@ def _make_registry_entry(name, platform_name, app_id, platform_slug="gba", appli
         "fs_name": f"{name}.zip",
         "platform_name": platform_name,
         "platform_slug": platform_slug,
+        "platform_fs_slug": platform_slug,
         "cover_path": "",
-        "applied_launch_options": applied_launch_options,
+        "shortcut_applied": shortcut_applied,
     }
 
 
@@ -107,13 +90,14 @@ def _page(items):
 def _seed_install(library, rom_id, *, file_path, platform_slug="n64"):
     """Insert a ``RomInstall`` record (with its FK-parent ``Rom``) into the shared UoW."""
     from domain.rom import Rom
-    from domain.rom_install import RomInstall
+    from domain.rom_install import InstallOrigin, RomInstall
 
     with library.uow:
         library.uow.roms.save(
             Rom(
                 rom_id=rom_id,
                 platform_slug=platform_slug,
+                platform_fs_slug=platform_slug,
                 name=f"Game {rom_id}",
                 fs_name=f"game_{rom_id}.z64",
                 shortcut_app_id=None,
@@ -128,6 +112,7 @@ def _seed_install(library, rom_id, *, file_path, platform_slug="n64"):
                 platform_slug=platform_slug,
                 system=platform_slug,
                 installed_at="2025-01-01T00:00:00",
+                origin=InstallOrigin.DOWNLOADED,
             )
         )
 
@@ -141,19 +126,22 @@ def _seed_rom_row(
     name="Game",
     fs_name=None,
     sibling_group_key: str | None = "romm:seed:1",
-    applied_launch_options: str | None = "",
+    shortcut_applied: bool = True,
     cover_source: str | None = None,
+    fs_slug: str | None | EllipsisType = ...,
 ):
     """Insert a bound (or unbound when app_id is None) ROM into the shared fake UoW.
+
+    ``fs_slug`` defaults to *platform_slug*; ``None`` seeds a row no sync has
+    recorded an ``fs_slug`` for.
 
     ``sibling_group_key`` defaults to a non-null value so the incremental-skip
     path treats the registry as already backfilled (#1295); pass ``None`` to
     seed a pre-migration row that must force a full fetch for backfill.
 
-    ``applied_launch_options`` defaults to ``""`` — the recorded uninstalled
-    placeholder — so an uninstalled bound baseline (built launch_options "")
-    reads as unchanged by the delta-restricted classify (#1383); pass ``None`` to
-    seed a pre-migration-015 row (unknown → always "changed").
+    ``shortcut_applied`` defaults to ``True`` so a bound baseline reads as
+    unchanged by the delta-restricted classify (#1383); pass ``False`` to seed
+    a row the sync has not applied (always "changed").
 
     ``cover_source`` is the persisted cover-cache fingerprint (#1386); defaults
     to ``None`` (a pre-migration-016 row — the NULL-adopt path).
@@ -163,6 +151,7 @@ def _seed_rom_row(
     rom = Rom(
         rom_id=rom_id,
         platform_slug=platform_slug,
+        platform_fs_slug=platform_slug if fs_slug is ... else fs_slug,
         name=name,
         fs_name=fs_name if fs_name is not None else f"{name}.z64",
         shortcut_app_id=app_id,
@@ -172,36 +161,28 @@ def _seed_rom_row(
     )
     with library.uow:
         library.uow.roms.save(rom)
-        library.uow.roms.set_applied_launch_options(rom_id, applied_launch_options)
+        library.uow.roms.set_shortcut_applied(rom_id, shortcut_applied)
 
 
-def _use_fake_romm(library, fake_romm_api):
-    """Swap the harness's ``MagicMock`` ``romm_api`` for the seeded fake.
-
-    The two fetchers and the artwork service each hold the ``romm_api`` they
-    were built with, so all three are rebound here.
-    """
-    library.romm_api = fake_romm_api
-    library.sync._fetcher._romm_api = fake_romm_api
-    library.sync._collection_fetcher._romm_api = fake_romm_api
-    library.artwork._romm_api = fake_romm_api
-    return fake_romm_api
-
-
-def _seed_platform(fake_romm_api, *, platform_id, name, slug, roms):
+def _seed_platform(fake_romm_api, *, platform_id, name, slug, roms, fs_slug=None):
     """Seed a platform plus its ROMs on the fake.
 
     ROMs are dicts with at least ``id``/``name``; ``platform_id`` and
-    ``platform_slug``/``platform_name`` are stamped automatically so the
-    fetcher's enrichment loop sees consistent data.
+    ``platform_slug``/``platform_name``/``platform_fs_slug`` are stamped
+    automatically so the fetcher's enrichment loop sees consistent data.
+    ``fs_slug`` defaults to *slug*.
     """
-    fake_romm_api.platforms.append({"id": platform_id, "name": name, "slug": slug, "rom_count": len(roms)})
+    fs_slug = fs_slug or slug
+    fake_romm_api.platforms.append(
+        {"id": platform_id, "name": name, "slug": slug, "fs_slug": fs_slug, "rom_count": len(roms)}
+    )
     for rom in roms:
         rom_id = rom["id"]
         full_rom = {
             "platform_id": platform_id,
             "platform_name": name,
             "platform_slug": slug,
+            "platform_fs_slug": fs_slug,
             **rom,
         }
         fake_romm_api.roms[rom_id] = full_rom
@@ -238,6 +219,7 @@ def _seed_persisted_rom(uow, rom_id, *, app_id, group_key, platform_slug="n64", 
             Rom(
                 rom_id=rom_id,
                 platform_slug=platform_slug,
+                platform_fs_slug=platform_slug,
                 name=f"G{rom_id}",
                 fs_name=f"g{rom_id}.z64",
                 shortcut_app_id=app_id,

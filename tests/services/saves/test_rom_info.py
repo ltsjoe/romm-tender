@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 import pytest
-from fakes.fake_platform_systems import RETRODECK_SOURCE, FakePlatformSystems
+from fakes.fake_platform_systems import FakePlatformSystems, platform_answer
 from fakes.fake_retrodeck_folders import FakeRetroDeckFolders
 from fakes.fake_save_location_reader import FakeSaveLocationReader
 
-from domain.platform_system import NO_SYSTEM, SWITCHED_OFF, PlatformSystem
+from domain.platform_system import NO_SYSTEM, SEVERAL, SWITCHED_OFF, SystemPair
 from domain.retrodeck_folders import GAME_DOWNLOAD, switched_off
 from domain.save_answer import SaveAnswer
 from tests.services.saves._helpers import (
@@ -20,14 +20,24 @@ from tests.services.saves._helpers import (
     make_service,
 )
 
+if TYPE_CHECKING:
+    from fakes.fake_active_core_resolver import FakeActiveCoreResolver
+
+    from domain.platform_system import SystemArgument
+
 
 def _fake(svc) -> FakeSaveLocationReader:
     return cast("FakeSaveLocationReader", svc._rom_info._save_locations)
 
 
-def _asked(svc) -> list[tuple[str, str, str | None]]:
+def _asked(svc) -> list[tuple[SystemArgument, str, str | None]]:
     """Every question the save-location seam was put, as the fake recorded them."""
     return cast("FakeSaveLocationReader", svc._rom_info._save_locations).calls
+
+
+def _resolutions(svc) -> list[int]:
+    """Every resolution of a ROM's entry, as the fake recorded them."""
+    return cast("FakeActiveCoreResolver", svc._rom_info._active_core).emulator_calls
 
 
 def _seed_amiga_inside_content(svc) -> None:
@@ -194,15 +204,23 @@ class TestFindSaveFiles:
         answer = svc._rom_info.save_answer(80)
 
         assert _asked(svc) == []
+        assert _resolutions(svc) == []
         assert answer.state == "unestablished"
         assert answer.syncable is False
 
-    @pytest.mark.parametrize("state", [NO_SYSTEM, SWITCHED_OFF])
-    def test_an_uninstalled_rom_whose_platform_has_no_system_asks_nothing(self, tmp_path, state):
+    @pytest.mark.parametrize(
+        ("state", "system"),
+        [
+            (NO_SYSTEM, "amiga"),
+            (SWITCHED_OFF, "amiga"),
+            (SEVERAL, (SystemPair("esde", "amiga"), SystemPair("esde", "amiga600"))),
+        ],
+    )
+    def test_an_uninstalled_rom_whose_platform_has_no_system_asks_nothing(self, tmp_path, state, system):
         svc, _ = make_service(tmp_path)
         _seed_amiga_inside_content(svc)
         _seed_rom(svc, 80, platform_slug="commodore-amiga", fs_name="Turrican.adf")
-        platform = PlatformSystem(state, "commodore-amiga", "Amiga", system="amiga", source=RETRODECK_SOURCE)
+        platform = platform_answer(state, "commodore-amiga", system, name="Amiga")
         svc._rom_info._platform_systems = FakePlatformSystems(answers={"commodore-amiga": platform})
         folders = svc._rom_info._retrodeck_folders
         asked_folders: list[object] = []
@@ -213,6 +231,7 @@ class TestFindSaveFiles:
 
         assert _asked(svc) == []
         assert asked_folders == []
+        assert _resolutions(svc) == []
         assert answer.state == "unestablished"
         assert answer.syncable is False
 
@@ -224,6 +243,19 @@ class TestFindSaveFiles:
         answer = svc._rom_info.save_answer(999)
 
         assert _asked(svc) == []
+        assert _resolutions(svc) == []
+        assert answer.state == "unestablished"
+        assert answer.syncable is False
+
+    def test_an_uninstalled_rom_with_no_name_asks_nothing(self, tmp_path):
+        # No name, so no extension: there is no path to put the question about.
+        svc, _ = make_service(tmp_path)
+        _seed_rom(svc, 80, platform_slug="commodore-amiga", fs_name="")
+
+        answer = svc._rom_info.save_answer(80)
+
+        assert _asked(svc) == []
+        assert _resolutions(svc) == []
         assert answer.state == "unestablished"
         assert answer.syncable is False
 

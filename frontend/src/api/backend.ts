@@ -1,7 +1,9 @@
 import { endpoint } from "./host";
 import { detach } from "../utils/detach";
 import type {
+  AnsweringSource,
   DataInventory,
+  PlatformSystemAnswer,
   Settings,
   SyncStats,
   SyncRunsAnswer,
@@ -25,9 +27,10 @@ import type {
   BiosLevel,
   EmulatorAnswer,
   OneOfGroupVerdict,
-  BiosStatus,
   BiosFileStatus,
   CoreInfo,
+  EmulatorStart,
+  GameLaunch,
   SystemCoreInfo,
   RomMetadata,
   SaveSyncSettings,
@@ -46,6 +49,8 @@ import type {
   AchievementProgress,
   SaveSlotSummary,
   SaveSetupInfo,
+  SaveSyncAvailability,
+  LocalSaveFiles,
   SlotSavesResponse,
   SwitchSlotResponse,
   SlotDeleteInfo,
@@ -74,6 +79,7 @@ import type {
   AdoptResult,
   VerifyContentResult,
   CustomHeaderEntry,
+  SyncRemoval,
 } from "../types";
 
 export type { EndpointFailure };
@@ -84,6 +90,12 @@ export interface BackendResult {
   reason?: WireReason;
   romm_version?: string;
   prune_lease_token?: string;
+}
+
+/** The server URL save's verdict: a URL typed without a scheme is refused (`scheme_missing`) with
+ *  `completed_url`, the URL with `https://` in front, for the user to confirm. */
+export interface ServerUrlResult extends BackendResult {
+  completed_url?: string;
 }
 
 /**
@@ -189,6 +201,8 @@ export interface BiosAnswer {
         active_core_label?: string | null;
         cached_at?: number;
         files?: BiosFileStatus[];
+        platform_system?: PlatformSystemAnswer | null;
+        emulator_source?: AnsweringSource | null;
       } & EmulatorAnswer)
     | null;
   bios_level?: BiosLevel | null;
@@ -201,6 +215,9 @@ export interface CachedGameDetail extends BiosAnswer {
   rom_id?: number;
   rom_name?: string;
   platform_slug?: string;
+  /** The folder RomM keeps the game's platform in, as the last sync recorded it;
+   *  `null` until a sync has. The BIOS tab's presses are addressed by it. */
+  platform_fs_slug?: string | null;
   platform_name?: string;
   installed?: boolean;
   save_sync_enabled?: boolean;
@@ -224,11 +241,6 @@ export interface CachedGameDetail extends BiosAnswer {
   revision?: string;
   tags?: string[];
   is_main_sibling?: boolean;
-  // Server-reported ROM size in bytes (#1395), surfaced so the game-detail UI
-  // can show the space a download needs. Optional/null when the size is unknown
-  // (a pre-migration row or a not-yet-re-applied platform); the frontend hides
-  // the size in that case.
-  fs_size_bytes?: number | null;
   // Whether RomM held a file for the ROM at the last sync. False for one whose
   // file left RomM's disk and for a physical game; absent reads as having one.
   has_file_on_disk?: boolean;
@@ -270,7 +282,7 @@ export interface CachedGameDetail extends BiosAnswer {
 // for back-compat with existing import sites.
 export { getCachedGameDetail, invalidateCachedGameDetail } from "../utils/cachedGameDetailStore";
 export const getSettings = endpoint<[], Settings>("get_settings");
-export const saveServerUrl = endpoint<[string, boolean], BackendResult>("save_server_url");
+export const saveServerUrl = endpoint<[string, boolean], ServerUrlResult>("save_server_url");
 export const saveCustomHeaders = endpoint<[CustomHeaderEntry[]], CustomHeadersResult>("save_custom_headers");
 export const connectWithCredentials = endpoint<[string, string, string, boolean], BackendResult>(
   "connect_with_credentials",
@@ -369,6 +381,13 @@ export const adoptExistingRom = endpoint<[number, string | null, CollisionChoice
  * location.
  */
 export const verifyExistingContent = endpoint<[number, string | null], VerifyContentResult>("verify_existing_content");
+/**
+ * What a download of this ROM would fetch, in bytes, read from RomM now: the
+ * game's own files, leaving its manuals, soundtracks and other extras on the
+ * server — or the whole game where the request could not name the files.
+ * `size_bytes` is `null` where RomM states none.
+ */
+export const getDownloadSize = endpoint<[number], { size_bytes: number | null } | EndpointFailure>("get_download_size");
 export const cancelDownload = endpoint<[number], BackendResult>("cancel_download");
 export const pauseDownload = endpoint<[number], BackendResult>("pause_download");
 /**
@@ -400,20 +419,23 @@ export interface LocalDriftAnswer {
   stranding: SaveStranding;
 }
 export const checkLocalDrift = endpoint<[number], LocalDriftAnswer>("check_local_drift");
-export type RelaunchOptionsResult =
+/**
+ * `prepare_game_start` result: the next start of the game's shortcut has its command handed to the launcher
+ * (#2221 D15), and `launch_options` — the shortcut's appId — are what the shortcut is set to before it starts
+ * (D16), under the lease in `prune_lease_token`. A refusal stops the start; `cannot_start` carries the `start`
+ * it comes to, which the panel words as the game page does (D2, D20).
+ */
+export type GameStartResult =
   | { success: true; app_id: number; launch_options: string; prune_lease_token: string }
-  | { success: false; reason: WireReason; message: string }
-  | null;
-export const getRomRelaunchOptions = endpoint<[number], RelaunchOptionsResult>("get_rom_relaunch_options");
+  | { success: false; reason: WireReason; message: string; start?: EmulatorStart };
+export const prepareGameStart = endpoint<[number], GameStartResult>("prepare_game_start");
 /**
  * `stop_running_game` result. On success the counts describe what the backend's
- * stop ladder did to the instance running the ROM it was called for: `stopped`
+ * stop ladder did to the processes of the ROM it was called for: `stopped`
  * processes received the polite stop request and `force_killed` of them had to
- * be killed after the grace window. Two failures the caller distinguishes:
- * `reason: "not_running"` — nothing of RetroDECK's was alive, which the caller
- * treats as "the overlay was stale", not as an error; and
- * `reason: "game_not_running"` — RetroDECK is alive but no instance is running
- * this ROM, so the backend signalled nothing rather than end another game.
+ * be killed after the grace window. `reason: "not_running"` — nothing runs
+ * under the ROM's shortcut — is the failure the caller treats as "the overlay
+ * was stale", not as an error.
  */
 export interface StopGameResult {
   success: boolean;
@@ -438,15 +460,17 @@ export interface ForgetDownloadResult {
   reason?: WireReason;
   /** With `file_present`: the recorded file or folder found on disk. */
   path?: string;
-  prune_lease_token?: string;
 }
 export const forgetDownload = endpoint<[number], ForgetDownloadResult>("forget_download");
-export const getPlatforms = endpoint<[], { success: boolean; platforms: PlatformSyncSetting[] }>("get_platforms");
+export const getPlatforms = endpoint<[], { success: boolean; platforms: PlatformSyncSetting[]; reason?: WireReason }>(
+  "get_platforms",
+);
+// The toggle is keyed by the platform's fs_slug (#2452 D8).
 // `reason` and `message` only come with a failure: both answer a bare
 // `{success: true}`, so a caller reading either on the success shape reads
 // `undefined`.
 export const savePlatformSync = endpoint<
-  [number, boolean],
+  [string, boolean],
   { success: boolean; reason?: WireReason; message?: string }
 >("save_platform_sync");
 export const setAllPlatformsSync = endpoint<[boolean], { success: boolean; reason?: WireReason; message?: string }>(
@@ -488,6 +512,7 @@ export const setQamEntryPosition = endpoint<
   { success: boolean; reason?: WireReason; message?: string }
 >("set_qam_entry_position");
 export const getRegistryPlatforms = endpoint<[], { platforms: RegistryPlatform[] }>("get_registry_platforms");
+// Keyed by the platform's fs_slug (#2452 D11).
 export const removePlatformShortcuts = endpoint<
   [string],
   {
@@ -756,6 +781,14 @@ export const reportRemovalResults = endpoint<
   [(string | number)[], string | null],
   { success: boolean; message: string }
 >("report_removal_results");
+/**
+ * The shortcuts a sync removed that the panel saw gone from Steam, stale and converged apart: their rows are
+ * unbound, and a converged one's Steam Input setting is reset and its grid images deleted.
+ */
+export const reportSyncRemovals = endpoint<
+  [SyncRemoval[], SyncRemoval[]],
+  { success: boolean; message: string; unbound_count?: number }
+>("report_sync_removals");
 /** Disown leases stranded by a previous frontend context; called once per JS context, at panel start. */
 export const releaseOrphanedPruneLeases = endpoint<[], { success: boolean; released: number }>(
   "release_orphaned_prune_leases",
@@ -775,17 +808,15 @@ export const uninstallAllRoms = endpoint<
   [],
   {
     success: boolean;
-    // The removal path always carries removed_count/errors/app_ids — success
-    // is False on a PARTIAL failure (some deletions failed) but the payload
-    // stays. A refusal by the update, migration, sync or prune rule answers
-    // success/reason/message with NO payload, so a missing app_ids is the
+    // The removal path always carries removed_count/errors — success is False
+    // on a PARTIAL failure (some deletions failed) but the payload stays. A
+    // refusal by the update, migration, sync or prune rule answers
+    // success/reason/message with NO payload, so a missing removed_count is the
     // refusal discriminant.
     removed_count?: number;
     errors?: { rom_id: string; error: string }[];
-    app_ids?: number[];
     reason?: WireReason;
     message?: string;
-    prune_lease_token?: string | null;
   }
 >("uninstall_all_roms");
 export const saveSgdbApiKey = endpoint<[string], { success: boolean; message: string }>("save_sgdb_api_key");
@@ -796,11 +827,18 @@ export const applySteamInputSetting = endpoint<[], { success: boolean; message: 
 // Whether RomM's firmware listing could be read — nothing about any platform.
 // A platform's state costs a live per-system reading, so it is asked for one
 // platform at a time below, for every platform the page's own list shows.
+//
+// Every platform-scoped firmware call below takes the platform twice: its slug,
+// by which the backend finds its system and emulator pick, and the folder RomM
+// keeps it in (its `fs_slug`), which Tender's firmware store is kept by; an
+// empty folder is refused, never replaced by the slug.
 export const getFirmwareStatus = endpoint<[], FirmwareStatus>("get_firmware_status");
-export const getPlatformFirmwareStatus = endpoint<[string], PlatformFirmwareStatus>("get_platform_firmware_status");
+export const getPlatformFirmwareStatus = endpoint<[string, string], PlatformFirmwareStatus>(
+  "get_platform_firmware_status",
+);
 // The ROM is the game whose page started the download, whose install record names
 // the system its files are linked for; `null` from the platform page.
-export const downloadAllFirmware = endpoint<[string, number | null], FirmwareDownloadResult | EndpointFailure>(
+export const downloadAllFirmware = endpoint<[string, string, number | null], FirmwareDownloadResult | EndpointFailure>(
   "download_all_firmware",
 );
 // The emulator is the identity the page shows — the files fetched are what IT
@@ -809,7 +847,7 @@ export const downloadAllFirmware = endpoint<[string, number | null], FirmwareDow
 // game whose page asked, whose install record names the system the requirement is
 // read and linked for; `null` from the platform page.
 export const downloadRequiredFirmware = endpoint<
-  [string, string | null, number | null],
+  [string, string, string | null, number | null],
   FirmwareDownloadResult | EndpointFailure
 >("download_required_firmware");
 // One row's Download button. Addressed by the file's name in RomM and by the id of
@@ -820,19 +858,21 @@ export const downloadRequiredFirmware = endpoint<
 // system the game's install record names where a game's page asked (the ROM),
 // `null` from the platform page.
 export const downloadPlatformFirmwareFile = endpoint<
-  [string, string, number | null, number | null],
+  [string, string, string, number | null, number | null],
   FirmwareDownloadResult | EndpointFailure
 >("download_platform_firmware_file");
 // Brings a platform's links up to date in every enabled source and downloads
 // nothing; the ROM is the game whose page asked, whose install record names the
 // system, `null` from the platform page. Asked after the page is shown, and after
 // an emulator switch.
-export const updateBiosLinks = endpoint<[string, number | null], BiosLinkResult | EndpointFailure>("update_bios_links");
+export const updateBiosLinks = endpoint<[string, string, number | null], BiosLinkResult | EndpointFailure>(
+  "update_bios_links",
+);
 // "Replace…" on a row: the file at the place goes to the backup folder and
 // Tender's copy is linked there. Addressed by the place the row named, read for
 // the system the game's install record names where a game's page asked (the
 // ROM), `null` from the platform page.
-export const replaceBiosFile = endpoint<[string, string, number | null], BiosReplaceResult | EndpointFailure>(
+export const replaceBiosFile = endpoint<[string, string, string, number | null], BiosReplaceResult | EndpointFailure>(
   "replace_bios_file",
 );
 // What the resolver knows a library file's content as, by its MD5 — slow for
@@ -840,46 +880,18 @@ export const replaceBiosFile = endpoint<[string, string, number | null], BiosRep
 export const identifyLibraryFirmware = endpoint<[string], FirmwareIdentification | EndpointFailure>(
   "identify_library_firmware",
 );
-export const checkPlatformBios = endpoint<[string], BiosStatus>("check_platform_bios");
 export const getBiosStatus = endpoint<[number], BiosAnswer>("get_bios_status");
-/**
- * A single shortcut whose baked `launch_options` must be confirm-set after a
- * per-platform core change. The backend returns one entry per installed + bound
- * ROM on the platform (minus per-game-overridden ROMs); the frontend fans out
- * `setLaunchOptionsConfirmed(app_id, launch_options)` over the list.
- */
-export interface RebakeItem {
-  app_id: number;
-  launch_options: string;
-}
-
-export const setSystemCore = endpoint<
-  [string, string],
-  | {
-      success: true;
-      rebake_items?: RebakeItem[];
-      prune_lease_token?: string;
-    }
-  | EndpointFailure
->("set_system_core");
+// A per-platform core change touches no shortcut: the next start of each game
+// that follows the platform asks with it.
+// The slug finds the system, the fs_slug the platform whose pick it is (#2452 D11).
+export const setSystemCore = endpoint<[string, string, string], { success: true } | EndpointFailure>("set_system_core");
 
 /**
- * Result of pinning / clearing a per-game emulator override. On success for an
- * installed + bound ROM, the backend re-bakes and returns the fresh
- * `launch_options` (the `-e`-wrapped command for a pin, the plain command for a
- * clear) plus the shortcut's `app_id` — the frontend confirm-sets them via
- * `setLaunchOptionsConfirmed`. Both are absent/None when the ROM is uninstalled
- * or unbound (no shortcut to update). Its refusals:
+ * Result of pinning / clearing a per-game emulator override. It touches no
+ * shortcut: the next start asks with the new pin. Its refusals:
  * docs/architecture/core-emulator-selection.md.
  */
-export type GameCoreApplyResult =
-  | {
-      success: true;
-      launch_options?: string;
-      app_id?: number | null;
-      prune_lease_token?: string;
-    }
-  | EndpointFailure;
+export type GameCoreApplyResult = { success: true } | EndpointFailure;
 
 // Per-game override (epic #945). Keyed by rom_id — the DB pin survives
 // uninstall/reinstall (roms.emulator_override). set_game_core pins a label;
@@ -892,10 +904,13 @@ export const clearGameCore = endpoint<[number], GameCoreApplyResult>("clear_game
 // core reflects the per-game DB override when one is pinned, else the platform
 // default.
 export const getPlatformCoreInfo = endpoint<[number], CoreInfo>("get_platform_core_info");
+/** Whether each emulator entry starts the installed game, for its emulator menu (#2195 D22). */
+export const getEmulatorLaunches = endpoint<[number], GameLaunch[]>("get_emulator_launches");
 // The platform-keyed twin (#1815): the Library page's Platforms detail asks it
 // once per selected platform. Distinct from getPlatformCoreInfo, which layers a
 // ROM's own pin on top and so cannot answer for a platform with no synced ROM.
-export const getSystemCoreInfo = endpoint<[string], SystemCoreInfo>("get_system_core_info");
+// Asked with the slug and the fs_slug, as setSystemCore is.
+export const getSystemCoreInfo = endpoint<[string, string], SystemCoreInfo | EndpointFailure>("get_system_core_info");
 
 /** Every detected emulator source, in the user's order, with its health and its switch. */
 export const getEmulatorSources = endpoint<[], EmulatorSourcesListing>("get_emulator_sources");
@@ -967,17 +982,14 @@ export interface DiscSelection {
 
 /**
  * Result of pinning / clearing a disc selection. On success the backend persists
- * the pick (or NULL when clearing back to the default) and re-bakes the
- * `launch_options` for the now-selected disc — the frontend confirm-sets it via
- * `setLaunchOptionsConfirmed`. `selected` echoes the now-effective pin (null when
- * cleared). Its refusals: docs/architecture/core-emulator-selection.md.
+ * the pick (or NULL when clearing back to the default), which the next start
+ * opens. `selected` echoes the now-effective pin (null when cleared). Its
+ * refusals: docs/architecture/core-emulator-selection.md.
  */
 export type SelectDiscResult =
   | {
       success: true;
-      launch_options?: string;
       selected?: string | null;
-      prune_lease_token?: string;
     }
   | EndpointFailure;
 
@@ -994,8 +1006,9 @@ export const selectDisc = endpoint<[number, string | null], SelectDiscResult>("s
  * version's own region/language/revision/tag attributes. `synced` is false for a
  * version that exists on the server but has no local row yet (selecting it
  * persists one); `installed` marks a downloaded version; `active` is the bound
- * version the Download button fetches; `is_default` marks the version the
- * resolution chain + Preferred-region setting would pick as the default.
+ * version the Download button fetches; `is_default` marks every version RomM
+ * holds as the default (its `is_main_sibling` flag) and nothing else — none
+ * where RomM holds no default.
  * `switchable` is false for a RomM sibling whose metadata match conflicts with
  * this game's — a locally-synced ROM under a different group key (#1359) or a
  * not-yet-synced sibling carrying a different id at the group's canonical source
@@ -1003,9 +1016,15 @@ export const selectDisc = endpoint<[number, string | null], SelectDiscResult>("s
  * reject it; every other row is switchable (#1368). `vanished` is a separate,
  * ephemeral liveness verdict: RomM answered 404 for that exact local id during
  * this list load. The retained row stays visible but cannot be selected.
- * `no_file` marks a version RomM holds no file for: it is never the default,
- * and the row is selectable only when the version is installed here. The
- * backend always sends it; absent reads as having a file.
+ * `no_file` marks a version RomM holds no file for: the row is selectable only
+ * when the version is installed here. The
+ * backend always sends it; absent reads as having a file. `bound_elsewhere`
+ * marks a version another shortcut of this game is on — switch_version refuses
+ * it by the same rule — so the row is never selectable; the backend always
+ * sends it, and absent reads as on no other shortcut. `hidden` marks a version
+ * the user hid in RomM: the row stays selectable, since a hidden version of a
+ * game with a visible one keeps the game's shortcut; the backend always sends
+ * it, and absent reads as not hidden.
  */
 export interface VersionInfo {
   rom_id: number;
@@ -1022,6 +1041,8 @@ export interface VersionInfo {
   switchable: boolean;
   vanished: boolean;
   no_file?: boolean;
+  bound_elsewhere?: boolean;
+  hidden?: boolean;
 }
 
 /**
@@ -1048,17 +1069,13 @@ export interface VersionList {
 
 /**
  * Success outcome of a version switch (uniform across all switch paths, #1298).
- * The binding moved to `rom_id`; `launch_options` is the target install's full
- * Steam launch command when `target_installed`, or `""` for an uninstalled
- * target (the ADR-0009 placeholder). The frontend confirm-writes `launch_options`
- * onto the shortcut identified by `app_id` — even when blank, so the shortcut
- * never keeps the old version's command.
+ * The binding of the shortcut identified by `app_id` moved to `rom_id`; its
+ * launch options stay its appId, and the next start asks for `rom_id`'s command.
  */
 export interface SwitchVersionSuccess {
   success: true;
   rom_id: number;
   target_installed: boolean;
-  launch_options: string;
   app_id: number;
   prune_lease_token?: string;
 }
@@ -1085,7 +1102,7 @@ export interface SwitchVersionUnsyncedSaves {
 /**
  * Other canonical `{success, reason, message}` failures — `not_found` (unknown
  * appId), `not_in_group` (the target's metadata match conflicts with this game's),
- * `bound_elsewhere` (a grandfathered duplicate),
+ * `bound_elsewhere` (another shortcut of this game is on the target),
  * `invalid_target` (a server-only target the aggregate rejects),
  * `download_in_progress` (a group download is running — cancel it first),
  * `version_vanished` (RomM definitively no longer has the target),
@@ -1282,16 +1299,19 @@ export const getMetadataCachePage = endpoint<[number, number], { items: Record<s
   "get_metadata_cache_page",
 );
 export const getAppIdRomIdMap = endpoint<[], Record<string, number>>("get_app_id_rom_id_map");
-export type InstalledRelaunchOptionsResult =
+/**
+ * Every bound shortcut whose launch options in Steam's shortcut file are not its
+ * appId, with the value it must carry, under an `installed_reconcile` lease when
+ * there are any.
+ */
+export type BoundLaunchOptionsResult =
   | {
       success: true;
       items: { app_id: number; launch_options: string }[];
       prune_lease_token: string | null;
     }
   | { success: false; reason: WireReason; message: string };
-export const getInstalledRelaunchOptions = endpoint<[], InstalledRelaunchOptionsResult>(
-  "get_installed_relaunch_options",
-);
+export const getBoundLaunchOptions = endpoint<[], BoundLaunchOptionsResult>("get_bound_launch_options");
 
 /** The icon `saveShortcutIcon` wrote: its path, and what `reportSgdbSlotArtwork` records for it. */
 export interface SavedShortcutIcon {
@@ -1335,6 +1355,23 @@ export const preLaunchSync = endpoint<
     reason?: WireReason;
   }
 >("pre_launch_sync");
+
+/** Which save-sync run holds the device while a start's sync waits for it (`GateHolder`, backend `_gate.py`). */
+export type PreLaunchSyncHolder = "sync_all" | "post_exit" | "rom_sync" | "pre_launch";
+
+/** What a game's sync before a start is doing (`PreLaunchState`, backend `sync_engine/_pre_launch.py`). */
+export type PreLaunchSyncState =
+  | { state: "idle" }
+  | { state: "waiting_for_sync"; holder: PreLaunchSyncHolder }
+  | { state: "waiting_for_rom" }
+  | { state: "syncing" };
+export const preLaunchSyncState = endpoint<[number], PreLaunchSyncState>("pre_launch_sync_state");
+
+/**
+ * Stop every sync before a start of the ROM, and a Sync All Saves Now's or a Sync Saves' sync of it, but no sync of
+ * another ROM; `stopped` says whether a sync before a start was under way.
+ */
+export const stopPreLaunchSync = endpoint<[number], { success: true; stopped: boolean }>("stop_pre_launch_sync");
 export const syncRomSaves = endpoint<
   [number],
   {
@@ -1348,12 +1385,26 @@ export const syncRomSaves = endpoint<
     reason?: WireReason;
   }
 >("sync_rom_saves");
+/** A game a sweep or a platform's delete passed over because it was running. */
+export interface SkippedRunningGame {
+  rom_id: number;
+  name: string;
+}
 export const syncAllSaves = endpoint<
   [],
-  { success: boolean; message: string; synced: number; conflicts: number; reason?: WireReason }
+  {
+    success: boolean;
+    message: string;
+    synced: number;
+    conflicts: number;
+    reason?: WireReason;
+    skipped_running?: SkippedRunningGame[];
+  }
 >("sync_all_saves");
+/** The last argument is true only from the launch check, before the game starts; the backend then lets a
+ *  game Steam still lists through, as it does the sync before a start. */
 export const resolveSyncConflict = endpoint<
-  [number, string, number, "keep_local" | "use_server"],
+  [number, string, number, "keep_local" | "use_server", boolean],
   {
     success: boolean;
     message?: string;
@@ -1380,17 +1431,34 @@ export type SaveSlotsResult =
   { success: true; slots: SaveSlotSummary[]; active_slot: string | null } | SaveSlotsFailure;
 export const getSaveSlots = endpoint<[number], SaveSlotsResult>("get_save_slots");
 export const getSlotSaves = endpoint<[number, string], SlotSavesResponse | EndpointFailure>("get_slot_saves");
+// A switch whose backups stopped partway, naming the saves it had already moved
+// into `.romm-backup`.
+export interface SwitchSlotStopped {
+  success: false;
+  reason: WireReasonSubset<"switch_stopped">;
+  message: string;
+  set_aside: string[];
+}
 // `files` names the changed local saves on a `pending_uploads` refusal.
-export type SwitchSlotResult = SwitchSlotResponse | (EndpointFailure & { files?: string[] });
+export type SwitchSlotResult =
+  | SwitchSlotResponse
+  | SwitchSlotStopped
+  | (Omit<EndpointFailure, "reason"> & { reason: Exclude<WireReason, "switch_stopped">; files?: string[] });
 export const switchSlot = endpoint<[number, string], SwitchSlotResult>("switch_slot");
 
 export const getSlotDeleteInfo = endpoint<[number, string], SlotDeleteInfo | EndpointFailure>("get_slot_delete_info");
 export const deleteSlot = endpoint<[number, string], DeleteSlotResult | EndpointFailure>("delete_slot");
 
-export const isSaveTrackingConfigured = endpoint<[number], { configured: boolean; active_slot: string | null }>(
-  "is_save_tracking_configured",
-);
+export const isSaveTrackingConfigured = endpoint<
+  [number],
+  { configured: boolean; active_slot: string | null; setup_needed: boolean }
+>("is_save_tracking_configured");
 export const getSaveSetupInfo = endpoint<[number], SaveSetupInfo>("get_save_setup_info");
+// No device registration and no save listing: what the SAVES tab says of a game's saves (#2149), and the wizard's
+// question while the panel holds RomM as unreachable (#2153 D6).
+export const getSaveSyncAvailability = endpoint<[number], SaveSyncAvailability>("get_save_sync_availability");
+// No device registration and no request to RomM: what the SAVES tab lists while save sync is off (#2527 D1).
+export const getLocalSaveFiles = endpoint<[number], LocalSaveFiles>("get_local_save_files");
 // confirm_slot_choice(rom_id, chosen_slot, migrate, migrate_from_slot, use_server_on_conflict):
 // `chosen_slot` must be a non-empty named slot — legacy `slot:null` confirmation
 // is retired (#1276), so an empty/`null` target is rejected by the backend's
@@ -1480,27 +1548,6 @@ export type ShortcutLaunchOptions =
 export type ShortcutFileRefusal = EndpointFailure & { reason: WireReasonSubset<"shortcut_file_unreadable"> };
 
 export const getShortcutLaunchOptions = endpoint<[number[]], ShortcutLaunchOptions>("get_shortcut_launch_options");
-
-/**
- * What only the process hosting this backend knows about its own run.
- *
- * `failed_startup_steps` names the start-up repairs that did not finish — each
- * is reported and counted rather than being fatal, so a repair that fails on
- * every start would otherwise live only in a log file. `dropped_messages`
- * counts protocol messages the backend could not act on, summed over every
- * connection this backend has served rather than the live one: it keeps the
- * connection rather than closing it, so a panel and backend that disagree about
- * the wire would otherwise show as nothing at all — and reconnecting is exactly
- * what a frontend swap does. Both are states, read when the panel opens, which
- * is why neither is an event.
- */
-export interface HostStatus {
-  port: number;
-  failed_startup_steps: string[];
-  dropped_messages: number;
-}
-
-export const getHostStatus = endpoint<[], HostStatus>("get_host_status");
 
 // Durable "re-sign-in for cross-device playtime" notice. The backend persists a
 // flag when a playtime reconcile is rejected because the Client API Token lacks
@@ -1808,9 +1855,11 @@ export const finalizeGameSession = endpoint<[number], SessionFinalizeResult | En
 export const deleteLocalSaves = endpoint<[number], { success: boolean; deleted_count: number; message: string }>(
   "delete_local_saves",
 );
-export const deletePlatformSaves = endpoint<[string], { success: boolean; deleted_count: number; message: string }>(
-  "delete_platform_saves",
-);
+// Keyed by the platform's fs_slug, as countPlatformSaves is (#2452 D11).
+export const deletePlatformSaves = endpoint<
+  [string],
+  { success: boolean; deleted_count: number; message: string; skipped_running?: SkippedRunningGame[] }
+>("delete_platform_saves");
 /** How many local save files a platform holds — the read half of
  *  `deletePlatformSaves`, walking the same path without deleting. The Library
  *  page's platform detail asks it once per selection, beside the core read. */
@@ -1820,13 +1869,13 @@ export const countPlatformSaves = endpoint<[string], { count: number }>("count_p
 export type BiosDeleteResult =
   | { success: true; deleted_count: number; message: string; kept?: BiosKeptLink[] }
   | (EndpointFailure & { deleted_count?: number });
-export const deletePlatformBios = endpoint<[string], BiosDeleteResult>("delete_platform_bios");
+export const deletePlatformBios = endpoint<[string, string], BiosDeleteResult>("delete_platform_bios");
 /** One row's Delete button — the per-file twin of `deletePlatformBios`, sharing
  *  its authorisation rather than restating it. Addressed by the file's name in
  *  RomM (`delete_name`): the store file and every link of Tender's to it go, or
  *  an older download at the path its record holds. A name Tender holds nothing
  *  under removes nothing. Offer it only where the row says `deletable`. */
-export const deleteBiosFile = endpoint<[string, string], BiosDeleteResult>("delete_bios_file");
+export const deleteBiosFile = endpoint<[string, string, string], BiosDeleteResult>("delete_bios_file");
 
 // Save version history endpoints
 export const savesListFileVersions = endpoint<[number, string, string], ListFileVersionsResult>(

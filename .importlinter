@@ -27,11 +27,10 @@ forbidden_modules =
 # ...and the other direction, which is the half that rots without a check. The
 # first service that wants to send an event would reach in here for the sink,
 # and from then on the composition root would no longer be the only place that
-# knows a transport exists. ``main.py`` and ``check.py``, the two entry points,
-# are the modules allowed to know, and neither is a package, so nothing in this
-# list can name them.
-[importlinter:contract:nobody-imports-the-host]
-name = Only the entry point may import the host
+# knows a transport exists. The list names the application's packages, so a
+# module outside them — an entry point, a test, a dev script — is not covered.
+[importlinter:contract:no-layer-imports-the-host]
+name = The application's layers must not import the host
 type = forbidden
 source_modules =
     services
@@ -154,6 +153,7 @@ modules =
     services.active_core_resolver
     services.artwork
     services.connection
+    services.controller_focus
     services.cores
     services.data_inventory
     services.disc
@@ -163,18 +163,23 @@ modules =
     services.firmware
     services.game_detail
     services.game_process
+    services.game_start
     services.leftover_tmp_cleanup
     services.library
     services.metadata
     services.migration
+    services.platform_picks
+    services.platform_refiling
+    services.platform_switches
     services.platform_systems
     services.playtime
     services.prune
     services.prune_leases
-    services.relaunch_options_resolver
+    services.ps3_folder_naming
     services.rom_adoption
     services.rom_install_recorder
     services.rom_removal
+    services.running_games
     services.saves
     services.session_lifecycle
     services.settings

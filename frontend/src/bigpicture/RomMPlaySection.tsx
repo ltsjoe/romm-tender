@@ -1,9 +1,9 @@
 /**
  * RomMPlaySection — the game page's play section, mimicking Steam's native
  * PlaySection: the play row (CustomPlayButton, the disc and version pickers,
- * the info items, and the gear buttons at the far right), under the save
- * content-dir warning and VanishedVersionBanner, which are why the root is a
- * Fragment. The info items, for example:
+ * the info items, and the gear buttons at the far right), with the
+ * VanishedVersionBanner above it and the emulator notes below it as siblings,
+ * which is why the root is a Fragment. The info items, for example:
  *
  *   [▶ Play ▾]   LAST PLAYED    PLAYTIME    ACHIEVEMENTS    BIOS
  *                24. Jan.       14 Hours    🏆 12/40        🔴 <bios_label>
@@ -12,7 +12,7 @@
  * the item is built.
  */
 
-import { useState, useEffect, FC, Fragment, type ReactElement } from "react";
+import { useState, useEffect, useRef, FC, Fragment, type ReactElement } from "react";
 import { showToast } from "../utils/toast";
 import {
   ConfirmModal,
@@ -31,53 +31,44 @@ import { CustomPlayButton } from "./CustomPlayButton";
 import { DiscSelector } from "./DiscSelector";
 import { VersionPicker } from "./VersionPicker";
 import { VanishedVersionBanner } from "./VanishedVersionBanner";
-import { WarningCard } from "./WarningCard";
+import { Muted, SELECTION_ACCENT } from "./layout/pane";
+import { platformSystemNotes } from "../utils/emulatorSourceWording";
+import { activeEmulatorNote, isNotEstablished } from "../utils/emulatorInstallation";
 import { useTriggerHandler } from "./emulatorStepping";
 import { useBumperHandler, usePlayRowRef } from "./tabStepping";
-import { applyAutomaticArtwork, applyTabSlotImage, cancelArtworkApply } from "../utils/artwork";
+import { cancelArtworkApply } from "../utils/artwork";
 import { settleArtworkGame } from "../utils/artworkGameChange";
-import { isKnownWithoutSgdbGame, loadArtworkSlots, useArtworkSlotsChanges } from "../utils/artworkSlotsStore";
+import { isKnownWithoutSgdbGame, useArtworkSlotsChanges } from "../utils/artworkSlotsStore";
 import { CHOOSE_GAME_FIRST } from "../utils/artworkTabWording";
 import { useAutoArtwork } from "../utils/autoArtwork";
-import { artworkApplyMessage } from "../utils/artworkApplyMessage";
 import { hasAnySaveConflict } from "../utils/saveStatus";
 import { scrollToTop } from "../utils/scrollHelpers";
 import { getEventTarget } from "../utils/events";
-import {
-  testConnection,
-  probeReachability,
-  getSgdbResolution,
-  getRomMetadata,
-  isEndpointFailure,
-  refreshCoverArtwork,
-  setArtworkSlotAutomatic,
-  refreshSgdbArtwork,
-  deleteLocalSaves,
-  debugLog,
-} from "../api/backend";
+import { testConnection, probeReachability, debugLog } from "../api/backend";
 import { isStrandedPanelFailure } from "../api/host";
 import { executeManualSaveSync } from "../utils/manualSaveSync";
+import { executeDeleteLocalSaves } from "../utils/saveSlotFlow";
+import { DELETE_LOCAL_SAVES_DESCRIPTION, DELETE_LOCAL_SAVES_TITLE } from "../utils/saveSlotWording";
 import { executeRomUninstall } from "../utils/romUninstall";
-import {
-  capturePruneLeaseAdmission,
-  isPruneLeaseCancellation,
-  mountPruneLeaseOwner,
-  releasePruneLeasesByOwner,
-} from "../utils/pruneLease";
+import { executeRefreshArtwork } from "../utils/artworkRefresh";
+import { executeRefreshMetadata } from "../utils/metadataRefresh";
+import { mountPruneLeaseOwner, releasePruneLeasesByOwner } from "../utils/pruneLease";
 import { executeGameCoreChange } from "../utils/coreOverride";
-import { emulatorName } from "../utils/emulatorEntries";
+import {
+  frontendChoiceSentence,
+  pickPointerFor,
+  startRefusal,
+  startRemarkSentences,
+  vanishedPickSentence,
+} from "../utils/emulatorStart";
+import { launchNotes } from "../utils/gameLaunch";
+import { askEntryLaunches } from "../utils/emulatorLaunches";
 import { useGamePlaytime } from "../utils/playtimeReconcile";
 import { buildEmulatorMenu } from "../utils/emulatorMenu";
 import { formatBytes } from "../utils/formatters";
 import { BIOS_MISSING_RED } from "../utils/biosColor";
 import { timeoutMs } from "../utils/playSection";
-import {
-  getGameDetail,
-  noteSaveSyncDisplay,
-  refreshCoreAndBios,
-  refreshSaveStatus,
-  useGameDetail,
-} from "../utils/gameDetailStore";
+import { getGameDetail, refreshCoreAndBios, refreshSaveStatus, useGameDetail } from "../utils/gameDetailStore";
 
 /** How long the authoritative connection check may run before the wait itself is
  *  worth a log line. It is NOT a deadline after which the server counts as
@@ -132,88 +123,6 @@ async function readAndBroadcastSaveStatus(appId: number, isCancelled: () => bool
   }
 }
 
-/** What reloading the cover came to: why it failed, `null` once reloaded, and whether it is Tender's SteamGridDB pick. */
-interface CoverReload {
-  failure: string | null;
-  steamGridDb: boolean;
-}
-
-/**
- * Reload RomM's cover for *romId* and hand it to Steam — where RomM has none, Tender's pick from SteamGridDB's covers,
- * downloaded anew and set (#2381 D23, D25) — and tell the game info panel.
- */
-async function refreshRommCover(romId: number, appId: number): Promise<CoverReload> {
-  // Re-download the RomM cover, rename to {app_id}p.png, and patch
-  // cover_path on the registry row so the game info panel can render the
-  // refreshed image.
-  const coverResult = await refreshCoverArtwork(romId).catch(
-    (
-      e,
-    ): {
-      success: boolean;
-      reason?: WireReason | "exception";
-      message: string;
-      cover_path?: string;
-      prune_lease_token?: string;
-    } => {
-      detach(debugLog(`refreshCoverArtwork rejected: ${e}`));
-      return { success: false, reason: "exception", message: "the request did not complete" };
-    },
-  );
-  let steamGridDb = false;
-  if (coverResult.success) {
-    await setRommCoverInSteam(romId, appId, coverResult.prune_lease_token);
-  } else {
-    detach(debugLog(`refreshCoverArtwork failed: ${coverResult.reason} — ${coverResult.message}`));
-    if (coverResult.reason !== "no_cover") return { failure: coverResult.message, steamGridDb };
-    const failure = await setSteamGridDbCover(romId, appId);
-    if (failure !== null) return { failure: failure ?? coverResult.message, steamGridDb };
-    steamGridDb = true;
-  }
-  // Notify the game info panel so it can re-render the cover image.
-  globalThis.dispatchEvent(
-    new CustomEvent("romm_data_changed", {
-      detail: { type: "cover_refreshed", rom_id: romId },
-    }),
-  );
-  return { failure: null, steamGridDb };
-}
-
-/**
- * Hand Steam the RomM cover the backend just reloaded, under the lease the reload answered with, as the ARTWORK tab's
- * Automatic sets RomM's cover: the grid file alone shows only after Steam restarts. A write that fails is logged; the
- * reload stands.
- */
-async function setRommCoverInSteam(romId: number, appId: number, leaseToken: string | undefined): Promise<void> {
-  if (!leaseToken) return;
-  const outcome = await applyTabSlotImage(
-    romId,
-    appId,
-    "cover",
-    { status: "cover", prune_lease_token: leaseToken },
-    false,
-  ).catch((e: unknown) => {
-    detach(debugLog(`Refresh Artwork: RomM's cover for appId ${appId} was not handed to Steam: ${e}`));
-    return null;
-  });
-  if (outcome === "refused") detach(debugLog(`Refresh Artwork: Steam refused RomM's cover for appId ${appId}`));
-}
-
-/**
- * Set the cover back to automatic for a game RomM has no cover for, which serves Tender's pick from SteamGridDB, and
- * hand it to Steam. `null` once Steam took it; why not otherwise, `undefined` where no answer came.
- */
-async function setSteamGridDbCover(romId: number, appId: number): Promise<string | null | undefined> {
-  const answer = await setArtworkSlotAutomatic(romId, "cover").catch((e: unknown) => {
-    detach(debugLog(`Refresh Artwork: the SteamGridDB cover for rom ${romId} was not served: ${e}`));
-    return null;
-  });
-  if (!answer) return undefined;
-  if (isEndpointFailure(answer)) return answer.message;
-  const outcome = await applyTabSlotImage(romId, appId, "cover", answer, false);
-  return outcome === "set" ? null : "Steam did not take the cover from SteamGridDB";
-}
-
 interface RomMPlaySectionProps {
   appId: number;
 }
@@ -229,8 +138,7 @@ import { registerConnectionHeartbeat } from "../utils/connectionHeartbeat";
 import { useMigrationStatus } from "../utils/migrationStore";
 import { useStrandedAnswer } from "../utils/strandedPanelStore";
 import { detach } from "../utils/detach";
-import type { WireReason } from "../types/reasons";
-import { announceSaveSync } from "../utils/saveSyncEvents";
+import { announceCoreChange } from "../utils/coreChangedEvent";
 
 // S3776 is raised on the declaration line, so its NOSONAR must stay there. prettier-ignore stops
 // Prettier from relocating the trailing comment into the body (which would break the suppression).
@@ -247,6 +155,12 @@ export const RomMPlaySection: FC<RomMPlaySectionProps> = ({ appId }) => { // NOS
   // save sync, BIOS, core selection — comes from the per-appId store, which owns
   // the reads and the romm_data_changed fold for all of them (#993).
   const detail = useGameDetail(appId);
+  // The ROM the page shows now, read when an answer lands: a version switch
+  // re-points it, and an answer asked for the version before is dropped.
+  const shownRomId = useRef(detail.romId);
+  useEffect(() => {
+    shownRomId.current = detail.romId;
+  }, [detail.romId]);
   const fileMissing = detail.fileMissingAt !== null;
   // Badge derives from the shared store so it appears/disappears live on any
   // reachability signal (mount check, a failed/succeeded call, or the offline
@@ -490,77 +404,15 @@ export const RomMPlaySection: FC<RomMPlaySectionProps> = ({ appId }) => { // NOS
     }
     const romId = detail.romId;
     setActionPending("artwork");
-    const admission = capturePruneLeaseAdmission(`game-detail:${appId}`);
-    let coverFailure: string | null = null;
-    let coverFromSteamGridDb = false;
-    const say = (sgdbResult: string) => {
-      if (!coverFailure || coverFailure === sgdbResult) {
-        showToast(sgdbResult);
-        return;
-      }
-      showToast(`${sgdbResult.replace(/\.$/, "")}. The RomM cover could not be updated: ${coverFailure}`);
-    };
     try {
-      // What each slot is decides what Refresh Artwork may replace: the cover
-      // only on automatic, the SteamGridDB slots only on automatic, never a
-      // slot the user chose or one set in Steam (#2381 D6).
-      const slots = await loadArtworkSlots(appId, romId);
-      if (!slots) {
-        showToast("Failed to refresh artwork");
-        return;
-      }
-      if (slots.game.sgdb_id === null) {
-        showToast(CHOOSE_GAME_FIRST);
-        return;
-      }
-      if (slots.slots.some((row) => row.slot === "cover" && row.state === "automatic")) {
-        const reload = await refreshRommCover(romId, appId);
-        coverFailure = reload.failure;
-        coverFromSteamGridDb = reload.steamGridDb;
-      }
-
-      const resolution = await getSgdbResolution(romId).catch((e): null => {
-        detach(debugLog(`getSgdbResolution rejected: ${e}`));
-        return null;
+      await executeRefreshArtwork({
+        romId,
+        appId,
+        leaseOwner: `game-detail:${appId}`,
+        tag: "handleRefreshArtwork",
       });
-      if (!resolution) {
-        say("Failed to refresh artwork");
-        return;
-      }
-      if (isEndpointFailure(resolution)) {
-        say(resolution.message);
-        return;
-      }
-
-      switch (resolution.decision) {
-        case "no_api_key":
-          say("Set a SteamGridDB API key in Settings first");
-          break;
-        case "resolved": {
-          const refreshed = await refreshSgdbArtwork(romId, resolution.sgdb_id);
-          if (isEndpointFailure(refreshed)) {
-            say(refreshed.message);
-            break;
-          }
-          say(artworkApplyMessage(await applyAutomaticArtwork(romId, appId), coverFromSteamGridDb));
-          break;
-        }
-        case "needs_pick":
-          // The game is chosen in the ARTWORK tab alone (#2381 D3).
-          say(CHOOSE_GAME_FIRST);
-          break;
-      }
-    } catch (e) {
-      // Leaving the game page cancels the artwork continuation mid-apply — that is
-      // teardown, not a refresh failure, so it must not toast at the next surface.
-      if (isPruneLeaseCancellation(e, admission)) {
-        detach(debugLog(`handleRefreshArtwork: continuation was cancelled: ${e}`));
-        return;
-      }
-      say("Failed to refresh artwork");
     } finally {
       setActionPending(null);
-      detach(loadArtworkSlots(appId, romId));
     }
   };
 
@@ -568,13 +420,7 @@ export const RomMPlaySection: FC<RomMPlaySectionProps> = ({ appId }) => { // NOS
     if (actionPending || !detail.romId) return;
     setActionPending("metadata");
     try {
-      await getRomMetadata(detail.romId);
-      showToast("Metadata refreshed");
-      globalThis.dispatchEvent(
-        new CustomEvent("romm_data_changed", { detail: { type: "metadata", rom_id: detail.romId } }),
-      );
-    } catch {
-      showToast("Failed to refresh metadata");
+      await executeRefreshMetadata(detail.romId);
     } finally {
       setActionPending(null);
     }
@@ -596,10 +442,8 @@ export const RomMPlaySection: FC<RomMPlaySectionProps> = ({ appId }) => { // NOS
     try {
       await executeRomUninstall({
         romId: detail.romId,
-        appId,
         romName: detail.romName,
         leaseOwner: `game-detail:${appId}`,
-        context: "Game detail uninstall",
         tag: "handleUninstall",
       });
     } finally {
@@ -612,8 +456,8 @@ export const RomMPlaySection: FC<RomMPlaySectionProps> = ({ appId }) => { // NOS
     const romId = detail.romId;
     showModal(
       <ConfirmModal
-        strTitle="Delete Local Saves"
-        strDescription="This will delete local save files for this game. Make sure saves are synced to RomM first — the next sync will re-download them from the server."
+        strTitle={DELETE_LOCAL_SAVES_TITLE}
+        strDescription={DELETE_LOCAL_SAVES_DESCRIPTION}
         strOKButtonText="Delete"
         strCancelButtonText="Cancel"
         onOK={() => {
@@ -621,17 +465,7 @@ export const RomMPlaySection: FC<RomMPlaySectionProps> = ({ appId }) => { // NOS
             (async () => {
               setActionPending("deletesaves");
               try {
-                const result = await deleteLocalSaves(romId);
-                if (result.success) {
-                  showToast(result.message);
-                  // Directly update the shown status — no local saves remain
-                  noteSaveSyncDisplay(appId, romId, { status: "none", label: "No saves", last_sync_check_at: null });
-                  announceSaveSync(romId);
-                } else {
-                  showToast(result.message || "Failed to delete saves");
-                }
-              } catch {
-                showToast("Failed to delete saves");
+                await executeDeleteLocalSaves(appId, romId);
               } finally {
                 setActionPending(null);
               }
@@ -644,23 +478,21 @@ export const RomMPlaySection: FC<RomMPlaySectionProps> = ({ appId }) => { // NOS
 
   /** Refresh the core badge + BIOS state from their dedicated paths and notify
    *  sibling components after a successful override pin/clear. */
-  const refreshCoreDisplay = async (platformSlug: string) => {
+  const refreshCoreDisplay = async (platformFolder: string | undefined) => {
     await refreshCoreAndBios(appId);
-    globalThis.dispatchEvent(
-      new CustomEvent("romm_data_changed", { detail: { type: "core_changed", platform_slug: platformSlug } }),
-    );
+    announceCoreChange(platformFolder);
   };
 
   const handleChangeGameCore = async (coreLabel: string) => {
     const romId = detail.romId;
     if (!romId || !detail.platformSlug) return;
-    const platformSlug = detail.platformSlug;
+    const platformFolder = detail.platformFolder;
     await executeGameCoreChange({
       romId,
       coreLabel,
-      coreName: emulatorName(detail.emulators, coreLabel),
+      coreName: coreLabel,
       leaseOwner: `game-detail:${appId}`,
-      onSuccess: () => refreshCoreDisplay(platformSlug),
+      onSuccess: () => refreshCoreDisplay(platformFolder),
       logTag: "handleChangeGameCore",
     });
   };
@@ -668,12 +500,12 @@ export const RomMPlaySection: FC<RomMPlaySectionProps> = ({ appId }) => { // NOS
   const handleResetGameCore = async () => {
     const romId = detail.romId;
     if (!romId || !detail.platformSlug) return;
-    const platformSlug = detail.platformSlug;
+    const platformFolder = detail.platformFolder;
     await executeGameCoreChange({
       romId,
       coreLabel: null,
       leaseOwner: `game-detail:${appId}`,
-      onSuccess: () => refreshCoreDisplay(platformSlug),
+      onSuccess: () => refreshCoreDisplay(platformFolder),
       logTag: "handleResetGameCore",
     });
   };
@@ -681,15 +513,21 @@ export const RomMPlaySection: FC<RomMPlaySectionProps> = ({ appId }) => { // NOS
   const showCoreMenu = (e: Event) => {
     // Both pickers share the builder in utils/emulatorMenu. The game-detail menu
     // carries the "Use System Override" reset item (the only clear path, #211);
-    // every bakeable emulator entry PINS the per-game override.
+    // every entry the menu offers PINS the per-game override. For an
+    // installed game it also asks, as it opens, whether each entry can start it.
+    const romId = detail.romId;
+    const launches =
+      detail.installed && romId ? askEntryLaunches(romId, () => shownRomId.current === romId) : undefined;
     showContextMenu(
       buildEmulatorMenu({
         emulators: detail.emulators,
         emulatorDataAvailable: detail.emulatorDataAvailable,
         emulatorDataReason: detail.emulatorDataReason,
+        emulatorDataSystem: detail.emulatorDataSystem,
         emulatorSource: detail.emulatorSource,
         emulatorPlatformSystem: detail.emulatorPlatformSystem,
         activeLabel: detail.activeCoreLabel,
+        activeColor: SELECTION_ACCENT,
         platformCoreLabel: detail.platformCoreLabel,
         followSystem: {
           hasGameOverride: detail.hasGameOverride,
@@ -700,6 +538,7 @@ export const RomMPlaySection: FC<RomMPlaySectionProps> = ({ appId }) => { // NOS
         onPick: (label) => {
           detach(handleChangeGameCore(label));
         },
+        launches,
       }),
       getEventTarget(e),
     );
@@ -813,13 +652,14 @@ export const RomMPlaySection: FC<RomMPlaySectionProps> = ({ appId }) => { // NOS
   }
 
   // Space Required (#1395) — the download footprint, shown only for an
-  // uninstalled ROM whose size is known. Placed FIRST to match Steam's native
-  // game detail: an uninstalled title leads with "Space Required" ahead of Last
-  // Played / Playtime, and the cell disappears once the ROM is on disk. Being
-  // first also keeps it clear of the romm-info-items nowrap + overflow:hidden
-  // clip, which drops cells from the right edge.
-  if (!detail.installed && detail.fsSizeBytes != null) {
-    infoItems.push(infoItem("space-required", "SPACE REQUIRED", formatBytes(detail.fsSizeBytes)));
+  // uninstalled ROM whose size is above 0: RomM states 0 for a ROM it holds no
+  // file for, and a size of 0 requires nothing. Placed FIRST to match Steam's
+  // native game detail: an uninstalled title leads with "Space Required" ahead
+  // of Last Played / Playtime, and the cell disappears once the ROM is on disk.
+  // Being first also keeps it clear of the romm-info-items nowrap +
+  // overflow:hidden clip, which drops cells from the right edge.
+  if (!detail.installed && detail.downloadSizeBytes != null && detail.downloadSizeBytes > 0) {
+    infoItems.push(infoItem("space-required", "SPACE REQUIRED", formatBytes(detail.downloadSizeBytes)));
   }
 
   // Last Played
@@ -925,6 +765,47 @@ export const RomMPlaySection: FC<RomMPlaySectionProps> = ({ appId }) => { // NOS
     );
   }
 
+  // Why the game cannot start — its emulator cannot, or its file does not
+  // start with that emulator (#2195 D2): Play is disabled, and the same
+  // sentence stands behind the warning sign on a line of its own under the
+  // row's controls, inside the play row. Not on a stranded panel, and not for a
+  // download whose file is missing, where the row says that instead. A verdict
+  // that lets the game start but has something to say stands on that line
+  // with Play left on.
+  // Where the page's check itself went wrong, nothing is said below Play: the
+  // notification said what went wrong, and a press asks again (#2195 D33).
+  const canPick = pickPointerFor("menu", detail.emulators, detail.activeCoreLabel);
+  const gameLaunch = detail.gameLaunch ?? null;
+  const startCheckFailed = !stranded && !fileMissing && detail.startCheck?.state === "failed";
+  const emulatorRefusal =
+    stranded || fileMissing || startCheckFailed || detail.emulatorStart === null
+      ? null
+      : startRefusal(detail.emulatorStart, gameLaunch, canPick, detail.emulatorSource);
+  const startNotes =
+    stranded || fileMissing || startCheckFailed || emulatorRefusal !== null
+      ? []
+      : [
+          ...launchNotes(gameLaunch, detail.emulatorSource),
+          ...startRemarkSentences(detail.emulatorStart?.remarks),
+          ...platformSystemNotes(detail.emulatorPlatformSystem),
+        ];
+
+  const warningLine = (testId: string, text: string) => (
+    <div
+      data-testid={testId}
+      style={{
+        display: "flex",
+        alignItems: "center",
+        gap: "6px",
+        fontSize: "12px",
+        color: "#ffaa00",
+      }}
+    >
+      <FaExclamationTriangle size={12} style={{ flexShrink: 0 }} />
+      <span>{text}</span>
+    </div>
+  );
+
   const playSectionRow = (
     <Focusable
       key="play-row"
@@ -933,7 +814,7 @@ export const RomMPlaySection: FC<RomMPlaySectionProps> = ({ appId }) => { // NOS
       // hideNativePlaySection's rule from hiding it with Steam's own section.
       data-romm="true"
       className={`romm-play-section-row ${basicAppDetailsSectionStylerClasses?.PlaySection || ""}`.trim()}
-      flow-children="right"
+      flow-children="column"
       onButtonDown={(evt: GamepadEvent) => {
         onTrigger(evt);
         onBumper(evt);
@@ -942,97 +823,121 @@ export const RomMPlaySection: FC<RomMPlaySectionProps> = ({ appId }) => { // NOS
       onFocus={scrollToTop}
       style={{
         display: "flex",
-        alignItems: "center",
-        gap: "20px",
+        flexDirection: "column",
+        gap: "10px",
         padding: "16px 2.8vw",
         background: "rgba(14, 20, 27, 0.33)",
         boxSizing: "border-box",
       }}
     >
-      {/* Play button on the left */}
-      <CustomPlayButton appId={appId} />
-      {/* Disc picker for multi-disc ROMs — renders nothing otherwise (#865), and
-          nothing for a download whose discs are missing */}
-      {fileMissing || stranded ? null : <DiscSelector appId={appId} />}
-      {/* Version picker for multi-version sibling groups — renders nothing otherwise (#1297) */}
-      {stranded ? null : <VersionPicker appId={appId} />}
-      {/* Info items row */}
-      <div
-        className="romm-info-items"
-        style={{
-          display: "flex",
-          alignItems: "center",
-          gap: "20px",
-          flexWrap: "nowrap",
-          overflow: "hidden",
-        }}
+      {/* The controls on one line; why the game cannot start goes on its own
+          line under them, inside the same band. The controls are a focus group
+          of their own so left and right step through them while the band is a
+          column; the values a group takes: docs/architecture/qam-panel.md,
+          "Focus groups". */}
+      <Focusable
+        data-testid="play-row-controls"
+        flow-children="row"
+        style={{ display: "flex", alignItems: "center", gap: "20px" }}
       >
-        {infoItems}
-      </div>
-      {/* Gear icon buttons pushed to the far right; a stranded panel offers none */}
-      {stranded ? null : (
+        {/* Play button on the left */}
+        <CustomPlayButton
+          appId={appId}
+          emulatorRefusal={emulatorRefusal}
+          startChecking={!stranded && !fileMissing && detail.startCheck?.state === "checking"}
+          startCheckFailed={startCheckFailed}
+        />
+        {/* Disc picker for multi-disc ROMs — renders nothing otherwise (#865), and
+            nothing for a download whose discs are missing */}
+        {fileMissing || stranded ? null : <DiscSelector appId={appId} />}
+        {/* Version picker for multi-version sibling groups — renders nothing otherwise (#1297) */}
+        {stranded ? null : <VersionPicker appId={appId} />}
+        {/* Info items row */}
         <div
+          className="romm-info-items"
           style={{
-            marginLeft: "auto",
             display: "flex",
             alignItems: "center",
-            gap: "8px",
-            flexShrink: 0,
+            gap: "20px",
+            flexWrap: "nowrap",
+            overflow: "hidden",
           }}
         >
-          {/* RomM actions button */}
-          <DialogButton className="romm-gear-btn" onClick={showRomMMenu} onFocus={scrollToTop} title="RomM Actions">
-            <FaGamepad size={18} color="#553e98" />
-          </DialogButton>
-          {/* Core selection button: where there are emulators to choose between,
-              and where the emulator list could not be established, whose menu
-              then says why. Never for a download whose file is missing. */}
-          {(detail.emulators.length > 1 || !detail.emulatorDataAvailable) && !fileMissing ? (
-            <DialogButton
-              key="core-btn"
-              className="romm-gear-btn"
-              onClick={showCoreMenu}
-              onFocus={scrollToTop}
-              title="Emulator Core"
-            >
-              <FaMicrochip size={18} color={detail.activeCoreIsDefault ? "#8f98a0" : "#d4a72c"} />
-            </DialogButton>
-          ) : null}
-          {/* Steam properties button */}
-          <DialogButton className="romm-gear-btn" onClick={showSteamMenu} onFocus={scrollToTop} title="Steam Properties">
-            <FaCog size={18} color="#8f98a0" />
-          </DialogButton>
+          {infoItems}
         </div>
-      )}
+        {/* Gear icon buttons pushed to the far right; a stranded panel offers none */}
+        {stranded ? null : (
+          <div
+            style={{
+              marginLeft: "auto",
+              display: "flex",
+              alignItems: "center",
+              gap: "8px",
+              flexShrink: 0,
+            }}
+          >
+            {/* RomM actions button */}
+            <DialogButton className="romm-gear-btn" onClick={showRomMMenu} onFocus={scrollToTop} title="RomM Actions">
+              <FaGamepad size={18} color="#553e98" />
+            </DialogButton>
+            {/* Core selection button: where there are emulators to choose between,
+                and where the emulator list could not be established, whose menu
+                then says why. Never for a download whose file is missing. */}
+            {(detail.emulators.length > 1 || !detail.emulatorDataAvailable) && !fileMissing ? (
+              <DialogButton
+                key="core-btn"
+                className="romm-gear-btn"
+                onClick={showCoreMenu}
+                onFocus={scrollToTop}
+                title="Emulator Core"
+              >
+                <FaMicrochip size={18} color={detail.activeCoreIsDefault ? "#8f98a0" : "#d4a72c"} />
+              </DialogButton>
+            ) : null}
+            {/* Steam properties button */}
+            <DialogButton className="romm-gear-btn" onClick={showSteamMenu} onFocus={scrollToTop} title="Steam Properties">
+              <FaCog size={18} color="#8f98a0" />
+            </DialogButton>
+          </div>
+        )}
+      </Focusable>
+      {emulatorRefusal === null ? null : warningLine("emulator-refusal", emulatorRefusal)}
+      {startNotes.map((note, index) => (
+        <Fragment key={`${index}:${note}`}>{warningLine("start-note", note)}</Fragment>
+      ))}
     </Focusable>
   );
 
-  // Content-dir warning (#239) — prominent banner above the play row when the
-  // emulator writes this game's saves beside the game file. The play row still
-  // renders below it: the game remains fully playable, only save sync is
-  // unavailable. The store holds the flag whether or not save sync is on (it is
-  // a fact about the emulator's answer, not about our setting); the banner is
-  // about getting save sync to work, so it is only worth showing to someone who
-  // has save sync on. It names RetroArch's setting only as the usual cause: the
-  // answer can reach the content's directory by another route, so the banner may
-  // not assume the setting is on.
-  //
-  // The banner is a keyed sibling under a Fragment, never a branch returning a
-  // different root: the flag lands a moment after the row first paints, and a
-  // root whose element type changes makes React unmount the whole row — the play
-  // button drops back to "loading" and re-runs its init (#1682). A Fragment adds
-  // no DOM node, so the row stays a direct child of the injected panel either way.
+  // The row and what stands beside it are keyed siblings under a Fragment,
+  // never a branch returning a different root: a sibling that lands a moment
+  // after the row first paints would otherwise change the root's element type,
+  // and React would unmount the whole row — the play button drops back to
+  // "loading" and re-runs its init (#1682). A Fragment adds no DOM node, so the
+  // row stays a direct child of the injected panel either way.
+  // A refused start that already says the installation could not be
+  // established is the same sentence; it is said once, as the refusal.
+  const refusedForInstallation =
+    emulatorRefusal !== null &&
+    detail.emulatorStart?.state === "cannot_start" &&
+    isNotEstablished(detail.emulatorStart.reason);
+  const emulatorNote = refusedForInstallation ? null : activeEmulatorNote(detail.emulators, detail.activeCoreLabel);
+  // The pick that no longer exists and the user's own choice in ES-DE — each
+  // said once, under the row.
+  const emulatorLines =
+    stranded || fileMissing
+      ? []
+      : [
+          detail.vanishedPick === null ? null : vanishedPickSentence(detail.vanishedPick),
+          frontendChoiceSentence(detail.emulators, detail.activeCoreLabel),
+        ].filter((line): line is string => line !== null);
   return (
     <Fragment>
-      {detail.savefilesInContentDir === true && detail.saveSyncEnabled ? (
-        <WarningCard
-          key="savefiles-content-dir-warning"
-          title="Save sync off"
-          message="This game's saves are written beside the game file, so they can't be synced. The usual cause is RetroArch's 'Write Saves to Content Directory' (RetroArch › Settings › Saving); if it is on, turning it off lets save sync work again."
-        />
-      ) : null}
       <VanishedVersionBanner key="vanished-version-banner" appId={appId} installed={detail.installed} />
       {playSectionRow}
+      {emulatorNote === null ? null : <Muted key="emulator-installation-note">{emulatorNote}</Muted>}
+      {emulatorLines.map((line) => (
+        <Muted key={line}>{line}</Muted>
+      ))}
     </Fragment>
   );
 };

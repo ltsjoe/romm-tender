@@ -8,8 +8,8 @@ unreachable server degrades in one place instead of five.
 The firmware comes off RomM's platform list, which carries each platform's
 files, and each file belongs to the platform its ``platform_id`` names
 (``domain/firmware_platforms.py``). Each read that reaches the server also
-moves Tender's older entries to those platforms
-(:class:`~services.firmware.refiling.FirmwareRefiling`); a read the cache
+hands the platform list to the refiling, which moves Tender's older entries to
+those platforms (:class:`~services.protocols.ListingRefiler`); a read the cache
 answers moves nothing.
 
 The cache is durable by way of the SQLite ``firmware_cache`` table, so a
@@ -23,12 +23,14 @@ from typing import TYPE_CHECKING, Any
 
 from domain.firmware_cache import FirmwareCacheEntry
 from domain.firmware_platforms import library_firmware
+from domain.firmware_rows import platform_library
+from domain.platform_listing import UnreadableFirmware
+from lib.errors import RommPlatformListingUnreadable
 
 if TYPE_CHECKING:
     import logging
 
-    from services.firmware.refiling import FirmwareRefiling
-    from services.protocols import Clock, RommFirmwareApi, UnitOfWorkFactory
+    from services.protocols import Clock, ListingRefiler, RommFirmwareApi, UnitOfWorkFactory
 
 _FIRMWARE_CACHE_TTL = 3600  # 1 hour
 
@@ -47,7 +49,7 @@ class FirmwareListingConfig:
     logger: logging.Logger
     clock: Clock
     uow_factory: UnitOfWorkFactory
-    refiling: FirmwareRefiling
+    refiling: ListingRefiler
 
 
 class FirmwareListing:
@@ -92,6 +94,7 @@ class FirmwareListing:
         return {
             "id": entry.id,
             "file_name": entry.name,
+            "platform_folder": entry.platform_folder,
             "platform_slug": entry.platform_slug,
             "file_size_bytes": entry.file_size_bytes,
             "md5_hash": entry.md5_hash,
@@ -109,6 +112,7 @@ class FirmwareListing:
             FirmwareCacheEntry.cached(
                 id=fw.get("id"),
                 name=fw.get("file_name", ""),
+                platform_folder=fw["platform_folder"],
                 platform_slug=fw["platform_slug"],
                 file_size_bytes=fw.get("file_size_bytes", 0),
                 cached_at=self._firmware_cache_epoch,
@@ -123,7 +127,7 @@ class FirmwareListing:
             self._logger.warning(f"Failed to persist firmware cache: {e}")
 
     def get_firmware_list(self) -> list[dict[str, Any]]:
-        """Return the library's firmware, each row with its ``platform_slug``, using the cache while its TTL lasts.
+        """Return the library's firmware, each row with its ``platform_folder`` and ``platform_slug``, cached for a TTL.
 
         TTL is checked against the wall-clock cache epoch so a cache
         restored from disk after a backend restart still expires.
@@ -140,7 +144,10 @@ class FirmwareListing:
 
         try:
             platforms = self._romm_api.list_platforms()
-            result = library_firmware(platforms)
+            try:
+                result = library_firmware(platforms)
+            except UnreadableFirmware as e:
+                raise RommPlatformListingUnreadable(str(e)) from e
             self._firmware_cache = result
             self._firmware_cache_epoch = self._clock.time()
             self._persist_firmware_cache()
@@ -149,17 +156,16 @@ class FirmwareListing:
             if self._firmware_cache is not None:
                 return self._firmware_cache
             raise
-        self._refile(platforms, result)
+        self._refiling.do_refile(platforms)
         return result
 
-    def _refile(self, platforms: list[dict[str, Any]], rows: list[dict[str, Any]]) -> None:
-        """Move Tender's older entries to their platforms; a failure costs that move, never the listing."""
-        try:
-            self._refiling.do_refile(platforms, rows)
-        except Exception as e:
-            self._logger.warning(
-                f"Failed to move older BIOS records and per-platform emulator overrides to their platforms: {e}"
-            )
+    def get_platform_firmware_list(self, platform_folder: str) -> list[dict[str, Any]]:
+        """Return the firmware RomM lists under *platform_folder* (:func:`~domain.firmware_rows.platform_library`).
+
+        It is a slice of :meth:`get_firmware_list`, so it is cached, falls back
+        and raises the same way.
+        """
+        return platform_library(self.get_firmware_list(), platform_folder)
 
     def invalidate(self) -> None:
         """Clear cached firmware list so the next call re-fetches."""

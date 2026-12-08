@@ -1,14 +1,25 @@
 """Tests for domain/skip_prediction.py — plan-time estimate kernels (#1382)."""
 
+from dataclasses import replace
+
 import pytest
 
+from domain.collection_sync_state import CollectionSyncState
+from domain.platform_skip import rom_id_checksum
 from domain.platform_sync_state import PlatformSyncState
-from domain.skip_prediction import collapsed_shortcut_count, new_shortcut_count, predict_unit_skip
+from domain.rom import Rom
+from domain.skip_prediction import (
+    collapsed_shortcut_count,
+    new_shortcut_count,
+    predict_collection_skip,
+    predict_unit_skip,
+)
+from domain.work_unit import WorkUnit
 
 
 def _stamp(*, started: str | None = "2025-01-01T00:00:00+00:00", checksum: str | None = "c" * 64) -> PlatformSyncState:
     return PlatformSyncState.stamp(
-        platform_slug="n64",
+        platform_folder="n64",
         at="2025-01-01T00:30:00+00:00",
         rom_count=3,
         fetch_id="run-1",
@@ -56,6 +67,108 @@ class TestPredictUnitSkip:
         assert predict_unit_skip(**_kwargs(needs_backfill=True)) is False
 
 
+_COLLECTION_UPDATED_AT = "2026-10-01T09:00:00+00:00"
+
+
+def _collection_stamp(
+    *,
+    kind: str = "standard",
+    listing_ids: tuple[int, ...] = (10, 11),
+    fetch_started_at: str | None = "2026-10-19T12:00:00+00:00",
+    checksum: bool = True,
+) -> CollectionSyncState:
+    return CollectionSyncState.stamp(
+        collection_id="7",
+        collection_kind=kind,
+        updated_at="" if kind == "virtual" else _COLLECTION_UPDATED_AT,
+        completed_at="2026-10-19T12:30:00+00:00",
+        rom_count=2,
+        member_rom_ids=(10, 11),
+        fetch_started_at=fetch_started_at,
+        listing_rom_id_checksum=rom_id_checksum(listing_ids) if checksum else None,
+    )
+
+
+def _collection_unit(**overrides) -> WorkUnit:
+    """A unit whose listing matches :func:`_collection_stamp`; GBA is a platform the sync leaves off."""
+    kwargs = {
+        "type": "collection",
+        "id": "7",
+        "name": "Faves",
+        "slug": "",
+        "rom_count": 2,
+        "collection_kind": "standard",
+        "collection_updated_at": _COLLECTION_UPDATED_AT,
+        "member_rom_ids": (11, 10),
+        "unwalked_platform_folders": ("gba",),
+    }
+    kwargs.update(overrides)
+    return WorkUnit(**kwargs)
+
+
+def _row(rom_id: int, *, app_id: int | None, slug: str = "gba") -> Rom:
+    return Rom(
+        rom_id=rom_id,
+        platform_slug=slug,
+        platform_fs_slug=slug,
+        name=f"rom-{rom_id}",
+        fs_name=f"rom-{rom_id}.zip",
+        shortcut_app_id=app_id,
+        last_synced_at="2026-10-01T00:00:00",
+        sibling_group_key="igdb:300:2",
+    )
+
+
+class TestPredictCollectionSkip:
+    """Every LOCAL condition of the collection skip gate flips the prediction (#2623 D1)."""
+
+    def test_predicts_skip_when_all_local_conditions_hold(self):
+        assert predict_collection_skip(unit=_collection_unit(), stamp=_collection_stamp(), rows=[]) is True
+
+    @pytest.mark.parametrize("listed", [None, ""])
+    def test_a_standard_listing_without_updated_at_predicts_a_fetch(self, listed):
+        """Even over a stamp that recorded an empty one: the gate never compares a missing ``updated_at``."""
+        unit = _collection_unit(collection_updated_at=listed)
+        stamp = replace(_collection_stamp(), updated_at="")
+        assert predict_collection_skip(unit=unit, stamp=stamp, rows=[]) is False
+
+    def test_a_virtual_listing_without_updated_at_still_predicts_skip(self):
+        """A virtual collection's ``updated_at`` says nothing, and the gate compares none."""
+        unit = _collection_unit(collection_kind="virtual", collection_updated_at=None)
+        assert predict_collection_skip(unit=unit, stamp=_collection_stamp(kind="virtual"), rows=[]) is True
+
+    def test_no_stamp_predicts_a_fetch(self):
+        assert predict_collection_skip(unit=_collection_unit(), stamp=None, rows=[]) is False
+
+    def test_a_changed_updated_at_predicts_a_fetch(self):
+        unit = _collection_unit(collection_updated_at="2026-10-02T09:00:00+00:00")
+        assert predict_collection_skip(unit=unit, stamp=_collection_stamp(), rows=[]) is False
+
+    def test_a_listing_whose_ids_differ_from_the_stamp_s_predicts_a_fetch(self):
+        unit = _collection_unit(member_rom_ids=(10, 11, 12))
+        assert predict_collection_skip(unit=unit, stamp=_collection_stamp(), rows=[]) is False
+
+    def test_a_stamp_without_a_checksum_predicts_a_fetch(self):
+        stamp = _collection_stamp(checksum=False)
+        assert predict_collection_skip(unit=_collection_unit(), stamp=stamp, rows=[]) is False
+
+    def test_a_stamp_without_a_fetch_start_predicts_a_fetch(self):
+        stamp = _collection_stamp(fetch_started_at=None)
+        assert predict_collection_skip(unit=_collection_unit(), stamp=stamp, rows=[]) is False
+
+    def test_a_game_with_two_bound_shortcuts_on_a_platform_left_off_predicts_a_fetch(self):
+        rows = [_row(10, app_id=6010), _row(30, app_id=6030)]
+        assert predict_collection_skip(unit=_collection_unit(), stamp=_collection_stamp(), rows=rows) is False
+
+    def test_the_same_game_on_a_platform_a_unit_reads_predicts_skip(self):
+        rows = [_row(10, app_id=6010, slug="n64"), _row(30, app_id=6030, slug="n64")]
+        assert predict_collection_skip(unit=_collection_unit(), stamp=_collection_stamp(), rows=rows) is True
+
+    def test_a_platform_unit_predicts_no_collection_skip(self):
+        unit = replace(_collection_unit(), type="platform", collection_kind=None)
+        assert predict_collection_skip(unit=unit, stamp=_collection_stamp(), rows=[]) is False
+
+
 class TestCollapsedShortcutCount:
     """Each group counts max(1, bound rows); keyless rows are singletons.
 
@@ -91,10 +204,10 @@ class TestCollapsedShortcutCount:
     def test_single_row_is_one_shortcut(self, rows):
         assert collapsed_shortcut_count(rows) == 1
 
-    def test_grandfathered_group_counts_each_bound_sibling(self):
-        # A legacy group with two independently-bound duplicates keeps BOTH
-        # shortcuts (ADR-0021 §5) — the estimate must not read one-per-group.
-        assert collapsed_shortcut_count([("g:a", True), ("g:a", True), ("g:a", False)]) == 2
+    def test_a_group_with_two_bound_duplicates_is_one_shortcut(self):
+        # A legacy group with two independently-bound duplicates converges to
+        # one shortcut (#2645), so the estimate reads one per group.
+        assert collapsed_shortcut_count([("g:a", True), ("g:a", True), ("g:a", False)]) == 1
 
     def test_group_with_one_bound_sibling_is_one_shortcut(self):
         assert collapsed_shortcut_count([("g:a", True), ("g:a", False)]) == 1
@@ -102,11 +215,11 @@ class TestCollapsedShortcutCount:
     def test_all_unbound_group_mints_one_representative(self):
         assert collapsed_shortcut_count([("g:a", False), ("g:a", False)]) == 1
 
-    def test_grandfathered_group_mixed_with_null_singletons(self):
-        # 2-bound grandfathered group (2) + all-unbound group (1) + keyless
+    def test_a_converging_group_mixed_with_null_singletons(self):
+        # 2-bound group converging to one (1) + all-unbound group (1) + keyless
         # rows (1 each, bound or not).
         rows = [("g:a", True), ("g:a", True), ("g:b", False), ("g:b", False), (None, True), (None, False)]
-        assert collapsed_shortcut_count(rows) == 5
+        assert collapsed_shortcut_count(rows) == 4
 
 
 class TestNewShortcutCount:
@@ -128,9 +241,8 @@ class TestNewShortcutCount:
         rows = [("g:a", True), ("g:a", False), ("g:a", False)]
         assert new_shortcut_count(rows, unit_rom_count=3) == 0
 
-    def test_grandfathered_group_creates_nothing(self):
-        # Two independently-bound duplicates (ADR-0021 §5) keep both shortcuts;
-        # neither is new.
+    def test_a_group_with_two_bound_shortcuts_creates_nothing(self):
+        # Two bound shortcuts in one group are no new shortcut either.
         rows = [("g:a", True), ("g:a", True), ("g:a", False)]
         assert new_shortcut_count(rows, unit_rom_count=3) == 0
 
@@ -167,3 +279,11 @@ class TestNewShortcutCount:
         rows = [("g:a", True), ("g:a", False), ("g:b", False), ("g:b", False), (None, True), (None, False)]
         bound_rows = sum(1 for _key, is_bound in rows if is_bound)
         assert new_shortcut_count(rows, unit_rom_count=len(rows)) + bound_rows == collapsed_shortcut_count(rows)
+
+
+class TestAMemberWithoutAPlatformFolderPredictsAFetch:
+    """The plan replays the gate's refusal for a member no sync gave its platform folder (#2452 D5)."""
+
+    def test_a_member_without_a_folder_predicts_a_fetch(self):
+        row = replace(_row(10, app_id=6010), platform_fs_slug=None)
+        assert predict_collection_skip(unit=_collection_unit(), stamp=_collection_stamp(), rows=[row]) is False

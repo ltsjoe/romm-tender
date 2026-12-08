@@ -10,10 +10,10 @@ import type { CopySaveToSlotStatus, SaveSlotSummary, SyncConflict } from "../../
 
 // Control the endpoint + the conflict modal directly; everything else (showModal,
 // toaster) comes from the global @decky/ui / `api/host` stubs.
-vi.mock("../../api/backend", async () => ({
+vi.mock("../../api/backend", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../api/backend")>()),
   copySaveToSlot: vi.fn(),
-  debugLog: vi.fn().mockResolvedValue(undefined),
-  isEndpointFailure: (await vi.importActual<typeof import("../../api/backend")>("../../api/backend")).isEndpointFailure,
+  logWarn: vi.fn(),
 }));
 vi.mock("../../shared/SyncConflictModal", () => ({
   showSyncConflictModal: vi.fn().mockResolvedValue("resolved"),
@@ -133,11 +133,13 @@ describe("useCopyToSlot", () => {
     );
   });
 
-  it("target_slot_busy: toasts to resolve the target slot first, no refresh", async () => {
+  it("target_slot_busy: toasts to activate the target slot first, no refresh", async () => {
     await runCopy({ status: "target_slot_busy", message: "busy" }, { target: "promoted" });
 
     expect(toaster.toast).toHaveBeenCalledWith(
-      expect.objectContaining({ body: expect.stringContaining("sync it first") }),
+      expect.objectContaining({
+        body: "Slot 'promoted' has newer changes from another device. Nothing was copied — activate that slot first, then copy again.",
+      }),
     );
     expect(dataChanged).not.toHaveBeenCalled();
   });
@@ -209,11 +211,11 @@ describe("useCopyToSlot", () => {
       await flush();
     });
 
-    // Post-catch state: the fallback toast fired and the error was debug-logged.
+    // Post-catch state: the fallback toast fired and the error was logged.
     expect(toaster.toast).toHaveBeenCalledWith(
       expect.objectContaining({ body: expect.stringContaining("Couldn't copy the save") }),
     );
-    expect(backend.debugLog).toHaveBeenCalled();
+    expect(backend.logWarn).toHaveBeenCalled();
     expect(dataChanged).not.toHaveBeenCalled();
   });
 });

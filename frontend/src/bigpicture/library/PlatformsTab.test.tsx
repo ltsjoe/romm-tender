@@ -39,6 +39,12 @@ import type {
   WireReason,
 } from "../../types";
 import { NOTE_FONT, SECONDARY_FONT } from "../layout/pane";
+import { lineWithText, throbberIn } from "../../test-utils/throbber";
+import {
+  coreInfo as coreInfoFixture,
+  emulatorStart,
+  systemCoreInfo as systemCoreInfoFixture,
+} from "../../test-utils/coreFixtures";
 
 // `scrollFocusedToCenter` is the game page tab's, not this page's: one test
 // below renders that tab beside the pane to compare what the two say.
@@ -59,24 +65,22 @@ vi.mock("../../utils/collections", () => ({
 
 const MGBA = {
   label: "mGBA",
-  labels: ["mGBA"],
-  name: "mGBA",
-  kind: "libretro" as const,
+  declared_index: null,
+  chosen_in_frontend: false,
+  kind: "core" as const,
   core_so: "mgba_libretro",
   emulator: "mgba_libretro.so",
   is_default: true,
-  bakeable: true,
   reason: null,
 };
 const VBA = {
   label: "VBA Next",
-  labels: ["VBA Next"],
-  name: "VBA Next",
-  kind: "libretro" as const,
+  declared_index: null,
+  chosen_in_frontend: false,
+  kind: "core" as const,
   core_so: "vba_next_libretro",
   emulator: "vba_next_libretro.so",
   is_default: false,
-  bakeable: true,
   reason: null,
 };
 // RetroDECK's PlayStation 2 core under the one command it lists twice, as
@@ -84,40 +88,44 @@ const VBA = {
 const LRPS2_PCSX2 = {
   ...MGBA,
   label: "LRPS2",
-  labels: ["LRPS2", "PCSX2"],
-  name: "LRPS2 / PCSX2",
+  declared_index: null,
+  chosen_in_frontend: false,
   core_so: "pcsx2_libretro",
   emulator: "pcsx2_libretro.so",
 };
 
 /** What the game page's BIOS tab needs to render beside its sentence — the same
  *  platform the pane below is showing, so the two are answering about one thing. */
-const GBA_CORE_INFO: CoreInfo = {
+const GBA_CORE_INFO: CoreInfo = coreInfoFixture({
   emulators: [MGBA],
   emulator_data_available: true,
   emulator_data_reason: null,
+  emulator_data_system: null,
   emulator_source: { kind: "retrodeck", starts_games: true },
   platform_system: null,
   active_core: MGBA.emulator,
   active_core_label: MGBA.label,
   platform_core_label: null,
   has_game_override: false,
-};
+});
 
 function coreInfo(overrides: Partial<SystemCoreInfo> = {}): SystemCoreInfo {
-  return {
+  return systemCoreInfoFixture({
     emulators: [MGBA, VBA],
     emulator_data_available: true,
     emulator_data_reason: null,
+    emulator_data_system: null,
     emulator_source: { kind: "retrodeck", starts_games: true },
     platform_system: null,
     active_core_label: "mGBA",
     ...overrides,
-  };
+  });
 }
 
 function platform(overrides: Partial<PlatformSyncSetting> = {}): PlatformSyncSetting {
-  return { id: 1, name: "Game Boy Advance", slug: "gba", rom_count: 12, sync_enabled: true, ...overrides };
+  // RomM's folder is the slug unless a test names another.
+  const slug = overrides.slug ?? "gba";
+  return { id: 1, name: "Game Boy Advance", slug, fs_slug: slug, rom_count: 12, sync_enabled: true, ...overrides };
 }
 
 function firmwareFile(overrides: Record<string, unknown> = {}) {
@@ -164,6 +172,7 @@ function firmwarePlatform(
     ratio_local_count: 0,
     deletable_count: 0,
     emulator_data_reason: null,
+    emulator_data_system: null,
     emulator_source: { kind: "retrodeck", starts_games: true },
     platform_system: null,
     locating: "by-name",
@@ -285,6 +294,16 @@ function factParts(container: HTMLElement): HTMLElement[] {
 /** Each part's text, without the separator it carries in front. */
 function factTexts(container: HTMLElement): string[] {
   return factParts(container).map((el) => el.textContent.replace(/^· /, ""));
+}
+
+/** The counts line's parts, each without the separator it carries in front. */
+function countParts(container: HTMLElement): HTMLElement[] {
+  const line = container.querySelector('[data-testid="platform-counts"]');
+  return line ? [...line.querySelectorAll<HTMLElement>(":scope > span")] : [];
+}
+
+function countTexts(container: HTMLElement): string[] {
+  return countParts(container).map((el) => el.textContent.replace(/^· /, ""));
 }
 
 function factPart(container: HTMLElement, text: string): HTMLElement | undefined {
@@ -420,7 +439,7 @@ describe("Library › Platforms", () => {
     vi.mocked(backend.getPlatforms).mockResolvedValue({ success: true, platforms: [platform()] });
     mockFirmware([firmwarePlatform()]);
     vi.mocked(backend.getRegistryPlatforms).mockResolvedValue({
-      platforms: [{ slug: "gba", name: "GBA", count: 9, reachable_count: 9 }],
+      platforms: [{ slug: "gba", fs_slug: "gba", name: "GBA", count: 9, reachable_count: 9 }],
     });
     vi.mocked(backend.getSystemCoreInfo).mockResolvedValue(coreInfo());
     vi.mocked(backend.countPlatformSaves).mockResolvedValue({ count: 3 });
@@ -636,7 +655,7 @@ describe("Library › Platforms", () => {
       expect(container.textContent).not.toContain("Checking what this platform needs…");
     });
 
-    it("puts Steam's spinner beside the line that says the answer is still out", async () => {
+    it("puts the throbber beside the line that says the answer is still out", async () => {
       mockFirmware([firmwarePlatform()]);
       const pending = deferredPlatformReads();
       const { container } = render(<LibraryPage onBack={vi.fn()} />);
@@ -804,7 +823,7 @@ describe("Library › Platforms", () => {
       );
     });
 
-    it("toggles a platform optimistically through its own id", async () => {
+    it("toggles a platform optimistically through its own folder", async () => {
       const { container } = render(<LibraryPage onBack={vi.fn()} />);
       await flushAsync();
 
@@ -814,7 +833,7 @@ describe("Library › Platforms", () => {
         await Promise.resolve();
       });
 
-      expect(vi.mocked(backend.savePlatformSync)).toHaveBeenCalledWith(1, false);
+      expect(vi.mocked(backend.savePlatformSync)).toHaveBeenCalledWith("gba", false);
       expect(toggle.checked).toBe(false);
     });
 
@@ -956,6 +975,21 @@ describe("Library › Platforms", () => {
       await flushAsync();
 
       expect(container.textContent).toContain("Could not read your platforms");
+    });
+
+    it("says RomM's platform list could not be read, not the connection, when RomM answered with one it cannot", async () => {
+      vi.mocked(backend.getPlatforms).mockResolvedValue({
+        success: false,
+        platforms: [],
+        reason: "platform_listing_unreadable",
+      });
+      const { container } = render(<LibraryPage onBack={vi.fn()} />);
+      await flushAsync();
+
+      expect(container.textContent).toContain(
+        "RomM answered, but its platform list could not be read. Check your platforms in RomM and open the page again.",
+      );
+      expect(container.textContent).not.toContain("Check the connection to RomM");
     });
 
     it("says so when the platform read throws", async () => {
@@ -1119,7 +1153,7 @@ describe("Library › Platforms", () => {
       await flushAsync();
 
       expect(vi.mocked(backend.getSystemCoreInfo)).toHaveBeenCalledTimes(1);
-      expect(vi.mocked(backend.getSystemCoreInfo)).toHaveBeenCalledWith("gba");
+      expect(vi.mocked(backend.getSystemCoreInfo)).toHaveBeenCalledWith("gba", "gba");
     });
 
     it("reads a platform's core once however often it is selected", async () => {
@@ -1188,8 +1222,8 @@ describe("Library › Platforms", () => {
       mockFirmware([firmwarePlatform(), firmwarePlatform({ platform_slug: "n64" })]);
       vi.mocked(backend.getRegistryPlatforms).mockResolvedValue({
         platforms: [
-          { slug: "gba", name: "GBA", count: 9, reachable_count: 9 },
-          { slug: "n64", name: "N64", count: 4, reachable_count: 4 },
+          { slug: "gba", fs_slug: "gba", name: "GBA", count: 9, reachable_count: 9 },
+          { slug: "n64", fs_slug: "n64", name: "N64", count: 4, reachable_count: 4 },
         ],
       });
       let finish: (v: { success: true; message: string; downloaded: number }) => void = () => {};
@@ -1233,9 +1267,12 @@ describe("Library › Platforms", () => {
       const { container } = render(<LibraryPage onBack={vi.fn()} />);
       await flushAsync();
 
-      expect(factTexts(container)).toEqual(["mGBA", "12 on RomM", "9 in Steam"]);
-      expect(factParts(container).map((el) => el.textContent)).toEqual(["mGBA", "· 12 on RomM", "· 9 in Steam"]);
-      const line = container.querySelector<HTMLElement>('[data-testid="platform-facts"]')!;
+      expect(factTexts(container)).toEqual(["mGBA"]);
+      expect(countParts(container).map((el) => el.textContent)).toEqual([
+        "12 versions on RomM",
+        "· 9 versions in Steam",
+      ]);
+      const line = container.querySelector<HTMLElement>('[data-testid="platform-counts"]')!;
       expect(line.textContent).not.toContain("Game Boy Advance");
       expect(line.style.fontSize).toBe(NOTE_FONT);
       expect(line.style.flexWrap).toBe("wrap");
@@ -1243,13 +1280,22 @@ describe("Library › Platforms", () => {
 
     it("keeps every part of that line on one line, so it wraps only between parts", async () => {
       vi.mocked(backend.getSystemCoreInfo).mockResolvedValue(
-        coreInfo({ platform_system: { state: "found", source: "retrodeck", system: "gba", platform: "GBA" } }),
+        coreInfo({
+          platform_system: {
+            state: "found",
+            source: "retrodeck",
+            systems: ["gba"],
+            platform: "GBA",
+            slug: "gba",
+            folder: "gba",
+          },
+        }),
       );
       const { container } = render(<LibraryPage onBack={vi.fn()} />);
       await flushAsync();
 
-      const parts = factParts(container);
-      expect(parts).toHaveLength(4);
+      const parts = countParts(container);
+      expect(parts).toHaveLength(2);
       for (const part of parts) {
         expect(part.style.whiteSpace).toBe("nowrap");
         expect(part.style.overflow).toBe("");
@@ -1258,19 +1304,28 @@ describe("Library › Platforms", () => {
     });
 
     it("sets the facts line, the BIOS notes and each file's description in one small size", async () => {
+      vi.mocked(backend.getSystemCoreInfo).mockResolvedValue(
+        coreInfo({
+          source_defaults: [{ kind: "retrodeck", default: "mGBA", chosen_in_frontend: "VBA Next", reason: null }],
+        }),
+      );
       const { container } = render(<LibraryPage onBack={vi.fn()} />);
       await flushAsync();
 
       const byText = (start: string) =>
         [...container.querySelectorAll<HTMLElement>("div")].find((el) => el.textContent.startsWith(start));
       const facts = container.querySelector<HTMLElement>('[data-testid="platform-facts"]');
+      const choices = container.querySelector<HTMLElement>('[data-testid="platform-frontend-choices"]');
+      const counts = container.querySelector<HTMLElement>('[data-testid="platform-counts"]');
       const note = byText("The one file mGBA opens by name");
       const description = byText("GBA BIOS");
-      expect([facts?.style.fontSize, note?.style.fontSize, description?.style.fontSize]).toEqual([
-        NOTE_FONT,
-        NOTE_FONT,
-        NOTE_FONT,
-      ]);
+      expect([
+        facts?.style.fontSize,
+        choices?.style.fontSize,
+        counts?.style.fontSize,
+        note?.style.fontSize,
+        description?.style.fontSize,
+      ]).toEqual([NOTE_FONT, NOTE_FONT, NOTE_FONT, NOTE_FONT, NOTE_FONT]);
       expect(Number.parseFloat(NOTE_FONT)).toBeLessThan(Number.parseFloat(SECONDARY_FONT));
     });
 
@@ -1296,14 +1351,25 @@ describe("Library › Platforms", () => {
       expect(px(marks?.style.fontSize)).toBeLessThanOrEqual(px(heading?.style.fontSize));
     });
 
-    it("names the system the platform is in its source, muted like the counts", async () => {
+    it("names no system while one is found", async () => {
       vi.mocked(backend.getSystemCoreInfo).mockResolvedValue(
-        coreInfo({ platform_system: { state: "found", source: "retrodeck", system: "gba", platform: "GBA" } }),
+        coreInfo({
+          platform_system: {
+            state: "found",
+            source: "retrodeck",
+            systems: ["gba"],
+            platform: "GBA",
+            slug: "gba",
+            folder: "gba",
+          },
+        }),
       );
       const { container } = render(<LibraryPage onBack={vi.fn()} />);
       await flushAsync();
 
-      expect(factTexts(container)).toEqual(["mGBA", "12 on RomM", "9 in Steam", "RetroDECK system: gba"]);
+      expect(factTexts(container)).toEqual(["mGBA"]);
+      expect(countTexts(container)).toEqual(["12 versions on RomM", "9 versions in Steam"]);
+      expect(container.textContent).not.toContain("system: gba");
     });
 
     it("says why a platform with no system has no emulators to pick", async () => {
@@ -1312,7 +1378,15 @@ describe("Library › Platforms", () => {
           emulators: [],
           emulator_data_available: false,
           emulator_data_reason: "no_platform_system",
-          platform_system: { state: "no_system", source: "retrodeck", system: null, platform: "Game Boy Advance" },
+          emulator_data_system: null,
+          platform_system: {
+            state: "no_system",
+            source: "retrodeck",
+            systems: [],
+            platform: "Game Boy Advance",
+            slug: "gba",
+            folder: "gba",
+          },
           active_core_label: null,
         }),
       );
@@ -1331,6 +1405,7 @@ describe("Library › Platforms", () => {
           emulators: [],
           emulator_data_available: false,
           emulator_data_reason: "server_unreachable",
+          emulator_data_system: null,
           platform_system: null,
           active_core_label: null,
         }),
@@ -1343,12 +1418,13 @@ describe("Library › Platforms", () => {
       );
     });
 
-    it("says RomM did not give the platform's ids where it refused them", async () => {
+    it("says RomM did not give its list of platforms where it refused it", async () => {
       vi.mocked(backend.getSystemCoreInfo).mockResolvedValue(
         coreInfo({
           emulators: [],
           emulator_data_available: false,
           emulator_data_reason: "auth_failed",
+          emulator_data_system: null,
           platform_system: null,
           active_core_label: null,
         }),
@@ -1357,7 +1433,7 @@ describe("Library › Platforms", () => {
       await flushAsync();
 
       expect(container.textContent).toContain(
-        "RomM did not give this platform's ids, so Tender does not know its system yet.",
+        "RomM did not give its list of platforms, so Tender does not know this platform's system yet.",
       );
       expect(container.textContent).not.toContain("emulator list is not established");
     });
@@ -1368,7 +1444,15 @@ describe("Library › Platforms", () => {
           emulators: [],
           emulator_data_available: false,
           emulator_data_reason: "platform_system_off",
-          platform_system: { state: "switched_off", source: "retrodeck", system: "gbaoff", platform: "GBA" },
+          emulator_data_system: null,
+          platform_system: {
+            state: "switched_off",
+            source: "retrodeck",
+            systems: ["gbaoff"],
+            platform: "GBA",
+            slug: "gba",
+            folder: "gba",
+          },
           active_core_label: null,
         }),
       );
@@ -1384,12 +1468,12 @@ describe("Library › Platforms", () => {
       // header is about ROMs and reads 12; the button is about Steam entries
       // and still reads 9.
       vi.mocked(backend.getRegistryPlatforms).mockResolvedValue({
-        platforms: [{ slug: "gba", name: "GBA", count: 9, reachable_count: 12 }],
+        platforms: [{ slug: "gba", fs_slug: "gba", name: "GBA", count: 9, reachable_count: 12 }],
       });
       const { container } = render(<LibraryPage onBack={vi.fn()} />);
       await flushAsync();
 
-      expect(factTexts(container)).toEqual(["mGBA", "12 on RomM", "12 in Steam"]);
+      expect(countTexts(container)).toEqual(["12 versions on RomM", "12 versions in Steam"]);
       expect(buttonByText(container, "Remove 9 shortcuts")).toBeTruthy();
     });
 
@@ -1397,12 +1481,45 @@ describe("Library › Platforms", () => {
       // One applied game of four, and the three unapplied ones are behind no
       // shortcut by any route — so the difference is real and must show.
       vi.mocked(backend.getRegistryPlatforms).mockResolvedValue({
-        platforms: [{ slug: "gba", name: "GBA", count: 1, reachable_count: 3 }],
+        platforms: [{ slug: "gba", fs_slug: "gba", name: "GBA", count: 1, reachable_count: 3 }],
       });
       const { container } = render(<LibraryPage onBack={vi.fn()} />);
       await flushAsync();
 
-      expect(factTexts(container)).toEqual(["mGBA", "12 on RomM", "3 in Steam"]);
+      expect(countTexts(container)).toEqual(["12 versions on RomM", "3 versions in Steam"]);
+    });
+
+    it("leaves out the count on RomM where RomM sent no number for it", async () => {
+      vi.mocked(backend.getPlatforms).mockResolvedValue({ success: true, platforms: [platform({ rom_count: null })] });
+      vi.mocked(backend.getRegistryPlatforms).mockResolvedValue({
+        platforms: [{ slug: "gba", fs_slug: "gba", name: "GBA", count: 3, reachable_count: 3 }],
+      });
+      const { container } = render(<LibraryPage onBack={vi.fn()} />);
+      await flushAsync();
+
+      expect(countParts(container).map((el) => el.textContent)).toEqual(["3 versions in Steam"]);
+      expect(container.textContent).not.toContain("on RomM");
+    });
+
+    it("counts a single version in the singular", async () => {
+      vi.mocked(backend.getPlatforms).mockResolvedValue({ success: true, platforms: [platform({ rom_count: 1 })] });
+      vi.mocked(backend.getRegistryPlatforms).mockResolvedValue({
+        platforms: [{ slug: "gba", fs_slug: "gba", name: "GBA", count: 1, reachable_count: 1 }],
+      });
+      const { container } = render(<LibraryPage onBack={vi.fn()} />);
+      await flushAsync();
+
+      expect(countTexts(container)).toEqual(["1 version on RomM", "1 version in Steam"]);
+    });
+
+    it("counts a single version in Steam in the singular beside many on RomM", async () => {
+      vi.mocked(backend.getRegistryPlatforms).mockResolvedValue({
+        platforms: [{ slug: "gba", fs_slug: "gba", name: "GBA", count: 1, reachable_count: 1 }],
+      });
+      const { container } = render(<LibraryPage onBack={vi.fn()} />);
+      await flushAsync();
+
+      expect(countTexts(container)).toEqual(["12 versions on RomM", "1 version in Steam"]);
     });
 
     it("names the active core in the header and greys it when it is the default", async () => {
@@ -1419,33 +1536,108 @@ describe("Library › Platforms", () => {
       expect(coreButton(container)!.querySelector("svg")!.style.color).toBe(GREY);
     });
 
-    it("names a core stored under one of several labels by every label, greyed while it is the default", async () => {
+    it("names a core by the one label it was picked under, gold where it is another row than the default's", async () => {
+      const pcsx2 = { ...LRPS2_PCSX2, label: "PCSX2", is_default: false };
       vi.mocked(backend.getSystemCoreInfo).mockResolvedValue(
-        coreInfo({ emulators: [LRPS2_PCSX2, { ...VBA, is_default: false }], active_core_label: "PCSX2" }),
+        coreInfo({ emulators: [LRPS2_PCSX2, pcsx2, { ...VBA, is_default: false }], active_core_label: "PCSX2" }),
       );
       const { container } = render(<LibraryPage onBack={vi.fn()} />);
       await flushAsync();
 
-      const clause = factPart(container, "LRPS2 / PCSX2");
+      const clause = factPart(container, "PCSX2");
       expect(clause).toBeTruthy();
-      expect(clause!.style.color).toBe(GREY);
-      expect(coreButton(container)!.querySelector("svg")!.style.color).toBe(GREY);
+      expect(clause!.style.color).toBe(AMBER);
+      expect(container.textContent).not.toContain("LRPS2 / PCSX2");
     });
 
-    it("names the fallback RetroDECK would launch with by every label its command carries", async () => {
+    it("names a default that is not installed, and says these games cannot start, pointing at no menu with nothing to pin", async () => {
       vi.mocked(backend.getSystemCoreInfo).mockResolvedValue(
         coreInfo({
-          emulators: [{ ...LRPS2_PCSX2, is_default: false, bakeable: false, reason: "not_installed" }],
-          active_core_label: null,
+          emulators: [{ ...LRPS2_PCSX2, reason: "not_installed" }],
+          active_core_label: "LRPS2",
+          start: emulatorStart({ state: "cannot_start", reason: "not_installed", entry: "LRPS2" }),
         }),
       );
       const { container } = render(<LibraryPage onBack={vi.fn()} />);
       await flushAsync();
 
-      const sentence =
-        "RetroDECK would launch these with LRPS2 / PCSX2, which is not installed — and nothing here can pin a different one.";
+      const sentence = "LRPS2 is not installed, so these games cannot start.";
       expect(container.textContent).toContain(sentence);
+      expect(container.textContent).not.toContain("emulator menu");
       expect(coreButton(container)!.title).toBe(sentence);
+    });
+
+    it("offers the pick where no default stands and the one entry's installation is not established (#2195 D23)", async () => {
+      vi.mocked(backend.getSystemCoreInfo).mockResolvedValue(
+        coreInfo({
+          emulators: [{ ...LRPS2_PCSX2, is_default: false, reason: "lookup_unsupported" }],
+          active_core_label: null,
+          start: emulatorStart({ state: "choose", reason: "lookup_unsupported", entry: "LRPS2" }),
+        }),
+      );
+      const { container } = render(<LibraryPage onBack={vi.fn()} />);
+      await flushAsync();
+
+      expect(coreButton(container)).not.toBeDisabled();
+    });
+
+    it("says no emulator is the default where the default's installation could not be established, and still offers the pick", async () => {
+      vi.mocked(backend.getSystemCoreInfo).mockResolvedValue(
+        coreInfo({
+          emulators: [{ ...LRPS2_PCSX2, is_default: false, reason: "lookup_unsupported" }],
+          active_core_label: null,
+          start: emulatorStart({ state: "choose", reason: "lookup_unsupported", entry: "LRPS2" }),
+        }),
+      );
+      const { container } = render(<LibraryPage onBack={vi.fn()} />);
+      await flushAsync();
+
+      expect(container.textContent).toContain(
+        "No emulator is the default, because whether LRPS2 is installed could not be established " +
+          "(Tender cannot follow ES-DE's lookup for it yet). Choose an emulator in the emulator menu.",
+      );
+      expect(container.textContent).not.toContain("not installed");
+      expect(coreButton(container)).not.toBeDisabled();
+    });
+
+    it.each([["not installed", "not_installed", "mGBA is not installed, so these games cannot start."]])(
+      "keeps the picker open beside a default that is %s",
+      async (_shape, reason, sentence) => {
+        vi.mocked(backend.getSystemCoreInfo).mockResolvedValue(
+          coreInfo({
+            emulators: [
+              { ...MGBA, reason },
+              { ...LRPS2_PCSX2, is_default: false, reason: "no_find_rule" },
+            ],
+            active_core_label: "mGBA",
+            start: emulatorStart({
+              state: "cannot_start",
+              reason,
+              entry: "mGBA",
+            }),
+          }),
+        );
+        const { container } = render(<LibraryPage onBack={vi.fn()} />);
+        await flushAsync();
+
+        expect(container.textContent).toContain(sentence);
+        expect(coreButton(container)).not.toBeDisabled();
+      },
+    );
+
+    it("says so under the header where the platform's own pick could not be established", async () => {
+      vi.mocked(backend.getSystemCoreInfo).mockResolvedValue(
+        coreInfo({
+          emulators: [MGBA, { ...LRPS2_PCSX2, is_default: false, reason: "path_unseen" }],
+          active_core_label: "LRPS2",
+        }),
+      );
+      const { container } = render(<LibraryPage onBack={vi.fn()} />);
+      await flushAsync();
+
+      expect(container.textContent).toContain(
+        "Whether LRPS2 is installed could not be established: ES-DE looks for it where Tender cannot see.",
+      );
     });
 
     it("colours an overridden core gold, in the header clause and the icon alike", async () => {
@@ -1480,60 +1672,248 @@ describe("Library › Platforms", () => {
       expect(coreButton(container)).toBeDisabled();
     });
 
-    it.each([
-      ["one option", [{ ...MGBA, is_default: false, bakeable: false, reason: "not_installed" }]],
-      [
-        "two options, the first of them",
-        [
-          { ...MGBA, is_default: false, bakeable: false, reason: "not_installed" },
-          { ...VBA, bakeable: false, reason: "inject" },
-        ],
-      ],
-    ])("names the emulator RetroDECK would fall back to when it is not installed (%s)", async (_shape, emulators) => {
-      // `run_game.sh` takes `command[1]` for the system when no alternate is
-      // set, and the options keep ES-DE's document order — so `emulators[0]` is
-      // that command. If its emulator is not installed the fallback names a
-      // binary that is not there, and "RetroDECK picks one" would be false.
-      // Apple I is this shape: its first ES-DE command is unbakeable for
-      // `no_rom_target`, not for a missing emulator, so the muted branch is the
-      // correct one there and the red clause belongs to a different platform.
-      vi.mocked(backend.getSystemCoreInfo).mockResolvedValue(coreInfo({ emulators, active_core_label: null }));
-      const { container } = render(<LibraryPage onBack={vi.fn()} />);
-      await flushAsync();
+    it.each([["one option", [{ ...MGBA, reason: "not_installed" }]]])(
+      "names a default that is not installed in red, with nothing else to pin (%s)",
+      async (_shape, emulators) => {
+        vi.mocked(backend.getSystemCoreInfo).mockResolvedValue(
+          coreInfo({
+            emulators,
+            active_core_label: "mGBA",
+            start: emulatorStart({ state: "cannot_start", reason: "not_installed", entry: "mGBA" }),
+          }),
+        );
+        const { container } = render(<LibraryPage onBack={vi.fn()} />);
+        await flushAsync();
 
-      const clause = factPart(container, "no emulator installed");
-      expect(clause).toBeTruthy();
-      expect(clause!.style.color).toBe(RED);
-      expect(container.textContent).toContain("RetroDECK would launch these with mGBA, which is not installed");
-      expect(container.textContent).not.toContain("RetroDECK decides");
-      expect(container.textContent).not.toContain("Default");
-      // Rendered and dead rather than absent, so the header keeps its shape
-      // and a reader who lands on it is told why it cannot be pressed.
-      expect(coreButton(container)).toBeDisabled();
-    });
+        const clause = factPart(container, "mGBA");
+        expect(clause).toBeTruthy();
+        expect(clause!.style.color).toBe(RED);
+        expect(container.textContent).toContain("mGBA is not installed, so these games cannot start");
+        // Rendered and dead rather than absent, so the header keeps its shape
+        // and a reader who lands on it is told why it cannot be pressed.
+        expect(coreButton(container)).toBeDisabled();
+      },
+    );
 
-    it("says RetroDECK decides where its fallback can actually run", async () => {
-      // The other half of the unpinnable state: a `%INJECT%` command is
-      // well-formed and RetroDECK can run it — we simply cannot bake it into a
-      // Steam shortcut. The games do start, so the clause must not say
-      // otherwise.
+    it("keeps the picker open beside a default that is not installed where another entry stands", async () => {
       vi.mocked(backend.getSystemCoreInfo).mockResolvedValue(
         coreInfo({
-          emulators: [{ ...MGBA, is_default: false, bakeable: false, reason: "inject" }],
-          active_core_label: null,
+          emulators: [{ ...MGBA, reason: "not_installed" }, VBA],
+          active_core_label: "mGBA",
+          start: emulatorStart({ state: "cannot_start", reason: "not_installed", entry: "mGBA" }),
         }),
       );
       const { container } = render(<LibraryPage onBack={vi.fn()} />);
       await flushAsync();
 
-      const clause = factPart(container, "RetroDECK decides");
+      expect(container.textContent).toContain(
+        "mGBA is not installed, so these games cannot start. Choose another emulator in the emulator menu.",
+      );
+      expect(coreButton(container)).not.toBeDisabled();
+    });
+
+    it("names Tender's default and, per source, the choice made in ES-DE, the source named where several are on (#2195 D25)", async () => {
+      vi.mocked(backend.getSystemCoreInfo).mockResolvedValue(
+        coreInfo({
+          source_defaults: [
+            { kind: "emudeck", default: "PicoDrive", chosen_in_frontend: "Gearsystem", reason: null },
+            { kind: "retrodeck", default: "mGBA", chosen_in_frontend: null, reason: null },
+          ],
+          tender_default: { kind: "emudeck", label: "PicoDrive" },
+          default_elsewhere: true,
+          active_core_label: "PicoDrive",
+        }),
+      );
+      const { container } = render(<LibraryPage onBack={vi.fn()} />);
+      await flushAsync();
+
+      expect(factTexts(container)).toEqual(["PicoDrive"]);
+      const choices = container.querySelector<HTMLElement>('[data-testid="platform-frontend-choices"]');
+      expect([...choices!.children].map((line) => line.textContent)).toEqual(["EmuDeck: Gearsystem chosen in ES-DE"]);
+      expect(container.textContent).not.toContain("default:");
+    });
+
+    it("says the choice made in ES-DE without a source's name where one source is on, and nothing without one (#2195 D25)", async () => {
+      vi.mocked(backend.getSystemCoreInfo).mockResolvedValue(
+        coreInfo({
+          source_defaults: [{ kind: "retrodeck", default: "mGBA", chosen_in_frontend: "VBA Next", reason: null }],
+        }),
+      );
+      const { container, unmount } = render(<LibraryPage onBack={vi.fn()} />);
+      await flushAsync();
+
+      const choices = container.querySelector<HTMLElement>('[data-testid="platform-frontend-choices"]');
+      expect([...choices!.children].map((line) => line.textContent)).toEqual(["VBA Next chosen in ES-DE"]);
+      unmount();
+
+      vi.mocked(backend.getSystemCoreInfo).mockResolvedValue(
+        coreInfo({ source_defaults: [{ kind: "retrodeck", default: "mGBA", chosen_in_frontend: null, reason: null }] }),
+      );
+      const again = render(<LibraryPage onBack={vi.fn()} />);
+      await flushAsync();
+
+      expect(again.container.querySelector('[data-testid="platform-frontend-choices"]')).toBeNull();
+    });
+
+    it("draws a default from a source games do not start through as the default, with no red (#2195 D24)", async () => {
+      vi.mocked(backend.getSystemCoreInfo).mockResolvedValue(
+        coreInfo({
+          emulators: [{ ...MGBA, is_default: true }, LRPS2_PCSX2],
+          source_defaults: [
+            { kind: "emudeck", default: "PicoDrive", chosen_in_frontend: null, reason: null },
+            { kind: "retrodeck", default: "mGBA", chosen_in_frontend: null, reason: null },
+          ],
+          tender_default: { kind: "emudeck", label: "PicoDrive" },
+          default_elsewhere: true,
+          active_core_label: "PicoDrive",
+          start: emulatorStart({ entry: "PicoDrive" }),
+        }),
+      );
+      const { container } = render(<LibraryPage onBack={vi.fn()} />);
+      await flushAsync();
+
+      const clause = factPart(container, "PicoDrive");
       expect(clause).toBeTruthy();
       expect(clause!.style.color).toBe(GREY);
-      expect(container.textContent).toContain("None of this platform's emulators can be pinned from here");
-      expect(container.textContent).not.toContain("not installed");
-      // Rendered and dead rather than absent, so the header keeps its shape
-      // and a reader who lands on it is told why it cannot be pressed.
-      expect(coreButton(container)).toBeDisabled();
+      expect(container.textContent).not.toContain("cannot start");
+    });
+
+    it("names the other source's default where the starting source lists no emulator, and says nothing of that (#2195 D24)", async () => {
+      vi.mocked(backend.getSystemCoreInfo).mockResolvedValue(
+        coreInfo({
+          emulators: [],
+          source_defaults: [
+            { kind: "emudeck", default: "PicoDrive", chosen_in_frontend: null, reason: null },
+            { kind: "retrodeck", default: null, chosen_in_frontend: null, reason: "no_entry" },
+          ],
+          tender_default: { kind: "emudeck", label: "PicoDrive" },
+          default_elsewhere: true,
+          active_core_label: "PicoDrive",
+          start: emulatorStart({ entry: "PicoDrive" }),
+        }),
+      );
+      const { container } = render(<LibraryPage onBack={vi.fn()} />);
+      await flushAsync();
+
+      const clause = factPart(container, "PicoDrive");
+      expect(clause).toBeTruthy();
+      expect(clause!.style.color).toBe(GREY);
+      expect(factPart(container, "no emulator")).toBeUndefined();
+      expect(container.textContent).not.toContain("will not launch");
+    });
+
+    it("draws a standing pick that cannot start in red with another source first, never gold (#2195 D23, D24)", async () => {
+      vi.mocked(backend.getSystemCoreInfo).mockResolvedValue(
+        coreInfo({
+          emulators: [{ ...VBA, reason: "not_installed" }, MGBA],
+          source_defaults: [
+            { kind: "emudeck", default: "PicoDrive", chosen_in_frontend: null, reason: null },
+            { kind: "retrodeck", default: "mGBA", chosen_in_frontend: null, reason: null },
+          ],
+          tender_default: { kind: "emudeck", label: "PicoDrive" },
+          default_elsewhere: false,
+          active_core_label: "VBA Next",
+          start: emulatorStart({ state: "cannot_start", reason: "not_installed", entry: "VBA Next" }),
+        }),
+      );
+      const { container } = render(<LibraryPage onBack={vi.fn()} />);
+      await flushAsync();
+
+      const clause = factPart(container, "VBA Next");
+      expect(clause).toBeTruthy();
+      expect(clause!.style.color).toBe(RED);
+      expect(container.textContent).toContain("VBA Next is not installed, so these games cannot start.");
+    });
+
+    it("reads nothing off the starting source's rows under another source's default, though a row shares its name (#2195 D24)", async () => {
+      vi.mocked(backend.getSystemCoreInfo).mockResolvedValue(
+        coreInfo({
+          emulators: [
+            { ...MGBA, is_default: true },
+            { ...VBA, label: "PicoDrive", is_default: false, reason: "path_unseen" },
+          ],
+          source_defaults: [
+            { kind: "emudeck", default: "PicoDrive", chosen_in_frontend: null, reason: null },
+            { kind: "retrodeck", default: "mGBA", chosen_in_frontend: null, reason: null },
+          ],
+          tender_default: { kind: "emudeck", label: "PicoDrive" },
+          default_elsewhere: true,
+          active_core_label: "PicoDrive",
+          start: emulatorStart({ entry: "PicoDrive" }),
+        }),
+      );
+      const { container } = render(<LibraryPage onBack={vi.fn()} />);
+      await flushAsync();
+
+      const clause = factPart(container, "PicoDrive");
+      expect(clause).toBeTruthy();
+      expect(clause!.style.color).toBe(GREY);
+      expect(container.textContent).not.toContain("could not be established");
+      act(() => {
+        fireEvent.click(coreButton(container)!);
+      });
+      const calls = vi.mocked(showContextMenu).mock.calls;
+      const menu = render(calls[calls.length - 1]![0] as ReactElement);
+      expect(menu.container.textContent).not.toContain("✓");
+    });
+
+    it("draws no red where the other source's default could not be established either (#2195 D24)", async () => {
+      vi.mocked(backend.getSystemCoreInfo).mockResolvedValue(
+        coreInfo({
+          emulators: [{ ...MGBA, is_default: true }, LRPS2_PCSX2],
+          source_defaults: [
+            { kind: "emudeck", default: null, chosen_in_frontend: null, reason: "path_unseen" },
+            { kind: "retrodeck", default: "mGBA", chosen_in_frontend: null, reason: null },
+          ],
+          tender_default: { kind: "emudeck", label: null },
+          default_elsewhere: true,
+          active_core_label: null,
+          start: emulatorStart({ entry: null }),
+        }),
+      );
+      const { container } = render(<LibraryPage onBack={vi.fn()} />);
+      await flushAsync();
+
+      const clause = factPart(container, "no default");
+      expect(clause).toBeTruthy();
+      expect(clause!.style.color).toBe(GREY);
+    });
+
+    it("says the platform's pick no longer exists and which default is used (#2195 D5)", async () => {
+      vi.mocked(backend.getSystemCoreInfo).mockResolvedValue(
+        coreInfo({
+          vanished_pick: {
+            label: "Gone-o-Tron",
+            source: "retrodeck",
+            layer: "platform",
+            used: "mGBA",
+            used_layer: "default",
+          },
+        }),
+      );
+      const { container } = render(<LibraryPage onBack={vi.fn()} />);
+      await flushAsync();
+
+      expect(container.textContent).toContain(
+        "Your choice 'Gone-o-Tron' no longer exists in RetroDECK; the default 'mGBA' is used.",
+      );
+    });
+
+    it("reads no default, in red, where the default's installation could not be established", async () => {
+      vi.mocked(backend.getSystemCoreInfo).mockResolvedValue(
+        coreInfo({
+          emulators: [{ ...MGBA, is_default: false, reason: "no_find_rule" }, VBA],
+          active_core_label: null,
+          start: emulatorStart({ state: "choose", reason: "no_find_rule", entry: "mGBA" }),
+        }),
+      );
+      const { container } = render(<LibraryPage onBack={vi.fn()} />);
+      await flushAsync();
+
+      const clause = factPart(container, "no default");
+      expect(clause).toBeTruthy();
+      expect(clause!.style.color).toBe(RED);
+      expect(coreButton(container)).not.toBeDisabled();
     });
 
     it("leaves the save-compatibility warning to the picker that carries it", async () => {
@@ -1562,6 +1942,7 @@ describe("Library › Platforms", () => {
           emulators: [],
           emulator_data_available: false,
           emulator_data_reason: "no_source",
+          emulator_data_system: null,
           emulator_source: null,
           platform_system: null,
           active_core_label: null,
@@ -1579,7 +1960,8 @@ describe("Library › Platforms", () => {
       // nothing was established — beside a sentence saying the opposite. The
       // assertion is on the clause span rather than on the pane's text, so a
       // sentence that names emulators in its own words does not trip it.
-      expect(factTexts(container)).toEqual(["12 on RomM", "9 in Steam"]);
+      expect(factTexts(container)).toEqual([]);
+      expect(countTexts(container)).toEqual(["12 versions on RomM", "9 versions in Steam"]);
     });
 
     it("says a RetroDECK that is not set up has no emulators established instead of an empty picker", async () => {
@@ -1588,6 +1970,7 @@ describe("Library › Platforms", () => {
           emulators: [],
           emulator_data_available: false,
           emulator_data_reason: "not_set_up",
+          emulator_data_system: null,
           emulator_source: { kind: "retrodeck", starts_games: true },
           platform_system: null,
           active_core_label: null,
@@ -1603,7 +1986,7 @@ describe("Library › Platforms", () => {
     });
 
     it("says the shortcut count failed instead of stating two things that are not true", async () => {
-      // Read as zero, a failed count prints "0 in Steam" in the header and
+      // Read as zero, a failed count prints "0 versions in Steam" in the header and
       // disables the removal — neither of which was established.
       vi.mocked(backend.getRegistryPlatforms).mockRejectedValue(new Error("net"));
       const { container } = render(<LibraryPage onBack={vi.fn()} />);
@@ -1657,7 +2040,15 @@ describe("Library › Platforms", () => {
       await flushAsync();
       const gamePage = render(
         <BiosTabWithState
-          biosStatus={{ needs_bios: true, locating: "by-name", required_count: 1, required_downloaded: 0, ...counts }}
+          biosStatus={{
+            platform_system: null,
+            emulator_source: null,
+            needs_bios: true,
+            locating: "by-name",
+            required_count: 1,
+            required_downloaded: 0,
+            ...counts,
+          }}
           biosLevel="missing"
           coreInfo={GBA_CORE_INFO}
         />,
@@ -1681,7 +2072,15 @@ describe("Library › Platforms", () => {
       await flushAsync();
       const gamePage = render(
         <BiosTabWithState
-          biosStatus={{ needs_bios: true, locating: "by-name", required_count: 1, required_downloaded: 0, ...counts }}
+          biosStatus={{
+            platform_system: null,
+            emulator_source: null,
+            needs_bios: true,
+            locating: "by-name",
+            required_count: 1,
+            required_downloaded: 0,
+            ...counts,
+          }}
           biosLevel="missing"
           coreInfo={GBA_CORE_INFO}
         />,
@@ -1799,7 +2198,7 @@ describe("Library › Platforms", () => {
       // be read is the one holding no answer at all, which is a different pane
       // and a different sentence.
       mockFirmware([]);
-      vi.mocked(backend.setSystemCore).mockResolvedValue({ success: true, rebake_items: [] });
+      vi.mocked(backend.setSystemCore).mockResolvedValue({ success: true });
       const { container } = render(<LibraryPage onBack={vi.fn()} />);
       await flushAsync();
       expect(container.textContent).toContain("Nothing could be established about what the launching emulator needs");
@@ -1933,7 +2332,7 @@ describe("Library › Platforms", () => {
   // ------------------------------------------------------------------
   describe("changing the core", () => {
     beforeEach(() => {
-      vi.mocked(backend.setSystemCore).mockResolvedValue({ success: true, rebake_items: [] });
+      vi.mocked(backend.setSystemCore).mockResolvedValue({ success: true });
     });
 
     async function openCoreMenu(container: HTMLElement): Promise<void> {
@@ -1943,11 +2342,18 @@ describe("Library › Platforms", () => {
       });
     }
 
-    it("stores the first label of an entry several labels share, and says it switches to all of them", async () => {
+    it("stores the label of the row picked, two labels that run one command being two rows", async () => {
       vi.mocked(backend.getSystemCoreInfo).mockResolvedValue(
-        coreInfo({ emulators: [MGBA, { ...LRPS2_PCSX2, is_default: false }], active_core_label: "mGBA" }),
+        coreInfo({
+          emulators: [
+            MGBA,
+            { ...LRPS2_PCSX2, is_default: false },
+            { ...LRPS2_PCSX2, label: "PCSX2", is_default: false },
+          ],
+          active_core_label: "mGBA",
+        }),
       );
-      let finish: (v: { success: true; rebake_items: never[] }) => void = () => {};
+      let finish: (v: { success: true }) => void = () => {};
       vi.mocked(backend.setSystemCore).mockReturnValue(
         new Promise((resolve) => {
           finish = resolve;
@@ -1956,12 +2362,12 @@ describe("Library › Platforms", () => {
       const { container } = render(<LibraryPage onBack={vi.fn()} />);
       await flushAsync();
       await openCoreMenu(container);
-      await pickFromCoreMenu("LRPS2 / PCSX2");
+      await pickFromCoreMenu("PCSX2");
 
-      expect(backend.setSystemCore).toHaveBeenCalledWith("gba", "LRPS2");
-      expect(within(container).getByTestId("status-core").textContent).toBe("Switching to LRPS2 / PCSX2…");
+      expect(backend.setSystemCore).toHaveBeenCalledWith("gba", "gba", "PCSX2");
+      expect(within(container).getByTestId("status-core").textContent).toBe("Switching to PCSX2…");
       await act(async () => {
-        finish({ success: true, rebake_items: [] });
+        finish({ success: true });
         for (let i = 0; i < 10; i++) await Promise.resolve();
       });
     });
@@ -2007,23 +2413,23 @@ describe("Library › Platforms", () => {
       await openCoreMenu(container);
       await pickFromCoreMenu("VBA Next");
 
-      expect(vi.mocked(backend.setSystemCore)).toHaveBeenCalledWith("gba", "VBA Next");
+      expect(vi.mocked(backend.setSystemCore)).toHaveBeenCalledWith("gba", "gba", "VBA Next");
     });
 
     it("offers the core picker for a platform with no shortcuts in Steam, and pins the pick", async () => {
       // The per-platform core is a setting read when a game is resolved, so it
       // applies to games synced later; choosing it first is the ordinary case.
       vi.mocked(backend.getRegistryPlatforms).mockResolvedValue({ platforms: [] });
-      vi.mocked(backend.setSystemCore).mockResolvedValue({ success: true, rebake_items: [] });
+      vi.mocked(backend.setSystemCore).mockResolvedValue({ success: true });
       const { container } = render(<LibraryPage onBack={vi.fn()} />);
       await flushAsync();
 
-      expect(container.textContent).toContain("0 in Steam");
+      expect(container.textContent).toContain("0 versions in Steam");
       expect(coreButton(container)).not.toBeDisabled();
       await openCoreMenu(container);
       await pickFromCoreMenu("VBA Next");
 
-      expect(vi.mocked(backend.setSystemCore)).toHaveBeenCalledWith("gba", "VBA Next");
+      expect(vi.mocked(backend.setSystemCore)).toHaveBeenCalledWith("gba", "gba", "VBA Next");
     });
 
     it("clears the override when the default-marked emulator is picked", async () => {
@@ -2032,15 +2438,11 @@ describe("Library › Platforms", () => {
       await openCoreMenu(container);
       await pickFromCoreMenu("mGBA");
 
-      expect(vi.mocked(backend.setSystemCore)).toHaveBeenCalledWith("gba", "");
+      expect(vi.mocked(backend.setSystemCore)).toHaveBeenCalledWith("gba", "gba", "");
     });
 
-    it("re-bakes every affected shortcut, re-reads the core and the BIOS state, and tells the game page", async () => {
-      vi.mocked(backend.setSystemCore).mockResolvedValue({
-        success: true,
-        rebake_items: [{ app_id: 7, launch_options: "flatpak run … -e vba_next_libretro" }],
-      });
-      vi.mocked(setLaunchOptionsConfirmed).mockResolvedValue(true);
+    it("re-reads the core and the BIOS state, writes nothing to a shortcut, and tells the game page", async () => {
+      vi.mocked(backend.setSystemCore).mockResolvedValue({ success: true });
       const events: CustomEvent[] = [];
       const listener = ((e: Event) => events.push(e as CustomEvent)) as EventListener;
       globalThis.addEventListener("romm_data_changed", listener);
@@ -2052,12 +2454,8 @@ describe("Library › Platforms", () => {
         await pickFromCoreMenu("VBA Next");
         await flushAsync();
 
-        expect(vi.mocked(setLaunchOptionsConfirmed)).toHaveBeenCalledWith(
-          7,
-          "flatpak run … -e vba_next_libretro",
-          undefined,
-          expect.any(Function),
-        );
+        // Every game following the platform asks with the new pick at its next start.
+        expect(vi.mocked(setLaunchOptionsConfirmed)).not.toHaveBeenCalled();
         expect(vi.mocked(backend.getPlatformFirmwareStatus).mock.calls.length).toBeGreaterThan(firmwareReadsBefore);
         expect(vi.mocked(backend.getSystemCoreInfo)).toHaveBeenCalledTimes(2);
         expect(events.map((e) => e.detail.type)).toContain("core_changed");
@@ -2094,9 +2492,9 @@ describe("Library › Platforms", () => {
     });
 
     it("holds the page busy while the switch runs, and gives it back afterwards", async () => {
-      // The re-bake walks every bound shortcut, so a second pick would start a
-      // second continuation over the same set — the page's own busy state is
-      // what forbids it, and this action used to skip it.
+      // A second pick while the first is still being stored would race it —
+      // the page's own busy state is what forbids it, and this action used to
+      // skip it.
       vi.mocked(backend.getPlatforms).mockResolvedValue({
         success: true,
         platforms: [
@@ -2109,11 +2507,11 @@ describe("Library › Platforms", () => {
       // on a platform with nothing in Steam for a reason of its own.
       vi.mocked(backend.getRegistryPlatforms).mockResolvedValue({
         platforms: [
-          { slug: "gba", name: "GBA", count: 9, reachable_count: 9 },
-          { slug: "n64", name: "N64", count: 4, reachable_count: 4 },
+          { slug: "gba", fs_slug: "gba", name: "GBA", count: 9, reachable_count: 9 },
+          { slug: "n64", fs_slug: "n64", name: "N64", count: 4, reachable_count: 4 },
         ],
       });
-      let finish: (v: { success: true; rebake_items: never[] }) => void = () => {};
+      let finish: (v: { success: true }) => void = () => {};
       vi.mocked(backend.setSystemCore).mockReturnValue(
         new Promise((resolve) => {
           finish = resolve;
@@ -2134,7 +2532,7 @@ describe("Library › Platforms", () => {
       expect(container.textContent).toContain("Working on Game Boy Advance");
 
       await act(async () => {
-        finish({ success: true, rebake_items: [] });
+        finish({ success: true });
         for (let i = 0; i < 10; i++) await Promise.resolve();
       });
 
@@ -2143,6 +2541,28 @@ describe("Library › Platforms", () => {
       expect(buttonByText(container, "Download required for mGBA (1)")?.disabled).toBe(false);
       await focusRow(container, "Game Boy Advance");
       expect(container.querySelector('[data-testid="status-core"]')).toBeNull();
+    });
+
+    it("puts the throbber beside the core line while the switch runs, and none beside its refusal", async () => {
+      let finish: (v: Awaited<ReturnType<typeof backend.setSystemCore>>) => void = () => {};
+      vi.mocked(backend.setSystemCore).mockReturnValue(
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+      );
+      const { container } = render(<LibraryPage onBack={vi.fn()} />);
+      await flushAsync();
+      await openCoreMenu(container);
+      await pickFromCoreMenu("VBA Next");
+      expect(throbberIn(within(container).getByTestId("status-core"))).not.toBeNull();
+
+      await act(async () => {
+        finish({ success: false, reason: "save_failed", message: "RetroDECK is not installed" });
+        for (let i = 0; i < 5; i++) await Promise.resolve();
+      });
+      const refused = within(container).getByTestId("status-core");
+      expect(refused.textContent).toBe("RetroDECK is not installed");
+      expect(throbberIn(refused)).toBeNull();
     });
 
     it("takes back a failed switch's line when the next one succeeds", async () => {
@@ -2159,7 +2579,7 @@ describe("Library › Platforms", () => {
       await pickFromCoreMenu("VBA Next");
       expect(within(container).getByTestId("status-core").textContent).toBe("RetroDECK is not installed");
 
-      vi.mocked(backend.setSystemCore).mockResolvedValue({ success: true, rebake_items: [] });
+      vi.mocked(backend.setSystemCore).mockResolvedValue({ success: true });
       await openCoreMenu(container);
       await pickFromCoreMenu("VBA Next");
       await flushAsync();
@@ -2232,7 +2652,7 @@ describe("Library › Platforms", () => {
         ],
       });
       mockFirmware([firmwarePlatform(), firmwarePlatform({ platform_slug: "n64" })]);
-      let finish: (v: { success: true; rebake_items: never[] }) => void = () => {};
+      let finish: (v: { success: true }) => void = () => {};
       vi.mocked(backend.setSystemCore).mockReturnValue(
         new Promise((resolve) => {
           finish = resolve;
@@ -2249,7 +2669,7 @@ describe("Library › Platforms", () => {
       expect(container.textContent).toContain("Working on Game Boy Advance");
 
       await act(async () => {
-        finish({ success: true, rebake_items: [] });
+        finish({ success: true });
         for (let i = 0; i < 10; i++) await Promise.resolve();
       });
       await focusRow(container, "Game Boy Advance");
@@ -2275,6 +2695,29 @@ describe("Library › Platforms", () => {
       expect(container.textContent).toContain("Contents");
       expect(container.textContent).toContain("gba_bios.bin");
       expect(contentsCells(container)).toContain("—");
+    });
+
+    it("says above the BIOS table why downloads stay in the store for a platform of several systems", async () => {
+      mockFirmware([
+        firmwarePlatform({
+          store_only: "platform_systems_several",
+          emulator_source: { kind: "retrodeck", starts_games: true },
+          platform_system: {
+            state: "several",
+            source: "retrodeck",
+            systems: ["gba", "gbah"],
+            platform: "Game Boy Advance",
+            slug: "gba",
+            folder: "gba",
+          },
+        }),
+      ]);
+      const { container } = render(<LibraryPage onBack={vi.fn()} />);
+      await flushAsync();
+
+      expect(container.textContent).toContain(
+        "RetroDECK has several systems for Game Boy Advance (gba, gbah). Downloads are kept in Tender's firmware store and linked into none of them.",
+      );
     });
 
     it("says no BIOS is chosen for PCSX2 (Standalone) on the answer it really sends", async () => {
@@ -2535,8 +2978,9 @@ describe("Library › Platforms", () => {
     });
 
     it("never reads a folder's presence as its verdict, even with no verdict at all", async () => {
-      // The register's rule: a folder's verdict is what it HOLDS. A payload
-      // carrying none leaves the row unestablished rather than falling back to
+      // The register's rule (docs/architecture/invariants/firmware.md): a
+      // folder's verdict is what it HOLDS. A payload carrying none leaves the
+      // row unestablished rather than falling back to
       // `downloaded`, which for the linked pcsx2/bios is always true.
       mockFirmware([
         firmwarePlatform({
@@ -2828,7 +3272,7 @@ describe("Library › Platforms", () => {
       });
 
       it("keeps an unestablished verdict and an unestablished need ahead of it", async () => {
-        // The order in `diskMark` is load-bearing: a row nothing could judge is
+        // The order in `biosDiskMark` is load-bearing: a row nothing could judge is
         // `?` whatever the group says, and so is a row no installed emulator
         // could be asked about — both grey, the colour of "not established".
         const container = await renderPlatform([
@@ -3569,7 +4013,7 @@ describe("Library › Platforms", () => {
           fireEvent.click(buttonByText(container, "Download required for YabaSanshiro (1)")!);
         });
 
-        expect(vi.mocked(backend.downloadRequiredFirmware)).toHaveBeenCalledWith("gba", null, null);
+        expect(vi.mocked(backend.downloadRequiredFirmware)).toHaveBeenCalledWith("gba", "gba", null, null);
       });
 
       it("takes the selector's dot and the header from the same fresh answer after a download", async () => {
@@ -3630,6 +4074,7 @@ describe("Library › Platforms", () => {
         });
         expect(vi.mocked(backend.downloadPlatformFirmwareFile)).toHaveBeenCalledWith(
           "gba",
+          "gba",
           "saturn_bios.bin",
           null,
           null,
@@ -3638,7 +4083,12 @@ describe("Library › Platforms", () => {
         await act(async () => {
           fireEvent.click(buttonByText(container, "Download required for Kronos (1)")!);
         });
-        expect(vi.mocked(backend.downloadRequiredFirmware)).toHaveBeenCalledWith("gba", "kronos_libretro.so", null);
+        expect(vi.mocked(backend.downloadRequiredFirmware)).toHaveBeenCalledWith(
+          "gba",
+          "gba",
+          "kronos_libretro.so",
+          null,
+        );
         // The header stays the launching emulator's.
         expect(summary).toContain("The one file YabaSanshiro opens by name is not in place");
         expect(container.textContent).toContain("The one file YabaSanshiro opens by name is not in place");
@@ -3783,7 +4233,13 @@ describe("Library › Platforms", () => {
         for (let i = 0; i < 8; i++) await Promise.resolve();
       });
 
-      expect(vi.mocked(backend.downloadPlatformFirmwareFile)).toHaveBeenCalledWith("gba", "gba_bios.bin", null, null);
+      expect(vi.mocked(backend.downloadPlatformFirmwareFile)).toHaveBeenCalledWith(
+        "gba",
+        "gba",
+        "gba_bios.bin",
+        null,
+        null,
+      );
       // No notice on success: the spinner ending and the re-read rows are the
       // message, which is what the device pass asked for.
       expect(within(container).queryByTestId("status-bios")).toBeNull();
@@ -3820,7 +4276,56 @@ describe("Library › Platforms", () => {
         for (let i = 0; i < 8; i++) await Promise.resolve();
       });
 
-      expect(vi.mocked(backend.downloadPlatformFirmwareFile)).toHaveBeenCalledWith("gba", "gba_bios.bin", 42, null);
+      expect(vi.mocked(backend.downloadPlatformFirmwareFile)).toHaveBeenCalledWith(
+        "gba",
+        "gba",
+        "gba_bios.bin",
+        42,
+        null,
+      );
+    });
+
+    it("asks and downloads by the folder RomM keeps the platform in, beside its slug", async () => {
+      // RomM's built-in `gc` folder holds GameCube games under the slug `ngc`;
+      // Tender's firmware store is kept by the folder (#2734).
+      vi.mocked(backend.getPlatforms).mockResolvedValue({
+        success: true,
+        platforms: [platform({ name: "Nintendo GameCube", slug: "ngc", fs_slug: "gc" })],
+      });
+      mockFirmware([
+        firmwarePlatform({
+          platform_slug: "ngc",
+          files: [
+            firmwareFile({
+              file_name: "IPL.bin",
+              library: {
+                firmware_id: 7,
+                file_name: "IPL.bin",
+                platform_slug: "ngc",
+                matched: "content",
+                md5: "a860e8c0b6d573d191e4ec7db1b1e4f6",
+                size: 2097152,
+                no_checksum: false,
+              },
+            }),
+          ],
+        }),
+      ]);
+      vi.mocked(backend.downloadPlatformFirmwareFile).mockResolvedValue({
+        success: true,
+        message: "Downloaded IPL.bin",
+        downloaded: 1,
+      });
+      const { container } = render(<LibraryPage onBack={vi.fn()} />);
+      await flushAsync();
+
+      await act(async () => {
+        fireEvent.click(buttonByText(container, "Download")!);
+        for (let i = 0; i < 8; i++) await Promise.resolve();
+      });
+
+      expect(vi.mocked(backend.getPlatformFirmwareStatus)).toHaveBeenCalledWith("ngc", "gc");
+      expect(vi.mocked(backend.downloadPlatformFirmwareFile)).toHaveBeenCalledWith("ngc", "gc", "IPL.bin", 7, null);
     });
 
     it("offers no Download for a file already here, nor for one the library does not hold", async () => {
@@ -3841,8 +4346,9 @@ describe("Library › Platforms", () => {
     });
 
     it("keeps a row with no button reachable, which is what lets the table scroll", async () => {
-      // The register's rule: a region scrolls only by moving focus, so a row
-      // nobody can focus is a row nobody can scroll past. A row with neither
+      // The register's rule (docs/architecture/invariants/panel.md): a region
+      // scrolls only by moving focus, so a row nobody can focus is a row nobody
+      // can scroll past. A row with neither
       // button needs the Focusable wrapper, and the wrapper was lost once
       // because the prop it keys on became an always-truthy element. happy-dom
       // has no nav tree, but the `Focusable` mock renders a testid AND surfaces
@@ -4337,7 +4843,7 @@ describe("Library › Platforms", () => {
         });
         await confirmLastModal();
 
-        expect(vi.mocked(backend.deleteBiosFile)).toHaveBeenCalledWith("gba", "gc-pal-12.bin");
+        expect(vi.mocked(backend.deleteBiosFile)).toHaveBeenCalledWith("gba", "gba", "gc-pal-12.bin");
         expect(within(container).getByTestId("status-bios").textContent).toBe(
           "Could not delete gc-pal-12.bin: permission denied",
         );
@@ -4419,8 +4925,8 @@ describe("Library › Platforms", () => {
       mockFirmware([firmwarePlatform(), firmwarePlatform({ platform_slug: "n64" })]);
       vi.mocked(backend.getRegistryPlatforms).mockResolvedValue({
         platforms: [
-          { slug: "gba", name: "GBA", count: 9, reachable_count: 9 },
-          { slug: "n64", name: "N64", count: 4, reachable_count: 4 },
+          { slug: "gba", fs_slug: "gba", name: "GBA", count: 9, reachable_count: 9 },
+          { slug: "n64", fs_slug: "n64", name: "N64", count: 4, reachable_count: 4 },
         ],
       });
       let finish: (v: { success: true; message: string; downloaded: number }) => void = () => {};
@@ -4565,7 +5071,7 @@ describe("Library › Platforms", () => {
           for (let i = 0; i < 8; i++) await Promise.resolve();
         });
 
-        expect(vi.mocked(backend.downloadRequiredFirmware)).toHaveBeenCalledWith("gba", null, null);
+        expect(vi.mocked(backend.downloadRequiredFirmware)).toHaveBeenCalledWith("gba", "gba", null, null);
         expect(events.map((e) => e.detail.type)).toContain("bios");
       } finally {
         globalThis.removeEventListener("romm_data_changed", listener);
@@ -4618,7 +5124,7 @@ describe("Library › Platforms", () => {
         for (let i = 0; i < 8; i++) await Promise.resolve();
       });
 
-      expect(vi.mocked(backend.downloadAllFirmware)).toHaveBeenCalledWith("gba", null);
+      expect(vi.mocked(backend.downloadAllFirmware)).toHaveBeenCalledWith("gba", "gba", null);
     });
 
     it("stays silent towards the game page when a run moved no file", async () => {
@@ -4739,7 +5245,7 @@ describe("Library › Platforms", () => {
       );
 
       await confirmLastModal();
-      expect(vi.mocked(backend.deletePlatformBios)).toHaveBeenCalledWith("gba");
+      expect(vi.mocked(backend.deletePlatformBios)).toHaveBeenCalledWith("gba", "gba");
       expect(within(container).getByTestId("status-bios").textContent).toBe("Deleted 2 BIOS files");
     });
 
@@ -4771,7 +5277,7 @@ describe("Library › Platforms", () => {
           .mock.calls.map(([slug]) => slug)
           .slice(readsBefore);
         expect(since).toEqual(["gba"]);
-        expect(events.map((e) => e.detail)).toEqual([{ type: "bios", platform_slug: "gba" }]);
+        expect(events.map((e) => e.detail)).toEqual([{ type: "bios", platform_slug: "gba", platform_fs_slug: "gba" }]);
       } finally {
         globalThis.removeEventListener("romm_data_changed", listener);
       }
@@ -4917,7 +5423,13 @@ describe("Library › Platforms", () => {
         for (let i = 0; i < 8; i++) await Promise.resolve();
       });
 
-      expect(vi.mocked(backend.downloadPlatformFirmwareFile)).toHaveBeenCalledWith("gba", "gba_bios.bin", null, null);
+      expect(vi.mocked(backend.downloadPlatformFirmwareFile)).toHaveBeenCalledWith(
+        "gba",
+        "gba",
+        "gba_bios.bin",
+        null,
+        null,
+      );
     });
 
     it("says the console does not start without an image where the counts would say nothing is required", async () => {
@@ -5089,7 +5601,7 @@ describe("Library › Platforms", () => {
       await flushAsync();
       await flushAsync();
 
-      expect(vi.mocked(backend.updateBiosLinks)).toHaveBeenCalledExactlyOnceWith("gba", null);
+      expect(vi.mocked(backend.updateBiosLinks)).toHaveBeenCalledExactlyOnceWith("gba", "gba", null);
       expect(reads("gba")).toBe(2);
     });
 
@@ -5120,7 +5632,7 @@ describe("Library › Platforms", () => {
 
     it("brings the links up to date again once the emulator is switched", async () => {
       vi.mocked(backend.updateBiosLinks).mockResolvedValue(linked());
-      vi.mocked(backend.setSystemCore).mockResolvedValue({ success: true, rebake_items: [] });
+      vi.mocked(backend.setSystemCore).mockResolvedValue({ success: true });
       const { container } = render(<LibraryPage onBack={vi.fn()} />);
       await flushAsync();
       await act(async () => {
@@ -5132,8 +5644,8 @@ describe("Library › Platforms", () => {
       await flushAsync();
 
       expect(vi.mocked(backend.updateBiosLinks).mock.calls).toEqual([
-        ["gba", null],
-        ["gba", null],
+        ["gba", "gba", null],
+        ["gba", "gba", null],
       ]);
       const [switched] = vi.mocked(backend.setSystemCore).mock.invocationCallOrder;
       const [, afterSwitch] = vi.mocked(backend.updateBiosLinks).mock.invocationCallOrder;
@@ -5221,6 +5733,57 @@ describe("Library › Platforms", () => {
       expect(within(container).getByTestId("status-bios").textContent).toBe(
         "A different gba_bios.bin was already in Tender's firmware store. It was moved to /d/backups/bios/2026-10-21_20-00-00/t/bios/gba/gba_bios.bin.",
       );
+    });
+  });
+
+  describe("the library rows' identification", () => {
+    const libraryRow = (name: string, md5: string) =>
+      firmwareFile({
+        file_name: name,
+        local_path: `/r/bios/${name}`,
+        declared_by: null,
+        wanted: "not_needed",
+        library: {
+          firmware_id: 1,
+          file_name: name,
+          platform_slug: "gba",
+          matched: "name",
+          md5,
+          size: 16384,
+          no_checksum: false,
+        },
+      });
+    const rowNamed = (container: HTMLElement, name: string) =>
+      [...container.querySelectorAll<HTMLElement>('[data-testid="bios-file-row"]')].find((row) =>
+        row.textContent.includes(name),
+      );
+
+    it("puts the throbber beside Checking… only on the row whose file is being asked about", async () => {
+      mockFirmware([
+        firmwarePlatform({ files: [libraryRow("one.bin", "1".repeat(32)), libraryRow("two.bin", "2".repeat(32))] }),
+      ]);
+      let answerFirst: (v: { success: true; known_as: string[] }) => void = () => {};
+      vi.mocked(backend.identifyLibraryFirmware)
+        .mockReturnValueOnce(
+          new Promise((resolve) => {
+            answerFirst = resolve;
+          }),
+        )
+        .mockReturnValueOnce(new Promise(() => {}));
+      const { container } = render(<LibraryPage onBack={vi.fn()} />);
+      await flushAsync();
+
+      expect(throbberIn(lineWithText(rowNamed(container, "one.bin")!, "Checking…"))).not.toBeNull();
+      expect(lineWithText(rowNamed(container, "two.bin")!, "Checking…")).not.toBeUndefined();
+      expect(throbberIn(rowNamed(container, "two.bin"))).toBeNull();
+
+      await act(async () => {
+        answerFirst({ success: true, known_as: ["gba_bios.bin"] });
+        for (let i = 0; i < 5; i++) await Promise.resolve();
+      });
+
+      expect(throbberIn(rowNamed(container, "one.bin"))).toBeNull();
+      expect(throbberIn(lineWithText(rowNamed(container, "two.bin")!, "Checking…"))).not.toBeNull();
     });
   });
 
@@ -5329,7 +5892,7 @@ describe("Library › Platforms", () => {
       await confirmLastModal();
       await flushAsync();
 
-      expect(vi.mocked(backend.replaceBiosFile)).toHaveBeenCalledWith("gba", PLACE, null);
+      expect(vi.mocked(backend.replaceBiosFile)).toHaveBeenCalledWith("gba", "gba", PLACE, null);
       expect(container.textContent).toContain(`Replaced. The old file is in ${BACKUP}.`);
     });
 
@@ -5520,6 +6083,88 @@ describe("Library › Platforms", () => {
       });
     });
 
+    it("puts the removal's throbber on its status line until the count line appears, then on the count alone", async () => {
+      let answerRemoval: (v: Awaited<ReturnType<typeof backend.removePlatformShortcuts>>) => void = () => {};
+      vi.mocked(backend.removePlatformShortcuts).mockReturnValue(
+        new Promise((resolve) => {
+          answerRemoval = resolve;
+        }),
+      );
+      let releaseClear: () => void = () => {};
+      vi.mocked(clearPlatformCollection).mockImplementation(
+        () =>
+          new Promise<void>((resolve) => {
+            releaseClear = resolve;
+          }),
+      );
+      const { container } = render(<LibraryPage onBack={vi.fn()} />);
+      await flushAsync();
+      await act(async () => {
+        fireEvent.click(buttonByText(container, "Remove 9 shortcuts")!);
+        await Promise.resolve();
+      });
+      await confirmLastModal();
+      await flushAsync();
+
+      // Before the first shortcut is removed there is no count line yet.
+      const before = within(container).getByTestId("status-remove");
+      expect(before.textContent).toBe("Removing Game Boy Advance shortcuts…");
+      expect(throbberIn(before)).not.toBeNull();
+      expect(container.querySelectorAll('[data-testid="spinner"]')).toHaveLength(1);
+
+      await act(async () => {
+        answerRemoval({ success: true, app_ids: [11, 12], rom_ids: [1, 2], platform_name: "Game Boy Advance" });
+        for (let i = 0; i < 10; i++) await Promise.resolve();
+      });
+
+      expect(throbberIn(within(container).getByTestId("status-remove"))).toBeNull();
+      expect(throbberIn(lineWithText(container, "Removing 2 of 2…"))).not.toBeNull();
+      expect(container.querySelectorAll('[data-testid="spinner"]')).toHaveLength(1);
+
+      await act(async () => {
+        releaseClear();
+        for (let i = 0; i < 10; i++) await Promise.resolve();
+      });
+      const done = within(container).getByTestId("status-remove");
+      expect(done.textContent).toMatch(/^Removed /);
+      expect(throbberIn(done)).toBeNull();
+      expect(lineWithText(container, "Removing 2 of 2…")).toBeUndefined();
+    });
+
+    it("keeps the removal's throbber on its status line for the whole run when there is no shortcut to count", async () => {
+      vi.mocked(backend.removePlatformShortcuts).mockResolvedValue({
+        success: true,
+        app_ids: [],
+        rom_ids: [1],
+        platform_name: "Game Boy Advance",
+      });
+      let releaseClear: () => void = () => {};
+      vi.mocked(clearPlatformCollection).mockImplementation(
+        () =>
+          new Promise<void>((resolve) => {
+            releaseClear = resolve;
+          }),
+      );
+      const { container } = render(<LibraryPage onBack={vi.fn()} />);
+      await flushAsync();
+      await act(async () => {
+        fireEvent.click(buttonByText(container, "Remove 9 shortcuts")!);
+        await Promise.resolve();
+      });
+      await confirmLastModal();
+      await flushAsync();
+
+      expect(container.textContent).not.toMatch(/Removing \d+ of \d+…/);
+      expect(throbberIn(within(container).getByTestId("status-remove"))).not.toBeNull();
+      expect(container.querySelectorAll('[data-testid="spinner"]')).toHaveLength(1);
+
+      await act(async () => {
+        releaseClear();
+        for (let i = 0; i < 10; i++) await Promise.resolve();
+      });
+      expect(container.querySelector('[data-testid="spinner"]')).toBeNull();
+    });
+
     it("surfaces the sync_active refusal and removes nothing", async () => {
       vi.mocked(backend.removePlatformShortcuts).mockResolvedValue({
         success: false,
@@ -5602,6 +6247,34 @@ describe("Library › Platforms", () => {
       expect(buttonByText(container, "Delete 0 save files")).toBeDisabled();
     });
 
+    it("puts the throbber beside the delete's status line while it runs, and none beside its result", async () => {
+      let answer: (v: { success: boolean; deleted_count: number; message: string }) => void = () => {};
+      vi.mocked(backend.deletePlatformSaves).mockReturnValue(
+        new Promise((resolve) => {
+          answer = resolve;
+        }),
+      );
+      const { container } = render(<LibraryPage onBack={vi.fn()} />);
+      await flushAsync();
+      await act(async () => {
+        fireEvent.click(buttonByText(container, "Delete 3 save files")!);
+        await Promise.resolve();
+      });
+      await confirmLastModal();
+
+      const waiting = within(container).getByTestId("status-remove");
+      expect(waiting.textContent).toBe("Deleting Game Boy Advance saves…");
+      expect(throbberIn(waiting)).not.toBeNull();
+
+      await act(async () => {
+        answer({ success: true, deleted_count: 3, message: "Deleted 3 save files" });
+        for (let i = 0; i < 5; i++) await Promise.resolve();
+      });
+      const done = within(container).getByTestId("status-remove");
+      expect(done.textContent).toBe("Deleted 3 save files");
+      expect(throbberIn(done)).toBeNull();
+    });
+
     it("surfaces a save deletion that threw", async () => {
       vi.mocked(backend.deletePlatformSaves).mockRejectedValue(new Error("io"));
       const { container } = render(<LibraryPage onBack={vi.fn()} />);
@@ -5614,5 +6287,293 @@ describe("Library › Platforms", () => {
 
       expect(within(container).getByTestId("status-remove").textContent).toBe("Failed to delete saves");
     });
+  });
+});
+
+// Two RomM platforms that share a slug: each is a row of its own, named as its
+// Steam collection is, and every choice and action of a row is that platform's
+// alone (#2452 D1, D2, D11).
+describe("Library › Platforms › two platforms sharing a slug", () => {
+  const SNES = platform({ id: 1, name: "Super Nintendo", slug: "snes", fs_slug: "snes" });
+  const HACKS = platform({ id: 2, name: "Super Nintendo (snes-hacks)", slug: "snes", fs_slug: "snes-hacks" });
+
+  beforeEach(() => {
+    vi.resetAllMocks();
+    vi.mocked(backend.getPlatforms).mockResolvedValue({ success: true, platforms: [SNES, HACKS] });
+    mockFirmware([]);
+    vi.mocked(backend.getRegistryPlatforms).mockResolvedValue({
+      platforms: [
+        { slug: "snes", fs_slug: "snes", name: "Super Nintendo", count: 2, reachable_count: 2 },
+        { slug: "snes", fs_slug: "snes-hacks", name: "Super Nintendo (snes-hacks)", count: 3, reachable_count: 3 },
+      ],
+    });
+    vi.mocked(backend.getSystemCoreInfo).mockResolvedValue(coreInfo());
+    vi.mocked(backend.setSystemCore).mockResolvedValue({ success: true });
+    vi.mocked(backend.countPlatformSaves).mockResolvedValue({ count: 0 });
+    vi.mocked(backend.getCollections).mockResolvedValue({ success: true, collections: [] });
+    vi.mocked(backend.debugLog).mockResolvedValue(undefined);
+    vi.mocked(backend.updateBiosLinks).mockResolvedValue({ success: true, placed: 0, removed: 0 } as BiosLinkResult);
+    vi.mocked(backend.removePlatformShortcuts).mockResolvedValue({
+      success: true,
+      app_ids: [21, 22, 23],
+      rom_ids: [21, 22, 23],
+      platform_name: "Super Nintendo (snes-hacks)",
+    });
+    vi.mocked(backend.reportRemovalResults).mockResolvedValue({ success: true, message: "" });
+    vi.mocked(removeShortcut).mockResolvedValue(undefined);
+    vi.mocked(clearPlatformCollection).mockResolvedValue(undefined);
+  });
+
+  async function openTheCoreMenu(container: HTMLElement): Promise<void> {
+    await act(async () => {
+      fireEvent.click(coreButton(container)!);
+      await Promise.resolve();
+    });
+  }
+
+  it("shows each platform as a row of its own, under its own name", async () => {
+    const { container } = render(<LibraryPage onBack={vi.fn()} />);
+    await flushAsync();
+
+    expect(rowToggle(container, "Super Nintendo (snes-hacks)")).toBeTruthy();
+    const rows = [...container.querySelectorAll<HTMLElement>('[data-testid="focusable"]')].filter(
+      (el) =>
+        el.textContent.includes("Super Nintendo") && el.querySelectorAll('[data-testid="toggle-input"]').length === 1,
+    );
+    expect(rows).toHaveLength(2);
+  });
+
+  it("reads and stores a pick for the row's own platform, so the other row keeps its own", async () => {
+    const { container } = render(<LibraryPage onBack={vi.fn()} />);
+    await flushAsync();
+    await focusRow(container, "Super Nintendo (snes-hacks)");
+
+    await openTheCoreMenu(container);
+    await pickFromCoreMenu("VBA Next");
+
+    expect(vi.mocked(backend.getSystemCoreInfo)).toHaveBeenCalledWith("snes", "snes-hacks");
+    expect(vi.mocked(backend.setSystemCore)).toHaveBeenCalledWith("snes", "snes-hacks", "VBA Next");
+    expect(vi.mocked(backend.setSystemCore)).not.toHaveBeenCalledWith("snes", "snes", expect.anything());
+  });
+
+  it("tells the game pages which platform's pick changed", async () => {
+    const events: CustomEvent[] = [];
+    const listener = ((e: Event) => events.push(e as CustomEvent)) as EventListener;
+    globalThis.addEventListener("romm_data_changed", listener);
+    try {
+      const { container } = render(<LibraryPage onBack={vi.fn()} />);
+      await flushAsync();
+      await focusRow(container, "Super Nintendo (snes-hacks)");
+      await openTheCoreMenu(container);
+      await pickFromCoreMenu("VBA Next");
+      await flushAsync();
+
+      const changed = events.filter((e) => e.detail.type === "core_changed").map((e) => e.detail);
+      expect(changed).toEqual([{ type: "core_changed", platform_fs_slug: "snes-hacks" }]);
+    } finally {
+      globalThis.removeEventListener("romm_data_changed", listener);
+    }
+  });
+
+  it("removes one row's shortcuts by its platform and leaves the other row's count", async () => {
+    const { container } = render(<LibraryPage onBack={vi.fn()} />);
+    await flushAsync();
+    await focusRow(container, "Super Nintendo (snes-hacks)");
+
+    await act(async () => {
+      fireEvent.click(buttonByText(container, "Remove 3 shortcuts")!);
+      await Promise.resolve();
+    });
+    await confirmLastModal();
+    await flushAsync();
+
+    expect(vi.mocked(backend.removePlatformShortcuts)).toHaveBeenCalledWith("snes-hacks");
+    await focusRow(container, "Super Nintendo");
+    expect(buttonByText(container, "Remove 2 shortcuts")).toBeTruthy();
+  });
+
+  it("counts one row's saves by its platform", async () => {
+    vi.mocked(backend.countPlatformSaves).mockResolvedValue({ count: 4 });
+    const { container } = render(<LibraryPage onBack={vi.fn()} />);
+    await flushAsync();
+    await focusRow(container, "Super Nintendo (snes-hacks)");
+
+    expect(vi.mocked(backend.countPlatformSaves)).toHaveBeenCalledWith("snes-hacks");
+  });
+
+  /** Each row's own BIOS answer, by the folder it was asked for. */
+  function answerByFolder(): void {
+    vi.mocked(backend.getPlatformFirmwareStatus).mockImplementation(async (slug: string, folder: string) => ({
+      success: true,
+      platform: firmwarePlatform({
+        platform_slug: slug,
+        files: [firmwareFile({ file_name: `${folder}_bios.bin`, local_path: `/bios/${folder}_bios.bin` })],
+      }),
+    }));
+  }
+
+  it("deletes one row's saves by its platform alone", async () => {
+    vi.mocked(backend.countPlatformSaves).mockResolvedValue({ count: 4 });
+    vi.mocked(backend.deletePlatformSaves).mockResolvedValue({
+      success: true,
+      deleted_count: 4,
+      message: "Deleted 4 save files",
+    });
+    const { container } = render(<LibraryPage onBack={vi.fn()} />);
+    await flushAsync();
+    await focusRow(container, "Super Nintendo (snes-hacks)");
+
+    await act(async () => {
+      fireEvent.click(buttonByText(container, "Delete 4 save files")!);
+      await Promise.resolve();
+    });
+    await confirmLastModal();
+    await flushAsync();
+
+    expect(vi.mocked(backend.deletePlatformSaves).mock.calls).toEqual([["snes-hacks"]]);
+  });
+
+  it("keeps each row's own sync toggle", async () => {
+    vi.mocked(backend.savePlatformSync).mockResolvedValue({ success: true, message: "" });
+    const { container } = render(<LibraryPage onBack={vi.fn()} />);
+    await flushAsync();
+
+    await press(rowToggle(container, "Super Nintendo (snes-hacks)"));
+
+    expect(vi.mocked(backend.savePlatformSync)).toHaveBeenCalledWith("snes-hacks", false);
+    expect(rowToggle(container, "Super Nintendo (snes-hacks)").checked).toBe(false);
+    expect(rowToggle(container, "Super Nintendo").checked).toBe(true);
+  });
+
+  it("asks each row's BIOS answer for its own platform and shows it on that row alone", async () => {
+    answerByFolder();
+    const { container } = render(<LibraryPage onBack={vi.fn()} />);
+    await flushAsync();
+
+    expect(vi.mocked(backend.getPlatformFirmwareStatus)).toHaveBeenCalledWith("snes", "snes");
+    expect(vi.mocked(backend.getPlatformFirmwareStatus)).toHaveBeenCalledWith("snes", "snes-hacks");
+    await focusRow(container, "Super Nintendo (snes-hacks)");
+    expect(container.textContent).toContain("snes-hacks_bios.bin");
+    expect(container.textContent).not.toContain("snes_bios.bin");
+    expect(vi.mocked(backend.updateBiosLinks)).toHaveBeenCalledWith("snes", "snes-hacks", null);
+  });
+
+  /** Every row's BIOS answer, with one file of its own on disk that Tender can delete. */
+  function oneDeletableFileEach(): void {
+    vi.mocked(backend.getPlatformFirmwareStatus).mockImplementation(async (slug: string, folder: string) => ({
+      success: true,
+      platform: firmwarePlatform({
+        platform_slug: slug,
+        deletable_count: 1,
+        files: [
+          firmwareFile({
+            file_name: `${folder}_bios.bin`,
+            local_path: `/bios/${folder}_bios.bin`,
+            downloaded: true,
+            satisfied: true,
+            deletable_count: 1,
+          }),
+        ],
+      }),
+    }));
+  }
+
+  it("deletes one row's BIOS downloads by its own platform", async () => {
+    oneDeletableFileEach();
+    vi.mocked(backend.deletePlatformBios).mockResolvedValue({ success: true, deleted_count: 1, message: "Deleted" });
+    const { container } = render(<LibraryPage onBack={vi.fn()} />);
+    await flushAsync();
+    await focusRow(container, "Super Nintendo (snes-hacks)");
+
+    await act(async () => {
+      fireEvent.click(buttonByText(container, "Delete downloads (1)")!);
+      await Promise.resolve();
+    });
+    await confirmLastModal();
+    await flushAsync();
+
+    expect(vi.mocked(backend.deletePlatformBios).mock.calls).toEqual([["snes", "snes-hacks"]]);
+  });
+
+  it("deletes one file of a row by its own platform", async () => {
+    oneDeletableFileEach();
+    vi.mocked(backend.deleteBiosFile).mockResolvedValue({ success: true, deleted_count: 1, message: "Deleted" });
+    const { container } = render(<LibraryPage onBack={vi.fn()} />);
+    await flushAsync();
+    await focusRow(container, "Super Nintendo (snes-hacks)");
+
+    const rowDelete = [...container.querySelectorAll<HTMLElement>('[data-testid="disk-mark"]')]
+      .map((mark) => mark.parentElement?.parentElement as HTMLElement)
+      .find((grid) => grid.firstElementChild?.getAttribute("title") === "snes-hacks_bios.bin")
+      ?.querySelector("button") as HTMLButtonElement;
+    await act(async () => {
+      fireEvent.click(rowDelete);
+    });
+    await confirmLastModal();
+    await flushAsync();
+
+    expect(vi.mocked(backend.deleteBiosFile).mock.calls).toEqual([["snes", "snes-hacks", "snes-hacks_bios.bin"]]);
+  });
+
+  it("says why the core read of a row was refused, in place of the generic sentence", async () => {
+    vi.mocked(backend.getSystemCoreInfo).mockResolvedValue({
+      success: false,
+      reason: "invalid_value",
+      message: "'' is not a RomM platform slug",
+    });
+    const { container } = render(<LibraryPage onBack={vi.fn()} />);
+    await flushAsync();
+
+    expect(container.textContent).toContain(
+      "RomM lists this platform without a console slug, so Tender cannot tell which emulators it has. Check the platform in RomM.",
+    );
+    expect(container.textContent).not.toContain("'' is not a RomM platform slug");
+    expect(container.textContent).not.toContain("Could not read the emulators for this platform");
+  });
+
+  it("says any other refusal of a row's core read in the refusal's own words", async () => {
+    vi.mocked(backend.getSystemCoreInfo).mockResolvedValue({
+      success: false,
+      reason: "blocked_by_migration",
+      message: "Tender is moving your RetroDECK folder",
+    });
+    const { container } = render(<LibraryPage onBack={vi.fn()} />);
+    await flushAsync();
+
+    expect(container.textContent).toContain("Tender is moving your RetroDECK folder");
+    expect(container.textContent).not.toContain("without a console slug");
+  });
+
+  it("runs a BIOS press for its own row, tells the game pages which platform changed, and leaves the other row's line", async () => {
+    answerByFolder();
+    vi.mocked(backend.downloadAllFirmware).mockResolvedValue({
+      success: true,
+      message: "Downloaded 1 firmware file",
+      downloaded: 1,
+      failed: ["x.bin"],
+    });
+    const events: CustomEvent[] = [];
+    const listener = ((e: Event) => events.push(e as CustomEvent)) as EventListener;
+    globalThis.addEventListener("romm_data_changed", listener);
+    try {
+      const { container } = render(<LibraryPage onBack={vi.fn()} />);
+      await flushAsync();
+      await focusRow(container, "Super Nintendo (snes-hacks)");
+      await act(async () => {
+        fireEvent.click(buttonByText(container, "Download all")!);
+        for (let i = 0; i < 8; i++) await Promise.resolve();
+      });
+      await flushAsync();
+
+      expect(vi.mocked(backend.downloadAllFirmware).mock.calls).toEqual([["snes", "snes-hacks", null]]);
+      expect(events.filter((e) => e.detail.type === "bios").map((e) => e.detail)).toEqual([
+        { type: "bios", platform_slug: "snes", platform_fs_slug: "snes-hacks" },
+      ]);
+      expect(within(container).getByTestId("status-bios").textContent).toContain("Downloaded 1 firmware file");
+      await focusRow(container, "Super Nintendo");
+      expect(within(container).queryByTestId("status-bios")).toBeNull();
+    } finally {
+      globalThis.removeEventListener("romm_data_changed", listener);
+    }
   });
 });

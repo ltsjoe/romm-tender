@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 import threading
 from typing import Any
@@ -24,7 +25,7 @@ from domain.artwork_slot_handover import ArtworkSlotHandover
 from domain.artwork_slot_outcome import ArtworkSlotOutcome
 from domain.rom import Rom
 from domain.rom_file import NoFileOnRomm
-from domain.rom_install import RomInstall
+from domain.rom_install import InstallOrigin, RomInstall
 from lib.errors import (
     NamedRefused,
     Refused,
@@ -70,22 +71,6 @@ class _FakeReachabilityProbe:
         return {"online": self.online}
 
 
-class _FakeRelaunchResolver:
-    """Stand-in for ``RelaunchOptionsResolver.relaunch_item_for_rom``.
-
-    ``items`` maps rom_id → the ``{app_id, launch_options}`` item (or ``None`` for
-    an unexpected resolver miss / uninstalled ROM). Records each queried rom_id.
-    """
-
-    def __init__(self, *, items: dict[int, dict[str, Any] | None] | None = None) -> None:
-        self.items = items or {}
-        self.calls: list[int] = []
-
-    def relaunch_item_for_rom(self, rom_id: int) -> dict[str, Any] | None:
-        self.calls.append(rom_id)
-        return self.items.get(rom_id)
-
-
 class _FakeActiveDownloads:
     """Stand-in for ``DownloadService.active_download_rom_ids`` (returns a set)."""
 
@@ -109,7 +94,7 @@ def _seed_rom(
     revision: str = "",
     tags: tuple[str, ...] = (),
     is_main_sibling: bool = False,
-    applied_launch_options: str | None = None,
+    shortcut_applied: bool = False,
     has_file_on_disk: bool = True,
 ) -> None:
     uow.roms.save(
@@ -126,13 +111,13 @@ def _seed_rom(
             revision=revision,
             tags=tags,
             is_main_sibling=is_main_sibling,
-            applied_launch_options=applied_launch_options,
+            shortcut_applied=shortcut_applied,
             has_file_on_disk=has_file_on_disk,
         )
     )
 
 
-def _seed_install(uow: FakeUnitOfWork, rom_id: int) -> None:
+def _seed_install(uow: FakeUnitOfWork, rom_id: int, origin: InstallOrigin = InstallOrigin.DOWNLOADED) -> None:
     uow.rom_installs.save(
         RomInstall(
             rom_id=rom_id,
@@ -141,6 +126,7 @@ def _seed_install(uow: FakeUnitOfWork, rom_id: int) -> None:
             platform_slug="snes",
             system="snes",
             installed_at="2026-01-01T00:00:00Z",
+            origin=origin,
         )
     )
 
@@ -168,11 +154,6 @@ def romm() -> FakeRommApi:
 
 
 @pytest.fixture
-def settings() -> dict[str, Any]:
-    return {}
-
-
-@pytest.fixture
 def drift_probe() -> _FakeDriftProbe:
     return _FakeDriftProbe()
 
@@ -180,11 +161,6 @@ def drift_probe() -> _FakeDriftProbe:
 @pytest.fixture
 def reachability_probe() -> _FakeReachabilityProbe:
     return _FakeReachabilityProbe()
-
-
-@pytest.fixture
-def relaunch_resolver() -> _FakeRelaunchResolver:
-    return _FakeRelaunchResolver()
 
 
 @pytest.fixture
@@ -202,10 +178,8 @@ def service(
     event_loop,
     uow_factory,
     romm,
-    settings,
     drift_probe,
     reachability_probe,
-    relaunch_resolver,
     active_downloads,
     prune_conflicts,
 ) -> VersionSwitchService:
@@ -216,10 +190,8 @@ def service(
             clock=FakeClock(),
             uow_factory=uow_factory,
             romm_api=romm,
-            settings=settings,
             drift_probe=drift_probe,
             reachability_probe=reachability_probe,
-            relaunch_resolver=relaunch_resolver,
             active_downloads=active_downloads,
             conflict_rules=_make_conflict_rules(prune_conflicts=prune_conflicts),
         ),
@@ -261,7 +233,7 @@ class TestGetVersionList:
         assert result["bound_vanished"] is False
         assert result["bound_version"]["rom_id"] == 1
         assert result["bound_version"]["active"] is True
-        assert result["bound_version"]["is_default"] is True
+        assert result["bound_version"]["is_default"] is False
 
     def test_null_group_key_is_a_solo_group(self, event_loop, service, uow, romm):
         # An unbackfilled row is its own group, not a bucket every keyless row
@@ -291,6 +263,48 @@ class TestGetVersionList:
         # Default badge ignores the current binding → the is_main_sibling wins.
         assert by_id[2]["is_default"] is True
         assert by_id[1]["is_default"] is False
+
+    def test_a_member_on_another_shortcut_is_marked_bound_elsewhere_and_stays_switchable(
+        self, event_loop, service, uow, romm
+    ):
+        _seed_rom(uow, rom_id=1, app_id=_APP_ID)
+        _seed_rom(uow, rom_id=2, app_id=777)
+        _seed_rom(uow, rom_id=3, app_id=None)
+        romm.roms[1] = {"id": 1, "sibling_roms": []}
+
+        by_id = {v["rom_id"]: v for v in _run(event_loop, service.get_version_list(_APP_ID))["versions"]}
+
+        assert {rom_id: row["bound_elsewhere"] for rom_id, row in by_id.items()} == {1: False, 2: True, 3: False}
+        assert by_id[2]["switchable"] is True
+
+    def test_a_version_on_another_shortcut_carries_the_badge_romm_flags_it_with(self, event_loop, service, uow, romm):
+        _seed_rom(uow, rom_id=1, app_id=_APP_ID)
+        _seed_rom(uow, rom_id=2, app_id=777, is_main_sibling=True)
+        romm.roms[1] = {"id": 1, "sibling_roms": []}
+
+        by_id = {v["rom_id"]: v for v in _run(event_loop, service.get_version_list(_APP_ID))["versions"]}
+
+        assert (by_id[2]["bound_elsewhere"], by_id[2]["is_default"]) == (True, True)
+        assert by_id[1]["is_default"] is False
+
+    def test_every_version_romm_flags_carries_the_badge(self, event_loop, service, uow, romm):
+        _seed_rom(uow, rom_id=1, app_id=_APP_ID)
+        _seed_rom(uow, rom_id=2, app_id=None, is_main_sibling=True)
+        _seed_rom(uow, rom_id=3, app_id=None, is_main_sibling=True)
+        romm.roms[1] = {"id": 1, "sibling_roms": []}
+
+        by_id = {v["rom_id"]: v for v in _run(event_loop, service.get_version_list(_APP_ID))["versions"]}
+
+        assert {rom_id: row["is_default"] for rom_id, row in by_id.items()} == {1: False, 2: True, 3: True}
+
+    def test_a_server_only_version_is_never_bound_elsewhere(self, event_loop, service, uow, romm):
+        _seed_rom(uow, rom_id=1, app_id=_APP_ID)
+        romm.roms[1] = {"id": 1, "sibling_roms": [{"id": 5, "fs_name_no_ext": "Game (Japan)"}]}
+        romm.roms[5] = {"id": 5, "platform_id": 57, "fs_name_no_ext": "Game (Japan)"}
+
+        by_id = {v["rom_id"]: v for v in _run(event_loop, service.get_version_list(_APP_ID))["versions"]}
+
+        assert (by_id[5]["synced"], by_id[5]["bound_elsewhere"]) == (False, False)
 
     def test_server_only_stub_marked_unsynced(self, event_loop, service, uow, romm):
         _seed_rom(uow, rom_id=1, app_id=_APP_ID, regions=("USA",))
@@ -415,20 +429,20 @@ class TestGetVersionList:
             assert u.roms.get(5).sibling_group_key == _GROUP
             assert u.roms.get(5).shortcut_app_id == _APP_ID
 
-    def test_cross_group_sibling_excluded_from_default(self, event_loop, service, uow, romm):
-        # A cross-group RomM sibling that WOULD rank as the default (is_main_sibling
-        # on the server) must not win the Default badge — it is not a switchable
-        # member of this group, so it is dropped from the default ranking.
+    def test_a_cross_group_sibling_romm_flags_carries_the_badge_and_stays_unswitchable(
+        self, event_loop, service, uow, romm
+    ):
+        # A cross-group RomM sibling RomM flags as its default carries the badge —
+        # the label is RomM's — while it stays non-switchable for this group.
         _seed_rom(uow, rom_id=1, app_id=_APP_ID, group_key=_GROUP, regions=("USA",))
         _seed_rom(uow, rom_id=2, app_id=None, group_key=_GROUP, regions=("Japan",))
         _seed_rom(uow, rom_id=5, app_id=None, group_key="ss:19274:57")
         romm.roms[1] = {"id": 1, "sibling_roms": [{"id": 5, "name": "Lara", "fs_name_no_ext": "Lara"}]}
-        romm.roms[5] = {"id": 5, "platform_id": 57, "is_main_sibling": True}
+        romm.roms[5] = {"id": 5, "platform_id": 57, "rom_user": {"is_main_sibling": True}}
 
         by_id = {v["rom_id"]: v for v in _run(event_loop, service.get_version_list(_APP_ID))["versions"]}
         assert by_id[5]["switchable"] is False
-        assert by_id[5]["is_default"] is False  # excluded despite is_main_sibling
-        assert by_id[1]["is_default"] or by_id[2]["is_default"]  # default stays in-group
+        assert by_id[5]["is_default"] is True
 
     def test_server_unreachable_degrades_to_local_only(self, event_loop, service, uow, romm):
         _seed_rom(uow, rom_id=1, app_id=_APP_ID)
@@ -571,7 +585,7 @@ class TestGetVersionList:
         assert result["bound_version"]["vanished"] is True
         assert result["bound_version"]["is_default"] is False
 
-    def test_vanished_stale_main_sibling_never_receives_default_badge(self, event_loop, service, uow, romm):
+    def test_a_vanished_version_romm_flagged_carries_the_badge(self, event_loop, service, uow, romm):
         _seed_rom(uow, rom_id=1, app_id=None, is_main_sibling=True)
         _seed_rom(uow, rom_id=10, app_id=_APP_ID)
         romm.roms[10] = {"id": 10, "sibling_roms": []}
@@ -580,10 +594,10 @@ class TestGetVersionList:
         by_id = {v["rom_id"]: v for v in _run(event_loop, service.get_version_list(_APP_ID))["versions"]}
 
         assert by_id[1]["vanished"] is True
-        assert by_id[1]["is_default"] is False
-        assert by_id[10]["is_default"] is True
+        assert by_id[1]["is_default"] is True
+        assert by_id[10]["is_default"] is False
 
-    def test_vanished_lower_id_never_wins_metadata_tie(self, event_loop, service, uow, romm):
+    def test_a_vanished_version_without_a_flag_carries_no_badge(self, event_loop, service, uow, romm):
         _seed_rom(uow, rom_id=1, app_id=None, name="Same", fs_name="same.sfc")
         _seed_rom(uow, rom_id=10, app_id=_APP_ID, name="Same", fs_name="same.sfc")
         romm.roms[10] = {"id": 10, "sibling_roms": []}
@@ -591,10 +605,12 @@ class TestGetVersionList:
 
         by_id = {v["rom_id"]: v for v in _run(event_loop, service.get_version_list(_APP_ID))["versions"]}
 
-        assert by_id[1]["is_default"] is False
-        assert by_id[10]["is_default"] is True
+        assert by_id[1]["vanished"] is True
+        assert (by_id[1]["is_default"], by_id[10]["is_default"]) == (False, False)
 
-    def test_a_member_without_a_file_is_marked_and_never_the_default(self, event_loop, service, uow, romm):
+    def test_a_member_without_a_file_is_marked_and_carries_the_badge_romm_flags_it_with(
+        self, event_loop, service, uow, romm
+    ):
         _seed_rom(uow, rom_id=1, app_id=_APP_ID)
         _seed_rom(uow, rom_id=2, app_id=None, is_main_sibling=True, has_file_on_disk=False)
         romm.roms[1] = {"id": 1, "sibling_roms": []}
@@ -602,9 +618,11 @@ class TestGetVersionList:
         by_id = {v["rom_id"]: v for v in _run(event_loop, service.get_version_list(_APP_ID))["versions"]}
 
         assert (by_id[1]["no_file"], by_id[2]["no_file"]) == (False, True)
-        assert (by_id[1]["is_default"], by_id[2]["is_default"]) == (True, False)
+        assert (by_id[1]["is_default"], by_id[2]["is_default"]) == (False, True)
 
-    def test_a_server_only_version_without_a_file_is_marked_and_never_the_default(self, event_loop, service, uow, romm):
+    def test_a_server_only_version_without_a_file_is_marked_and_carries_the_badge_romm_flags_it_with(
+        self, event_loop, service, uow, romm
+    ):
         _seed_rom(uow, rom_id=1, app_id=_APP_ID)
         romm.roms[1] = {"id": 1, "sibling_roms": [{"id": 5, "fs_name_no_ext": "Game (Japan)"}]}
         romm.roms[5] = {
@@ -619,9 +637,9 @@ class TestGetVersionList:
         by_id = {v["rom_id"]: v for v in _run(event_loop, service.get_version_list(_APP_ID))["versions"]}
 
         assert by_id[5]["no_file"] is True
-        assert (by_id[1]["is_default"], by_id[5]["is_default"]) == (True, False)
+        assert (by_id[1]["is_default"], by_id[5]["is_default"]) == (False, True)
 
-    def test_a_single_version_without_a_file_is_not_the_default(self, event_loop, service, uow, romm):
+    def test_a_single_version_without_a_flag_carries_no_badge(self, event_loop, service, uow, romm):
         _seed_rom(uow, rom_id=1, app_id=_APP_ID, has_file_on_disk=False)
         romm.roms[1] = {"id": 1, "sibling_roms": []}
 
@@ -662,17 +680,16 @@ class TestGetVersionList:
         assert result["multi_version"] is True
         assert all(v["vanished"] is False for v in result["versions"])
 
-    def test_preferred_region_heads_default(self, event_loop, service, uow, romm, settings):
-        # No is_main_sibling → the default falls to the 1G1R region ranking, and
-        # preferred_region re-heads it (Japan over the USA that would win by default).
+    def test_without_a_flag_no_version_carries_the_badge(self, event_loop, service, uow, romm):
+        # No is_main_sibling anywhere → RomM holds no default, and no region
+        # ranking stands in for one.
         _seed_rom(uow, rom_id=1, app_id=_APP_ID, regions=("USA",))
         _seed_rom(uow, rom_id=2, app_id=None, regions=("Japan",))
         romm.roms[1] = {"id": 1, "sibling_roms": []}
-        settings["preferred_region"] = "Japan"
 
         result = _run(event_loop, service.get_version_list(_APP_ID))
         by_id = {v["rom_id"]: v for v in result["versions"]}
-        assert by_id[2]["is_default"] is True
+        assert by_id[2]["is_default"] is False
         assert by_id[1]["is_default"] is False
 
 
@@ -683,9 +700,9 @@ def _default_rom_id(result: dict[str, Any]) -> int | None:
 class TestTheDefaultReadsTheLiveMainVersionFlag:
     """The Default badge takes each version's default-version flag from the bound ROM's live answer (#743 D4).
 
-    ``_seed_group`` gives every member one region, so without a flag the
-    ranking orders them by label: rom 1 (``game_1``), rom 3, then rom 2
-    (``game_8``), which the stored flag names.
+    ``_seed_group`` stores the flag on rom 2 alone, so a badge anywhere else
+    can only come from the live answer, and none at all means the live answer
+    took the stored flag back.
     """
 
     @staticmethod
@@ -705,7 +722,7 @@ class TestTheDefaultReadsTheLiveMainVersionFlag:
         assert _default_rom_id(_run(event_loop, service.get_version_list(_APP_ID))) == 3
 
     def test_a_pick_of_the_bound_version_is_read_off_its_own_rom_user(self, event_loop, service, uow, romm):
-        # The bound version sorts last here, so only its own flag can make it the default.
+        # The bound version's own flag is stated only in its rom_user.
         _seed_rom(uow, rom_id=1, app_id=_APP_ID, fs_name="game_9.sfc", regions=("USA",))
         _seed_rom(uow, rom_id=2, app_id=None, fs_name="game_8.sfc", regions=("USA",), is_main_sibling=True)
         _seed_rom(uow, rom_id=3, app_id=None, regions=("USA",))
@@ -717,7 +734,7 @@ class TestTheDefaultReadsTheLiveMainVersionFlag:
 
         assert _default_rom_id(_run(event_loop, service.get_version_list(_APP_ID))) == 1
 
-    def test_a_pick_taken_back_in_romm_leaves_the_ranking_to_decide(self, event_loop, service, uow, romm):
+    def test_a_pick_taken_back_in_romm_leaves_no_default(self, event_loop, service, uow, romm):
         self._seed_group(uow)
         romm.roms[1] = {
             "id": 1,
@@ -725,7 +742,7 @@ class TestTheDefaultReadsTheLiveMainVersionFlag:
             "sibling_roms": [{"id": 2, "is_main_sibling": False}, {"id": 3, "is_main_sibling": False}],
         }
 
-        assert _default_rom_id(_run(event_loop, service.get_version_list(_APP_ID))) == 1
+        assert _default_rom_id(_run(event_loop, service.get_version_list(_APP_ID))) is None
 
     def test_a_stub_without_the_flag_keeps_its_members_stored_flag(self, event_loop, service, uow, romm):
         self._seed_group(uow)
@@ -810,16 +827,113 @@ class TestTheDefaultReadsTheLiveMainVersionFlag:
 # ── switch_version ───────────────────────────────────────────────────────
 
 
-def _assert_success(result: dict[str, Any], *, rom_id: int, installed: bool, launch_options: str) -> None:
+def _assert_success(result: dict[str, Any], *, rom_id: int, installed: bool) -> None:
     result = dict(result)
     assert result.pop("prune_lease_token").startswith("version_switch:")
     assert result == {
         "success": True,
         "rom_id": rom_id,
         "target_installed": installed,
-        "launch_options": launch_options,
         "app_id": _APP_ID,
     }
+
+
+class TestAVersionTheUserHidInRomm:
+    """The picker marks a version the user hid in RomM, asking RomM once per open (#2502 D1, D5)."""
+
+    @staticmethod
+    def _seed(uow, romm):
+        _seed_rom(uow, rom_id=1, app_id=_APP_ID)
+        _seed_rom(uow, rom_id=2, app_id=None)
+        romm.roms[1] = {"id": 1, "sibling_roms": [{"id": 2}, {"id": 5, "fs_name_no_ext": "Game (Japan)"}]}
+        romm.roms[2] = {"id": 2}
+        romm.roms[5] = {"id": 5, "platform_id": 57, "fs_name_no_ext": "Game (Japan)"}
+
+    def test_a_hidden_member_and_a_hidden_server_only_version_are_marked_and_stay_switchable(
+        self, event_loop, service, uow, romm
+    ):
+        self._seed(uow, romm)
+        romm.hidden_rom_ids = {2, 5}
+
+        by_id = {v["rom_id"]: v for v in _run(event_loop, service.get_version_list(_APP_ID))["versions"]}
+
+        assert {rom_id: row["hidden"] for rom_id, row in by_id.items()} == {1: False, 2: True, 5: True}
+        assert (by_id[2]["switchable"], by_id[5]["switchable"]) == (True, True)
+        assert [name for name, _args, _kwargs in romm.call_log].count("list_hidden_roms") == 1
+
+    def test_the_hidden_bound_version_is_marked(self, event_loop, service, uow, romm):
+        self._seed(uow, romm)
+        romm.hidden_rom_ids = {1}
+
+        by_id = {v["rom_id"]: v for v in _run(event_loop, service.get_version_list(_APP_ID))["versions"]}
+
+        assert {rom_id: row["hidden"] for rom_id, row in by_id.items()} == {1: True, 2: False, 5: False}
+
+    def test_a_bound_version_romm_no_longer_has_still_marks_a_hidden_sibling(self, event_loop, service, uow, romm):
+        _seed_rom(uow, rom_id=1, app_id=_APP_ID)
+        _seed_rom(uow, rom_id=2, app_id=None)
+        romm.get_rom_simple_side_effect = RommNotFoundError("HTTP 404: Not Found")
+        romm.hidden_rom_ids = {2}
+        romm.roms[2] = {"id": 2}
+
+        by_id = {v["rom_id"]: v for v in _run(event_loop, service.get_version_list(_APP_ID))["versions"]}
+
+        assert {rom_id: row["hidden"] for rom_id, row in by_id.items()} == {1: False, 2: True}
+
+    @pytest.mark.parametrize("unreadable", ["raises", "no-index"])
+    def test_an_answer_that_cannot_be_read_marks_nothing(self, event_loop, service, uow, romm, caplog, unreadable):
+        self._seed(uow, romm)
+        romm.hidden_rom_ids = {2, 5}
+        if unreadable == "raises":
+            romm.list_hidden_roms_side_effect = RommConnectionError("down")
+        else:
+            romm.list_hidden_roms_answer = {"items": [{"id": 2}], "total": 2}
+
+        with caplog.at_level(logging.WARNING):
+            result = _run(event_loop, service.get_version_list(_APP_ID))
+
+        assert [v["hidden"] for v in result["versions"]] == [False, False, False]
+        assert result["server_query_failed"] is False
+        assert "hidden in RomM" in caplog.text
+
+
+class TestUnderABoundRowWithoutAGroupKey:
+    """A version with a local row is marked from that row, not offered as a not-synced one (#2502 D6)."""
+
+    @staticmethod
+    def _seed(uow, romm, *, app_id_of_2):
+        _seed_rom(uow, rom_id=1, app_id=_APP_ID, group_key=None)
+        _seed_rom(uow, rom_id=2, app_id=app_id_of_2, group_key=_GROUP)
+        romm.roms[1] = {"id": 1, "sibling_roms": [{"id": 2}, {"id": 5}]}
+        romm.roms[2] = {"id": 2, "platform_id": 57}
+        romm.roms[5] = {"id": 5, "platform_id": 57}
+
+    def test_a_version_on_its_own_shortcut_is_marked_synced_and_bound_elsewhere(self, event_loop, service, uow, romm):
+        self._seed(uow, romm, app_id_of_2=777)
+
+        by_id = {v["rom_id"]: v for v in _run(event_loop, service.get_version_list(_APP_ID))["versions"]}
+
+        assert (by_id[2]["synced"], by_id[2]["bound_elsewhere"]) == (True, True)
+        assert (by_id[5]["synced"], by_id[5]["bound_elsewhere"]) == (False, False)
+        refused = _refusal(event_loop, service.switch_version(_APP_ID, 2, False))
+        assert refused.reason == "bound_elsewhere"
+
+    def test_a_version_with_a_local_row_and_no_shortcut_is_marked_synced_only(self, event_loop, service, uow, romm):
+        self._seed(uow, romm, app_id_of_2=None)
+
+        by_id = {v["rom_id"]: v for v in _run(event_loop, service.get_version_list(_APP_ID))["versions"]}
+
+        assert (by_id[2]["synced"], by_id[2]["bound_elsewhere"], by_id[2]["switchable"]) == (True, False, True)
+
+    def test_under_a_keyed_bound_row_a_version_of_another_group_stays_unmarked(self, event_loop, service, uow, romm):
+        """Such a version is refused ``not_in_group`` first, so the picker shows it as not switchable alone."""
+        _seed_rom(uow, rom_id=1, app_id=_APP_ID, group_key=_GROUP)
+        _seed_rom(uow, rom_id=2, app_id=777, group_key="ss:19274:57")
+        romm.roms[1] = {"id": 1, "sibling_roms": [{"id": 2}]}
+
+        by_id = {v["rom_id"]: v for v in _run(event_loop, service.get_version_list(_APP_ID))["versions"]}
+
+        assert (by_id[2]["synced"], by_id[2]["bound_elsewhere"], by_id[2]["switchable"]) == (False, False, False)
 
 
 class TestSwitchVersion:
@@ -871,7 +985,7 @@ class TestSwitchVersion:
         active_downloads.ids = {999}
 
         result = _run(event_loop, service.switch_version(_APP_ID, 2, False))
-        _assert_success(result, rom_id=2, installed=False, launch_options="")
+        _assert_success(result, rom_id=2, installed=False)
 
     def test_t2_switch_away_synced_saves_is_free(self, event_loop, service, uow, romm, drift_probe, reachability_probe):
         # Bound version installed, saves synced (no drift) → free switch after one
@@ -881,7 +995,7 @@ class TestSwitchVersion:
         _seed_install(uow, 1)
 
         result = _run(event_loop, service.switch_version(_APP_ID, 2, False))
-        _assert_success(result, rom_id=2, installed=False, launch_options="")
+        _assert_success(result, rom_id=2, installed=False)
         assert drift_probe.calls == [1]  # drift probed on the bound (installed) version
         assert reachability_probe.calls == 0  # no block → no reachability probe
         assert _romm_call_ids(romm, "get_rom_once") == [2]
@@ -890,9 +1004,9 @@ class TestSwitchVersion:
             assert u.roms.get(2).shortcut_app_id == _APP_ID
             assert u.roms.get(1).shortcut_app_id is None
 
-    def test_local_target_404_refuses_without_mutation(self, event_loop, service, uow, romm, relaunch_resolver):
-        _seed_rom(uow, rom_id=1, app_id=_APP_ID, applied_launch_options="old-command")
-        _seed_rom(uow, rom_id=2, app_id=None, applied_launch_options="target-command")
+    def test_local_target_404_refuses_without_mutation(self, event_loop, service, uow, romm):
+        _seed_rom(uow, rom_id=1, app_id=_APP_ID, shortcut_applied=True)
+        _seed_rom(uow, rom_id=2, app_id=None, shortcut_applied=True)
         _seed_install(uow, 2)
         romm.get_rom_once_side_effect_by_id[2] = RommNotFoundError("HTTP 404: Not Found")
 
@@ -901,12 +1015,11 @@ class TestSwitchVersion:
         assert (refused.message, refused.details) == ("This version is no longer available on RomM.", {})
         assert _romm_call_ids(romm, "get_rom_once") == [2]
         assert _romm_call_ids(romm, "get_rom") == []
-        assert relaunch_resolver.calls == []
         with uow as current:
             assert current.roms.get(1).shortcut_app_id == _APP_ID
-            assert current.roms.get(1).applied_launch_options == "old-command"
+            assert current.roms.get(1).shortcut_applied is True
             assert current.roms.get(2).shortcut_app_id is None
-            assert current.roms.get(2).applied_launch_options == "target-command"
+            assert current.roms.get(2).shortcut_applied is True
             assert current.rom_installs.get(2) is not None
 
     def test_allow_stranded_does_not_bypass_local_target_404(self, event_loop, service, uow, romm, drift_probe):
@@ -945,7 +1058,7 @@ class TestSwitchVersion:
         with caplog.at_level(logging.WARNING, logger="test_version_switch"):
             result = _run(event_loop, service.switch_version(_APP_ID, 2, False))
 
-        _assert_success(result, rom_id=2, installed=False, launch_options="")
+        _assert_success(result, rom_id=2, installed=False)
         assert _romm_call_ids(romm, "get_rom_once") == [2]
         assert _romm_call_ids(romm, "get_rom") == []
         assert "target liveness probe failed open for rom 2" in caplog.text
@@ -971,55 +1084,51 @@ class TestSwitchVersion:
         with caplog.at_level(logging.WARNING, logger="test_version_switch"):
             result = _run(event_loop, service.switch_version(_APP_ID, 2, False))
 
-        _assert_success(result, rom_id=2, installed=False, launch_options="")
+        _assert_success(result, rom_id=2, installed=False)
         assert calls == [2]
         assert _romm_call_ids(romm, "get_rom") == []
         assert "target liveness probe returned an untrustworthy payload for rom 2; failing open" in caplog.text
 
-    def test_records_applied_launch_options_for_installed_target(self, event_loop, service, uow, relaunch_resolver):
-        # Switching onto an installed version re-bakes its launch command (the
-        # frontend writes it onto the sticky shortcut); recording it as the applied
-        # state keeps the next sync from re-touching the now-correct shortcut (#1383).
+    def test_a_switch_onto_an_installed_target_records_no_launch_command(self, event_loop, service, uow):
+        # The sticky shortcut's launch options are its appId; the next start asks
+        # for the target's command, so nothing is written or recorded here.
         _seed_rom(uow, rom_id=1, app_id=_APP_ID)
         _seed_rom(uow, rom_id=2, app_id=None)
         _seed_install(uow, 2)
-        relaunch_resolver.items = {2: {"app_id": _APP_ID, "launch_options": "flatpak run … /game_2.sfc"}}
 
         result = _run(event_loop, service.switch_version(_APP_ID, 2, False))
 
-        _assert_success(result, rom_id=2, installed=True, launch_options="flatpak run … /game_2.sfc")
+        _assert_success(result, rom_id=2, installed=True)
         with uow as u:
-            assert u.roms.get(2).applied_launch_options == "flatpak run … /game_2.sfc"
+            assert u.roms.get(2).shortcut_applied is False
 
-    def test_records_empty_applied_for_uninstalled_target(self, event_loop, service, uow):
-        # Switching onto an uninstalled version leaves the shortcut on the empty
-        # placeholder; that placeholder is recorded so the next sync skips it (#1383).
+    def test_a_switch_onto_an_uninstalled_target_records_no_launch_command(self, event_loop, service, uow):
         _seed_rom(uow, rom_id=1, app_id=_APP_ID)
         _seed_rom(uow, rom_id=2, app_id=None)
 
         result = _run(event_loop, service.switch_version(_APP_ID, 2, False))
 
-        _assert_success(result, rom_id=2, installed=False, launch_options="")
+        _assert_success(result, rom_id=2, installed=False)
         with uow as u:
-            assert u.roms.get(2).applied_launch_options == ""
+            assert u.roms.get(2).shortcut_applied is False
 
-    def test_t3_switch_back_to_installed_returns_launch_options(self, event_loop, service, uow, relaunch_resolver):
-        # Switching onto a still-downloaded version re-bakes its full launch command.
+    @pytest.mark.parametrize("origin", list(InstallOrigin))
+    def test_t3_switch_back_to_installed_answers_it_installed(self, event_loop, service, uow, origin):
+        # Switching onto a still-downloaded version answers it installed.
         _seed_rom(uow, rom_id=1, app_id=_APP_ID)
         _seed_rom(uow, rom_id=2, app_id=None)
-        _seed_install(uow, 2)
-        relaunch_resolver.items[2] = {"app_id": _APP_ID, "launch_options": "flatpak run net.retrodeck.retrodeck /x"}
+        _seed_install(uow, 2, origin)
 
         result = _run(event_loop, service.switch_version(_APP_ID, 2, False))
-        _assert_success(result, rom_id=2, installed=True, launch_options="flatpak run net.retrodeck.retrodeck /x")
-        assert relaunch_resolver.calls == [2]
+        _assert_success(result, rom_id=2, installed=True)
 
+    @pytest.mark.parametrize("origin", list(InstallOrigin))
     def test_t4_unsynced_saves_online_soft_blocks(
-        self, event_loop, service, uow, romm, drift_probe, reachability_probe
+        self, event_loop, service, uow, romm, drift_probe, reachability_probe, origin
     ):
         _seed_rom(uow, rom_id=1, app_id=_APP_ID, fs_name="Game (USA).sfc")
         _seed_rom(uow, rom_id=2, app_id=None)
-        _seed_install(uow, 1)
+        _seed_install(uow, 1, origin)
         drift_probe.drifted = True
         reachability_probe.online = True
 
@@ -1105,7 +1214,7 @@ class TestSwitchVersion:
         romm.get_rom_once_side_effect_by_id[2] = ConnectionError("offline")
 
         result = _run(event_loop, service.switch_version(_APP_ID, 2, True))
-        _assert_success(result, rom_id=2, installed=False, launch_options="")
+        _assert_success(result, rom_id=2, installed=False)
         assert drift_probe.calls == []
         assert reachability_probe.calls == 0
         assert _romm_call_ids(romm, "get_rom_once") == [2]
@@ -1125,7 +1234,7 @@ class TestSwitchVersion:
         drift_probe.drifted = False
         retried = _run(event_loop, service.switch_version(_APP_ID, 2, False))
 
-        _assert_success(retried, rom_id=2, installed=False, launch_options="")
+        _assert_success(retried, rom_id=2, installed=False)
         assert _romm_call_ids(romm, "get_rom_once") == [2]
 
     def test_switch_anyway_retry_probes_target(self, event_loop, service, uow, romm, drift_probe):
@@ -1139,7 +1248,7 @@ class TestSwitchVersion:
 
         forced = _run(event_loop, service.switch_version(_APP_ID, 2, True))
 
-        _assert_success(forced, rom_id=2, installed=False, launch_options="")
+        _assert_success(forced, rom_id=2, installed=False)
         assert _romm_call_ids(romm, "get_rom_once") == [2]
 
     def test_t6_synced_offline_switch_probe_fails_open(
@@ -1155,32 +1264,18 @@ class TestSwitchVersion:
         romm.get_rom_once_side_effect_by_id[2] = ConnectionError("offline")
 
         result = _run(event_loop, service.switch_version(_APP_ID, 2, False))
-        _assert_success(result, rom_id=2, installed=False, launch_options="")
+        _assert_success(result, rom_id=2, installed=False)
         assert reachability_probe.calls == 0
         assert _romm_call_ids(romm, "get_rom_once") == [2]
         assert _romm_call_ids(romm, "get_rom") == []
 
-    def test_switch_to_active_is_noop_success(self, event_loop, service, uow, romm, relaunch_resolver):
+    def test_switch_to_active_is_noop_success(self, event_loop, service, uow, romm):
         _seed_rom(uow, rom_id=1, app_id=_APP_ID, name="Game 1")
         _seed_install(uow, 1)
-        relaunch_resolver.items[1] = {"app_id": _APP_ID, "launch_options": "cmd"}
 
         result = _run(event_loop, service.switch_version(_APP_ID, 1, False))
-        _assert_success(result, rom_id=1, installed=True, launch_options="cmd")
+        _assert_success(result, rom_id=1, installed=True)
         assert _romm_call_ids(romm, "get_rom_once") == []
-
-    def test_resolver_miss_on_installed_target_still_succeeds(self, event_loop, service, uow, relaunch_resolver):
-        # Installed target but the resolver unexpectedly returns nothing: the rebind
-        # is committed, launch_options degrades to "" (logged loudly, not faked as failure).
-        _seed_rom(uow, rom_id=1, app_id=_APP_ID)
-        _seed_rom(uow, rom_id=2, app_id=None)
-        _seed_install(uow, 2)  # relaunch_resolver has no item for 2 → returns None
-
-        result = _run(event_loop, service.switch_version(_APP_ID, 2, False))
-        _assert_success(result, rom_id=2, installed=True, launch_options="")
-        assert relaunch_resolver.calls == [2]
-        with uow as u:
-            assert u.roms.get(2).shortcut_app_id == _APP_ID  # binding committed
 
     def test_a_local_target_without_a_file_that_is_not_installed_is_refused(self, event_loop, service, uow, romm):
         _seed_rom(uow, rom_id=1, app_id=_APP_ID)
@@ -1234,7 +1329,7 @@ class TestSwitchVersion:
         refused = _refusal(event_loop, service.switch_version(_APP_ID, 2, False))
         assert (refused.reason, refused.message) == (
             "bound_elsewhere",
-            "Version 2 is already used by another shortcut.",
+            "This version is on another shortcut of this game — switch that shortcut to another version first.",
         )
         assert _romm_call_ids(romm, "get_rom_once") == []
 
@@ -1328,7 +1423,7 @@ class TestSwitchVersion:
         }
 
         result = _run(event_loop, service.switch_version(_APP_ID, 3, False))
-        _assert_success(result, rom_id=3, installed=False, launch_options="")
+        _assert_success(result, rom_id=3, installed=False)
         assert _romm_call_ids(romm, "get_rom_once") == []
         assert _romm_call_ids(romm, "get_rom") == [3]
         with uow as u:
@@ -1337,10 +1432,26 @@ class TestSwitchVersion:
             assert persisted.shortcut_app_id == _APP_ID
             assert persisted.regions == ("Japan",)
             assert persisted.sibling_group_key == "igdb:100:57"
-            # The server-reported size rides the switch persist (#1395) so a
-            # server-only sibling shows its download size without a resync.
-            assert persisted.fs_size_bytes == 4_194_304
             assert u.roms.get(1).shortcut_app_id is None
+
+    def test_a_server_only_target_is_persisted_without_the_size_of_the_whole_game(self, event_loop, service, uow, romm):
+        _seed_rom(uow, rom_id=1, app_id=_APP_ID, group_key=_GROUP)
+        romm.roms[3] = {
+            "id": 3,
+            "name": "Game (Japan)",
+            "fs_name": "Game (Japan).sfc",
+            "platform_id": 57,
+            "platform_slug": "snes",
+            "fs_size_bytes": 4_194_304,
+            "sibling_roms": [{"id": 1}],
+        }
+
+        _assert_success(_run(event_loop, service.switch_version(_APP_ID, 3, False)), rom_id=3, installed=False)
+
+        with uow as u:
+            persisted = u.roms.get(3)
+        assert persisted is not None
+        assert 4_194_304 not in dataclasses.astuple(persisted)
 
     def test_vanished_bound_id_can_recover_to_live_local_target(self, event_loop, service, uow, romm):
         _seed_rom(uow, rom_id=1, app_id=_APP_ID)
@@ -1354,7 +1465,7 @@ class TestSwitchVersion:
         romm.get_rom_simple_side_effect = None
         result = _run(event_loop, service.switch_version(_APP_ID, 2, False))
 
-        _assert_success(result, rom_id=2, installed=False, launch_options="")
+        _assert_success(result, rom_id=2, installed=False)
         assert _romm_call_ids(romm, "get_rom_once") == [2]
         with uow as current:
             assert current.roms.get(1).shortcut_app_id is None
@@ -1380,7 +1491,7 @@ class TestSwitchVersion:
 
         result = _run(event_loop, service.switch_version(_APP_ID, 3, False))
 
-        _assert_success(result, rom_id=3, installed=False, launch_options="")
+        _assert_success(result, rom_id=3, installed=False)
         assert _romm_call_ids(romm, "get_rom_once") == []
         assert _romm_call_ids(romm, "get_rom") == [3]
         with uow as current:
@@ -1510,19 +1621,16 @@ class TestSwitchVersion:
 # ── The switch's conflict rules, its lease, and the unchecked twin ────────────
 
 
-def _seed_active_install(uow: FakeUnitOfWork, relaunch_resolver) -> None:
+def _seed_active_install(uow: FakeUnitOfWork) -> None:
     _seed_rom(uow, rom_id=1, app_id=_APP_ID, name="Game 1")
     _seed_install(uow, 1)
-    relaunch_resolver.items[1] = {"app_id": _APP_ID, "launch_options": "cmd"}
 
 
 class TestTheVersionSwitchLease:
     """A switch that succeeded carries a ``version_switch`` lease for the frontend's Steam write."""
 
-    def test_a_switch_that_succeeded_carries_a_lease(
-        self, event_loop, service, uow, relaunch_resolver, prune_conflicts
-    ):
-        _seed_active_install(uow, relaunch_resolver)
+    def test_a_switch_that_succeeded_carries_a_lease(self, event_loop, service, uow, prune_conflicts):
+        _seed_active_install(uow)
 
         result = _run(event_loop, service.switch_version(_APP_ID, 1, False))
 
@@ -1530,10 +1638,10 @@ class TestTheVersionSwitchLease:
         assert prune_conflicts.conflicting_operations == 1
 
     def test_the_lease_is_taken_while_the_switchs_operation_still_holds(
-        self, event_loop, service, uow, relaunch_resolver, prune_conflicts, monkeypatch
+        self, event_loop, service, uow, prune_conflicts, monkeypatch
     ):
         """No cleanup can start between the switch's operation and the lease that outlasts it."""
-        _seed_active_install(uow, relaunch_resolver)
+        _seed_active_install(uow)
         seen = _record_operations_at_lease(prune_conflicts, monkeypatch)
 
         _run(event_loop, service.switch_version(_APP_ID, 1, False))
@@ -1551,9 +1659,9 @@ class TestTheVersionSwitchLease:
         [(True, False, "blocked_by_migration"), (False, True, "prune_active")],
     )
     def test_a_switch_its_rules_refuse_moves_nothing(
-        self, event_loop, service, uow, relaunch_resolver, prune_conflicts, migration_pending, cleanup_running, reason
+        self, event_loop, service, uow, prune_conflicts, migration_pending, cleanup_running, reason
     ):
-        _seed_active_install(uow, relaunch_resolver)
+        _seed_active_install(uow)
         _seed_rom(uow, rom_id=2, app_id=None)
         if cleanup_running:
             prune_conflicts.register_run("held-run")
@@ -1620,3 +1728,27 @@ class TestTheTargetsSteamGridDbCover:
 
         with uow as u:
             assert u.artwork_slot_outcomes.get(2, ArtworkSlot.COVER) is not None
+
+
+class TestAServerOnlyTargetKeepsItsPlatformFolder:
+    """A detail that names no ``fs_slug`` takes the bound row's: versions share one platform (#2452 D1)."""
+
+    def test_the_bound_row_s_folder_stands_in(self, event_loop, service, uow, romm):
+        _seed_rom(uow, rom_id=1, app_id=_APP_ID, group_key=_GROUP)
+        with uow as u:
+            bound = u.roms.get(1)
+            bound.record_platform_folder("snes-hacks")
+            u.roms.save(bound)
+        romm.roms[3] = {
+            "id": 3,
+            "name": "Game (Japan)",
+            "fs_name": "Game (Japan).sfc",
+            "platform_id": 57,
+            "igdb_id": 100,
+            "sibling_roms": [{"id": 1}],
+        }
+
+        _assert_success(_run(event_loop, service.switch_version(_APP_ID, 3, False)), rom_id=3, installed=False)
+
+        with uow as u:
+            assert u.roms.get(3).platform_fs_slug == "snes-hacks"

@@ -13,15 +13,17 @@
  * through `loadQamExpansion` with the probe value it wants.
  */
 
-import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach, type MockInstance } from "vitest";
 import { render, act } from "@testing-library/react";
 import { useRef, useSyncExternalStore, type FC } from "react";
 
+import type { QamWidthInstall } from "./qamWidthPatch";
+
 // --- The QAM's own visibility, backed by a store the tests flip. It keeps its
 // own stub rather than taking test-setup.ts's, whose `() => true` cannot drive
-// the clear-on-close path. The module under test has two first-party imports
-// and both are mocked here — this one and deckyUiInternals — so nothing in this
-// graph reaches @decky/ui.
+// the clear-on-close path. Every first-party import of the module under test
+// that reaches Steam is mocked here — this one, installQamWidthPatch and
+// deckyUiInternals — so nothing in this graph reaches @decky/ui.
 let qamVisible = true;
 const visibilityListeners = new Set<() => void>();
 const subscribeVisibility = (onChange: () => void) => {
@@ -34,6 +36,11 @@ const subscribeVisibility = (onChange: () => void) => {
 vi.mock("./quickAccessVisible", () => ({
   useQuickAccessVisible: () => useSyncExternalStore(subscribeVisibility, () => qamVisible),
 }));
+
+// The install of the wrapper on Steam's QAM host reaches Steam's live tree;
+// here only what the page does around it is watched.
+const installQamWidthPatch = vi.hoisted(() => vi.fn((): QamWidthInstall => "wrapped"));
+vi.mock("./installQamWidthPatch", () => ({ installQamWidthPatch }));
 
 const ACTIVE_TAB_CLASS = "ActiveTab_hash";
 const TAB_PANEL_CLASS = "TabGroupPanel_hash";
@@ -129,7 +136,7 @@ describe("setQamExpanded", () => {
 });
 
 describe("useWideQamPanel", () => {
-  let post: ReturnType<typeof vi.spyOn<Window, "postMessage">>;
+  let post: MockInstance<Window["postMessage"]>;
 
   const lastMessage = () => {
     const { calls } = post.mock;
@@ -139,6 +146,8 @@ describe("useWideQamPanel", () => {
   beforeEach(() => {
     qamVisible = true;
     visibilityListeners.clear();
+    installQamWidthPatch.mockReset();
+    installQamWidthPatch.mockReturnValue("wrapped");
     post = vi.spyOn(window, "postMessage").mockImplementation(() => {});
   });
 
@@ -146,6 +155,62 @@ describe("useWideQamPanel", () => {
     vi.restoreAllMocks();
     document.body.replaceChildren();
     document.head.replaceChildren();
+  });
+
+  it("installs the wrapper on Steam's QAM host on mount and still posts the expand message", async () => {
+    const mod = await loadQamExpansion(PROBE_CLASSES);
+    const { host } = mountQamDom();
+
+    renderWidePage(mod, host);
+
+    expect(installQamWidthPatch).toHaveBeenCalledTimes(1);
+    expect(post.mock.calls).toEqual([[{ message: "QamFriendsExpanded" }, window.origin]]);
+  });
+
+  it("still posts the expand message and lifts the cap where the install wrapped nothing", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    installQamWidthPatch.mockReturnValue("no-host");
+    const mod = await loadQamExpansion(PROBE_CLASSES);
+    const { host } = mountQamDom();
+
+    renderWidePage(mod, host);
+
+    expect(post.mock.calls).toEqual([[{ message: "QamFriendsExpanded" }, window.origin]]);
+    expect(wideStyles(mod.WIDE_ROOT_CLASS)).toHaveLength(1);
+    expect(warn).toHaveBeenCalledTimes(1);
+  });
+
+  it("still posts the expand message and lifts the cap where the install throws", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    installQamWidthPatch.mockImplementation(() => {
+      throw new Error("no fiber");
+    });
+    const mod = await loadQamExpansion(PROBE_CLASSES);
+    const { host } = mountQamDom();
+
+    renderWidePage(mod, host);
+
+    expect(post.mock.calls).toEqual([[{ message: "QamFriendsExpanded" }, window.origin]]);
+    expect(wideStyles(mod.WIDE_ROOT_CLASS)).toHaveLength(1);
+    expect((warn.mock.calls[0]?.[1] as Error | undefined)?.message).toBe("no fiber");
+  });
+
+  it("tries the install again the next time the page widens after one that wrapped nothing", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    installQamWidthPatch.mockReturnValueOnce("no-host");
+    const mod = await loadQamExpansion(PROBE_CLASSES);
+    const { host, panelParent } = mountQamDom();
+    renderWidePage(mod, host);
+
+    await act(async () => {
+      panelParent.classList.remove(ACTIVE_TAB_CLASS);
+    });
+    await act(async () => {
+      panelParent.classList.add(ACTIVE_TAB_CLASS);
+    });
+
+    expect(installQamWidthPatch).toHaveBeenCalledTimes(2);
+    expect(lastMessage()).toBe("QamFriendsExpanded");
   });
 
   it("expands and injects the rule while the page is mounted", async () => {
@@ -309,8 +374,8 @@ describe("useWideQamPanel", () => {
     // A deliberate override of Steam's own styling: its tabbed page reserves
     // 40 px under the content scroller, and that scroller sits inside the box
     // WidePage measured and gave the tab as its height — so the reserve comes
-    // out of our page. Scoped to our root, and written against the readable
-    // class rather than the hashed one, which changes with Steam's bundle.
+    // out of our page. Scoped to our root, and against the readable class (the
+    // reason is on `WIDE_PANEL_CSS`).
     expect(css).toContain(`.${mod.WIDE_ROOT_CLASS} ._TabContentsScroll`);
     expect(css).toContain("padding-bottom: 0");
   });

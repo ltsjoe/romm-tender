@@ -7,7 +7,7 @@ where a game's save lives, and RetroArch core lookups for ES-DE configured
 systems.
 ``PlatformCoreReader`` exposes Tender's own per-platform core
 selection (stored in ``settings.json``, not the ES-DE gamelist) that the
-resolver layers over the es_systems default.
+resolver layers over the shipped default.
 """
 
 from __future__ import annotations
@@ -17,26 +17,27 @@ from typing import TYPE_CHECKING, Any, Protocol
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
+    from domain.emulator_pick import StoredPick
     from domain.emulator_sources import ArrangedSource, SourceReport, SourcesReading
     from domain.firmware_wants import FirmwareCatalogue, SourceCatalogues
-    from domain.platform_system import PlatformIds, PlatformSystem
+    from domain.launchability import Launchability
+    from domain.platform_system import PlatformKeys, PlatformSystem, SystemArgument
     from domain.retrodeck_folders import FolderRefused, MoveRoots
     from domain.rom_install import RomInstall
     from domain.save_answer import SaveAnswer
     from domain.savestate_location import NoSavestates, SavestateLocation
-    from domain.shortcut_data import EmulatorInvocation
     from domain.source_roots import SourceRoots
+    from domain.start_command import StartAnswer
     from domain.tender_folder import SourceRomFolders
 
 
 class SourcePlatformSystems(Protocol):
-    """Which system a platform is in one emulator source, asked of the resolver with the platform's ids."""
+    """Which system a platform is in one emulator source, asked of the resolver by the platform's slug and folder."""
 
     def platform_system(
         self,
-        ids: PlatformIds,
+        keys: PlatformKeys,
         *,
-        platform_slug: str,
         platform_name: str,
         source: str | None = None,
         reading: SourcesReading | None = None,
@@ -44,35 +45,40 @@ class SourcePlatformSystems(Protocol):
         """The system in *source*, the answering source where it is ``None``."""
         ...
 
-    def asked_source(
+    def asked_or_why(
         self, *, source: str | None = None, reading: SourcesReading | None = None
-    ) -> ArrangedSource | None:
-        """The source a question for *source* goes to, or ``None`` where there is none."""
+    ) -> tuple[ArrangedSource | None, str | None]:
+        """The source a question for *source* goes to, and — where there is none — why, from one reading.
+
+        Why is in :mod:`domain.emulator_sources`' words: no source is detected,
+        every detected one is switched off, or detection failed.
+        """
         ...
 
 
 class PlatformSystems(Protocol):
     """The system a RomM platform is in an emulator source, and the system an installed game keeps.
 
-    A platform's system reads its kept ids and may read RomM's listing and ask
+    A platform's system reads its kept record and may read RomM's listing and ask
     the resolver, so no call is made while a Unit of Work is open or on the
     event loop. An installed game's system comes from its record alone.
     """
 
     def platform_system(
         self,
-        platform_slug: str,
+        keys: PlatformKeys,
         *,
         source: str | None = None,
         reading: SourcesReading | None = None,
         ask_romm: bool = True,
     ) -> PlatformSystem:
-        """The system *platform_slug* is in *source*, the answering source where it is ``None``.
+        """The system the platform *keys* names is in *source*, the answering source where it is ``None``.
 
         A download names the source it lands in; every other question asks the
-        answering source. Where no ids are kept for the platform they are read
-        from RomM, unless *ask_romm* is false — a caller that must not reach the
-        network then gets the answer for a platform with no ids. A read that
+        answering source. Where nothing is kept for the platform, RomM's listing
+        is read and kept, unless *ask_romm* is false — a caller that must not
+        reach the network then gets the name kept for the folder, else the
+        folder or the slug as the name. A read that
         fails raises nothing: it answers ``UNASKED`` with the reason and message
         ``classify_error`` gives the failure and the source that would have been
         asked, and keeps nothing.
@@ -80,17 +86,21 @@ class PlatformSystems(Protocol):
         ...
 
     def rom_system(
-        self, platform_slug: str, install: RomInstall | None, *, reading: SourcesReading | None = None
+        self, keys: PlatformKeys, install: RomInstall | None, *, reading: SourcesReading | None = None
     ) -> PlatformSystem:
         """The system a game is asked about: its install record's where it is installed, else the platform's."""
         ...
 
-    def listed_platforms(self) -> frozenset[str] | None:
-        """Every platform whose ids are kept, by slug; ``None`` where no listing was ever kept. Reads nothing from RomM.
+    def listed_platforms(self) -> frozenset[PlatformKeys] | None:
+        """The slug and folder of every kept platform; ``None`` where no listing was ever kept. Reads nothing from RomM.
 
         Each platform RomM listed at the last sync, and every one kept since —
-        a listing read for a platform with no ids keeps the whole listing.
+        a listing read for a platform with nothing kept keeps the whole listing.
         """
+        ...
+
+    def kept_folders(self, platform_slug: str) -> frozenset[str]:
+        """The ``fs_slug`` of every kept platform of *platform_slug*. Reads nothing from RomM."""
         ...
 
 
@@ -132,11 +142,11 @@ class FirmwarePlatformResolver(Protocol):
     :class:`FirmwareResolver`.
     """
 
-    def __call__(self, system: str) -> FirmwareCatalogue:
+    def __call__(self, system: SystemArgument, /) -> FirmwareCatalogue:
         """*system*'s demand in the emulator source that answers for it."""
         ...
 
-    def every_source(self, system: str) -> SourceCatalogues:
+    def every_source(self, system: SystemArgument, /) -> SourceCatalogues:
         """*system*'s demand in each enabled source, in the user's order, and the sources that could not be read."""
         ...
 
@@ -178,7 +188,7 @@ class RetroDeckFolders(Protocol):
     detected. Every path is symlink-resolved.
     """
 
-    def download_folder(self, system: str) -> str | FolderRefused: ...
+    def download_folder(self, system: SystemArgument, /) -> str | FolderRefused: ...
 
     def rom_root(self) -> str | FolderRefused: ...
 
@@ -189,12 +199,6 @@ class RetroDeckFolders(Protocol):
     def saves_root(self) -> str | FolderRefused | None: ...
 
     def move_roots(self) -> MoveRoots | FolderRefused | None: ...
-
-
-class CoreResolverFn(Protocol):
-    """Resolve the active RetroArch core for a system."""
-
-    def __call__(self, system_name: str) -> tuple[str | None, str | None]: ...
 
 
 class CoreInfoProvider(Protocol):
@@ -211,31 +215,43 @@ class CoreInfoProvider(Protocol):
     (:class:`EmulatorSourcesReader`). *reading* is a run's one reading, handed
     down so a run that asks the same question for many games asks it once;
     without one, the call takes a fresh reading of its own.
+    ``get_emulator_options`` asked with *content_path* answers for one game,
+    whose own choice in ES-DE it then marks, and asked with *source* answers
+    for that detected source instead of the answering one.
 
     ``get_active_core`` stays libretro-only — the first libretro command a
-    system declares, bakeable or not. It is carried and currently read by nothing
-    in production: the firmware layer's BIOS filter used to key on it and now
+    system declares. It is carried and currently read by nothing in
+    production: the firmware layer's BIOS filter used to key on it and now
     takes the platform's own pick, so the emulator a surface names and the core
-    it judges by come off one choice. The launch-layer default
-    (``get_default_emulator``) and the full picker (``get_emulator_options``) are
-    emulator-kind-aware (libretro OR standalone).
+    it judges by come off one choice. The full picker (``get_emulator_options``)
+    is emulator-kind-aware (libretro OR standalone).
 
-    Resolving an emulator to its sandbox launcher path is a different question
-    and is :class:`SandboxLauncherFn`'s: this one is answered out of the
-    catalogue, that one out of ES-DE's find rules. Holding both here would make
-    one implementation forward to the other and hide which source answered a
-    given call.
+    ``launchability`` answers for one game's file and one entry, asked when
+    that game's page or its emulator menu reads it or the game starts, never
+    for a list of games.
     """
 
     def get_active_core(
-        self, system_name: str, *, reading: SourcesReading | None = None
+        self, system: SystemArgument, /, *, reading: SourcesReading | None = None
     ) -> tuple[str | None, str | None]: ...
 
-    def get_default_emulator(
-        self, system_name: str, *, reading: SourcesReading | None = None
-    ) -> EmulatorInvocation | None: ...
+    def get_emulator_options(
+        self,
+        system: SystemArgument,
+        /,
+        *,
+        reading: SourcesReading | None = None,
+        content_path: str | None = None,
+        source: str | None = None,
+    ) -> dict[str, Any]: ...
 
-    def get_emulator_options(self, system_name: str, *, reading: SourcesReading | None = None) -> dict[str, Any]: ...
+    def sources_reading(self) -> SourcesReading:
+        """A fresh reading of the emulator sources, for a call that asks every source in the user's order."""
+        ...
+
+    def launchability(
+        self, system: SystemArgument, content_path: str, /, *, label: str, reading: SourcesReading | None = None
+    ) -> Launchability: ...
 
 
 class EmulatorSourcesReader(Protocol):
@@ -298,32 +314,14 @@ class SaveLocationReader(Protocol):
     """
 
     def resolve_save_answer(
-        self, *, system: str, content_path: str, emulator_label: str | None, content_installed: bool
+        self, *, system: SystemArgument, content_path: str, emulator_label: str | None, content_installed: bool
     ) -> SaveAnswer: ...
 
     def resolve_savestate_location(
-        self, *, system: str, content_path: str, emulator_label: str | None
+        self, *, system: SystemArgument, content_path: str, emulator_label: str | None
     ) -> SavestateLocation | NoSavestates | None: ...
 
     def installation_detected(self) -> bool: ...
-
-
-class SandboxLauncherFn(Protocol):
-    """Resolve a standalone launch command to the launcher path inside RetroDECK's sandbox.
-
-    The folder-boot bake (ADR-0019) cannot go through RetroDECK's ``run_game.sh``
-    — it reinterprets a directory ``%ROM%`` as an ES-DE "directory as a file" —
-    so it execs the emulator's own component launcher via ``flatpak run
-    --command=``. That path comes from ES-DE's ``es_find_rules.xml``. The
-    resolver answers it too, as a catalogue entry's ``launcher`` path, which
-    Tender does not read.
-
-    ``None`` when the command names no emulator token, when the find rules do not
-    carry it, or when none of its entries is reachable inside the sandbox — the
-    caller then keeps the standalone ``run_game.sh`` form.
-    """
-
-    def __call__(self, command: str) -> str | None: ...
 
 
 class SystemM3uSupportFn(Protocol):
@@ -336,17 +334,16 @@ class SystemM3uSupportFn(Protocol):
     for an unknown system or when ``es_systems.xml`` cannot be found.
     """
 
-    def __call__(self, system_name: str) -> bool: ...
+    def __call__(self, system: SystemArgument, /) -> bool: ...
 
 
 class SystemSupportedExtensionsFn(Protocol):
-    """Return the extensions ES-DE accepts for a system (lowercased frozenset).
+    """Return the extensions ES-DE accepts for a system, verbatim (a frozenset).
 
     Backed by the same per-system ``<extension>`` list in ``es_systems.xml`` as
     :class:`SystemM3uSupportFn`, so a service can intersect the live accept-list
-    with the disc-image set and never offer a disc the emulator cannot launch,
-    and a completed download can be checked for whether the system can launch it
-    at all before a launch command is baked.
+    with the disc-image set and never offer a disc the emulator cannot launch.
+    The tokens are ES-DE's own, both cases where the file lists both.
     Default-safe: an empty frozenset for an unknown system or when
     ``es_systems.xml`` cannot be found (every caller treats the empty answer as
     "cannot tell" and falls back to its permissive branch, never to a refusal).
@@ -354,15 +351,16 @@ class SystemSupportedExtensionsFn(Protocol):
     :class:`CoreInfoProvider`; without one the call takes a fresh reading.
     """
 
-    def __call__(self, system_name: str, *, reading: SourcesReading | None = None) -> frozenset[str]: ...
+    def __call__(self, system: SystemArgument, /, *, reading: SourcesReading | None = None) -> frozenset[str]: ...
 
 
 class SystemKnownFn(Protocol):
-    """Whether ``es_systems.xml`` lists a system at all — the same source as the accept-list.
+    """Whether the frontend's catalogue holds a system at all, as the resolver resolves it.
 
-    ``True`` when the system is listed, ``False`` when the file was read and does
-    not name it, and ``None`` when the file could not be read, which is a
-    different thing from a denial and must not be treated as one.
+    ``True`` when it holds it, ``False`` when the catalogue was read and holds
+    no such system, and ``None`` when the catalogue could not be read or the
+    system resolved to several of its systems, which is a different thing from
+    a denial and must not be treated as one.
 
     The candidate search asks before it searches a system's directory: a
     directory that is not an ES-DE system is not a place a game can live, so a
@@ -372,17 +370,42 @@ class SystemKnownFn(Protocol):
     through for a directory that was never a system.
     """
 
-    def __call__(self, system_name: str) -> bool | None: ...
+    def __call__(self, system: SystemArgument, /) -> bool | None: ...
+
+
+class StartCommandReader(Protocol):
+    """How one game starts with one entry, as the resolver's launch command states it (#2221 D1, D2).
+
+    The composition root satisfies this with ``AtlasLaunchAdapter``.
+    ``start_command`` is asked about a launch verdict: it asks the answering
+    source with the system, the verdict's ``start_path`` and its entry's
+    label, and answers a complete command as Tender runs it — the folders in
+    *writable* and *read_only* granted to a Flatpak start — or why the
+    resolver gives no complete command.
+    """
+
+    def start_command(
+        self,
+        system: SystemArgument,
+        launch: Launchability,
+        /,
+        *,
+        writable: tuple[str, ...] = (),
+        read_only: tuple[str, ...] = (),
+        reading: SourcesReading | None = None,
+    ) -> StartAnswer: ...
 
 
 class PlatformCoreReader(Protocol):
     """Read seam for Tender's own per-platform core selection.
 
-    Exposes the ``settings.json`` ``platform_cores`` map (RomM platform
-    slug → core label) so the resolver can layer a user-chosen
-    platform-wide core over the es_systems default without reading the
-    retired ES-DE gamelist. Returns the stored core label for a slug, or
-    ``None`` when the platform has no selection of Tender's own.
+    Exposes the ``settings.json`` ``platform_cores`` map (a platform's
+    ``fs_slug`` → the stored pick) so the resolver can layer a user-chosen
+    platform-wide core over the default without reading the retired ES-DE
+    gamelist. Returns the pick stored under a key — its label and the kind of
+    the source it was chosen from — or ``None`` when nothing is stored there,
+    or no key is given. Which keys a game's pick is read under is
+    :func:`~domain.emulator_pick.game_platform_pick`.
     """
 
-    def get_platform_core(self, platform_slug: str) -> str | None: ...
+    def get_platform_core(self, platform_folder: str | None) -> StoredPick | None: ...

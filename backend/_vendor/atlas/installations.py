@@ -24,6 +24,7 @@ from __future__ import annotations
 import functools
 import json
 import os
+import posixpath
 import re
 import shlex
 import tomllib
@@ -32,6 +33,8 @@ from types import MappingProxyType
 from typing import (
     Any,
     Callable,
+    Collection,
+    Iterable,
     Iterator,
     Literal,
     Mapping,
@@ -46,12 +49,14 @@ from typing import (
 from dataclasses import dataclass, field, replace as _dc_replace
 
 from . import _xml as _ET
+from ._agreement import Agreement
 from ._question import once, one_question
 from . import whdload
 from .content_path import (
     content_basename,
     content_file_name,
     content_system_dir,
+    is_compressed_extension,
     split_content_path,
 )
 from .content_tree_wiring import WiringRow, lookup_content_tree_wiring
@@ -68,6 +73,9 @@ from .esde import (
     GamelistSelections,
     SystemDeclaration,
     commented_out_systems,
+    loaded_declaration,
+    loaded_declarations,
+    skipped_for,
     emulator_token,
     esde_extension,
     expand_home_path,
@@ -81,12 +89,47 @@ from .esde import (
 from .evidence import arrangement_caveats
 from .platforms import (
     CAVEAT_PLATFORM_SCRAPING_IGNORED,
+    CAVEAT_PLATFORM_SOURCE_VERSION_DIFFERS,
     CAVEAT_PLATFORM_UNKNOWN,
-    CAVEAT_PLATFORM_UNMAPPED,
-    PlatformIdentities,
-    platform_identities,
-    platforms_for,
-    systems_for,
+    CAVEAT_PLATFORM_VERSION_UNAPPLIED,
+    ESDE_PLATFORM_SOURCE,
+    ESDE_SOURCE,
+    INTERSECTION_CONFLICT,
+    INTERSECTION_UNKNOWN,
+    LIBRETRO_SOURCE,
+    LIFTED_CODES,
+    PAIR_KNOWN,
+    PLATFORM_STATUS_ABSENT,
+    PLATFORM_STATUS_DECLARED,
+    PLATFORM_STATUS_DISABLED,
+    PLATFORM_SYSTEM_STATUSES,
+    RESOLUTION_AMBIGUOUS,
+    RESOLUTION_CONFLICT,
+    RESOLUTION_RESOLVED,
+    RESOLUTION_UNANIMOUS,
+    RESOLUTION_UNKNOWN,
+    RETRODECK_SOURCE,
+    PlatformSystemStatus,
+    PlatformTranslation,
+    SystemArgument,
+    SystemCandidate,
+    SystemNaming,
+    SystemPair,
+    SystemResolution,
+    catalogue_pair,
+    exact_platform_tags,
+    named_systems,
+    names_one_system,
+    platform_table,
+    system_pairs,
+    EXACT_TIER,
+    AskedPair,
+    SystemTier,
+    parallel_lists,
+    check_system_pair,
+    systems_by_tier,
+    systems_reached,
+    translate,
 )
 from .systems import known_systems, vocabulary_platform_tags
 from .firmware import (
@@ -103,7 +146,6 @@ from .firmware import (
     CAVEAT_EMULATOR_LIST_DERIVED,
     CAVEAT_FIRMWARE_ROOT_MISSING,
     CAVEAT_INFO_PATH_UNRESOLVED,
-    CAVEAT_SYSTEM_UNKNOWN,
     derived_core_selection,
     derived_enumeration_lead,
     Catalogue,
@@ -114,10 +156,13 @@ from .firmware import (
     FirmwareIdentification,
     SandboxTranslation,
     InventoryCatalogue,
-    SYSTEMS_WITHOUT_CATALOGUE_ID,
     carded_systems,
     load_hashes,
     read_core_declarations,
+    spelled,
+    stated_once,
+    system_unknown,
+    system_naming,
     xemu_file_value,
 )
 from .find_rules import NO_FIND_RULES, FindRules, merge_find_rules, parse_find_rules
@@ -133,11 +178,16 @@ from .find_rules import (
     LAYER_CUSTOM,
     RULE_COMMAND,
     CAVEAT_FRONTEND_BUILD_UNPINNED,
+    CAVEAT_FRONTEND_BUILD_SEALED,
+    CAVEAT_LAUNCHER_SCRIPT_UNPINNED,
+    CAVEAT_LAUNCH_ENVIRONMENT_UNPINNED,
+    CAVEAT_LAUNCH_ENVIRONMENT_UNREAD,
     CAVEAT_LAUNCH_COMMAND_LABEL_UNKNOWN,
     CAVEAT_LAUNCH_RESOLUTION_UNSUPPORTED,
     Availability,
 )
 from .launch import (
+    ENABLESHORTCUTS,
     PROBE_HIT,
     PROBE_MISS,
     PROBE_UNKNOWN,
@@ -147,23 +197,68 @@ from .launch import (
     LaunchView,
     LayeredFindRules,
     Probe,
+    RUNINBACKGROUND,
     command_unsupported,
     program_word,
     unsupported,
     word_after_program,
 )
-from .launch_command import TOO_LARGE, CommandInputs, LaunchCommand, TooLarge, take_apart
+from .launch_command import (
+    TOO_LARGE,
+    CommandInputs,
+    CommandView,
+    DistributionVariable,
+    LaunchCommand,
+    LauncherScript,
+    LauncherStep,
+    TooLarge,
+    rom_file,
+    take_apart,
+)
+from .launch_codes import (
+    CAVEAT_ENTRY_DIRECTORY_HOLDS,
+    CAVEAT_ENTRY_DIRECTORY_UNREAD,
+    CAVEAT_FRONTEND_NAME_UNSCANNED,
+    DIRECTORY_UNREAD_CONTENT_OVERRIDE,
+    DIRECTORY_UNREAD_CORE,
+    DIRECTORY_UNREAD_OWN_LOADER,
+    SCANNED_KIND_DIRECTORY,
+    SCANNED_KIND_FILE,
+    UNSCANNED_DIRECTORY_WITHOUT_TOKEN,
+    UNSCANNED_TOKEN_NOT_LISTED,
+)
+from .launch_environment import (
+    SOURCE_PATHS,
+    environment_rules,
+    line_variable,
+    paths_variable,
+    shell_references,
+    start_assignment,
+    start_environment,
+)
+from .launcher_scripts import (
+    BACKEND_ROOT,
+    EMULATION_ROOT,
+    TOOLS_ROOT,
+    LauncherState,
+    launcher_rules,
+    ryujinx_names_sdl2,
+    step_runs,
+)
 from .frontend_path import frontend_search_path, frontend_working_directory
-from .launch_formats import lookup_install_first, lookup_standalone_launch
+from .launch_formats import StandaloneLaunchCard, lookup_install_first, lookup_standalone_launch
 from .firmware import firmware_for_core as _resolve_for_core
 from .firmware import firmware_for_system as _resolve_for_system
 from .firmware import firmware_inventory as _resolve_inventory
 from .firmware import identify_firmware as _resolve_identification
 from .machine import (
+    APPIMAGE_CAPABILITY_MISSING,
     ARCHIVE_MISSING,
+    claimed_extensions,
     FileStamp,
     StampingMachine,
     BoundedReadingMachine,
+    DIGEST_GIT_BLOB,
     DIGEST_MD5,
     GLOB_COMPLETE,
     GLOB_INCOMPLETE,
@@ -215,6 +310,8 @@ from .oddities import (
     lookup_card,
 )
 from .save_memory import SaveMemoryRecord, SystemMemory, lookup_save_memory
+from .portability_codes import PORTABILITY_UNESTABLISHED, PORTABILITY_VERDICTS
+from .save_portability import SavePart, portability_answer
 from .squashfs import zstd_provider
 from .textures import (
     XDG_CONFIG,
@@ -243,8 +340,13 @@ from .placement import (
     CAVEAT_CORE_SAVESTATES_UNSUPPORTED,
     CAVEAT_DEAD_SYMLINK,
     CAVEAT_OPTION_ENTRY_RETIRED,
+    CAVEAT_FILE_MEMBERSHIP_BY_HEADER,
     CAVEAT_FILE_NAMES_UNESTABLISHED,
     CAVEAT_FILE_SET_ACROSS_SYSTEMS,
+    CAVEAT_SAVE_RECORD_AMBIGUOUS,
+    CAVEAT_SAVE_RECORD_PARTIAL,
+    CAVEAT_SAVE_RECORD_UNRECORDED,
+    CAVEAT_FILE_SET_CLAIMS_MERGED,
     CAVEAT_FILE_SET_DIRECTORIES_UNREAD,
     CAVEAT_EMULATOR_CONFIG_MISSING,
     CAVEAT_EMULATOR_CONFIG_UNREAD,
@@ -283,6 +385,8 @@ from .placement import (
     CAVEAT_SAVE_INSIDE_IMAGE,
     CAVEAT_SAVE_ROOT_REVOKED,
     CAVEAT_SAVE_FILES_COMPRESSED,
+    CAVEAT_REDIRECT_OUTRANKED,
+    CAVEAT_SAVE_FILES_SHARED_WITH_CORE,
     CAVEAT_SAVE_WRITES_DISCARDED,
     CAVEAT_SIZE_FIXED_EXCEPT_TRAILING_FILL,
     CAVEAT_SAVESTATE_INSIDE_IMAGE,
@@ -321,7 +425,10 @@ from .placement import (
     TEMPLATE_REGION,
     TEMPLATE_ROM_STEM,
     TEMPLATE_SAVE_ID,
+    SAVE_ID_SPELLING_GAME_CODE,
     SAVE_ID_SPELLING_PATH_SEGMENT,
+    MEMBERSHIP_LIMIT_MAKER_CODE_NOT_COMPARED,
+    MEMBERSHIP_LIMIT_OTHER_GAMES_LOADED,
     SAVE_ID_SPELLING_TITLE_ID_WORDS,
     FILE_SET_DECLARED,
     FILE_SET_OBSERVED,
@@ -365,6 +472,7 @@ from .placement import (
     DataValue,
     FileGroup,
     FileSet,
+    FileSetState,
     SizeFact,
     GRANULARITY_PER_GAME_DIRECTORY,
     GRANULARITY_PER_GAME_FILE,
@@ -397,9 +505,16 @@ from .placement import (
     file_set_holes,
     needs_with_file_set,
 )
-from . import duckstation, emulator_settings, melonds, qt_ini
+from . import disc_opens, duckstation, emulator_settings, melonds, qt_ini, rpcs3_boot
+from .disc_opens import Opened
 from .yaml_scalars import YamlScalars, read_scalars
-from .standalone_saves import StandaloneBuild, StandaloneSaveCard, lookup_standalone_save_card
+from .standalone_saves import (
+    RedirectSetting,
+    SaveRedirect,
+    StandaloneBuild,
+    StandaloneSaveCard,
+    lookup_standalone_save_card,
+)
 from .standalone_savestates import (
     SavestateIniKey,
     SavestateLaunchIni,
@@ -977,6 +1092,26 @@ class _Sandbox:
             return _CfgPath(key, raw, None, app_relative=True)
         expanded = expand_home(raw, home=self.expansion_home)
         return self.host(key, expanded) if expanded is not None else None
+
+
+def _cache_directory_in(sandbox: _Sandbox, values: Mapping[str, str]) -> tuple[str | None, bool]:
+    """A cfg snapshot's ``cache_directory`` on this host, and whether it reads as one.
+
+    Empty or unset is ``(None, True)``: RetroArch then writes an entry it
+    extracts beside the archive (task_content.c:729-733, archive_file.c:111-116
+    @ a79435a). Unlike most directory keys this one has no ``"default"``
+    spelling (configuration.c:1692 declares it without a default), so that
+    word, a relative value and an application-relative one are all a set
+    directory atlas cannot place: ``(None, False)``.
+    """
+    raw = values.get("cache_directory")
+    if not raw:
+        return None, True
+    resolved = sandbox.cfg_path("cache_directory", raw)
+    path = None if resolved is None else resolved.path
+    if path is None or not os.path.isabs(path):
+        return None, False
+    return path, True
 
 
 def _core_directory_in(sandbox: _Sandbox, values: Mapping[str, str]) -> str | None:
@@ -1658,10 +1793,7 @@ class _SandboxLaunchView:
     def read_text_within(self, path: str, limit: int) -> ReadResult | TooLarge | None:
         """The text at the sandbox's *path*, read through the host no further than *limit* + 1 bytes — missing where
         the sandbox shows nothing there, ``too-large`` where the file holds more than *limit*, ``None`` where what it
-        shows cannot be told.
-
-        A machine that cannot bound its read (:class:`~atlas.machine.BoundedReadingMachine`)
-        is asked the file's size first and read only within the bound.
+        shows cannot be told (:func:`_read_within`).
         """
         if not path.startswith("/"):
             return None
@@ -1670,14 +1802,7 @@ class _SandboxLaunchView:
             return None
         if isinstance(host, _Hidden):
             return ReadResult(READ_MISSING)
-        machine = self.machine
-        if isinstance(machine, BoundedReadingMachine):
-            read = machine.read_text_within(host, limit)
-            return TOO_LARGE if read is None else read
-        size = machine.file_size(host)
-        if size is not None and size > limit:
-            return TOO_LARGE
-        return machine.read_text(host)
+        return _read_within(self.machine, host, limit)
 
     def listing(self, directory: str) -> tuple[str, ...] | None:
         """The names in the sandbox's *directory*, read through the host — all of them, hidden ones included.
@@ -1693,6 +1818,22 @@ class _SandboxLaunchView:
         if isinstance(host, _Hidden):
             return ()
         return _host_listing(self.machine, host)
+
+
+def _read_within(machine: Machine, host: str, limit: int) -> ReadResult | TooLarge:
+    """The text at the host's *host*, read no further than *limit* + 1 bytes — ``too-large`` where the file holds
+    more than *limit*.
+
+    A machine that cannot bound its read (:class:`~atlas.machine.BoundedReadingMachine`)
+    is asked the file's size first and read only within the bound.
+    """
+    if isinstance(machine, BoundedReadingMachine):
+        read = machine.read_text_within(host, limit)
+        return TOO_LARGE if read is None else read
+    size = machine.file_size(host)
+    if size is not None and size > limit:
+        return TOO_LARGE
+    return machine.read_text(host)
 
 
 def _host_listing(machine: Machine, host: str) -> tuple[str, ...] | None:
@@ -1797,6 +1938,46 @@ class _HostLaunchView:
         if kind == KIND_INACCESSIBLE:
             return PROBE_UNKNOWN
         return PROBE_HIT if kind == KIND_FILE else PROBE_MISS
+
+    def is_directory(self, path: str) -> Probe:
+        """ES-DE's ``isDirectory`` on the host's *path*, links followed (``FileSystemUtil.cpp:1035-1050``)."""
+        if self._unknowable(path):
+            return PROBE_UNKNOWN
+        kind = self.machine.path_kind(path)
+        if kind == KIND_INACCESSIBLE:
+            return PROBE_UNKNOWN
+        return PROBE_HIT if kind == KIND_DIRECTORY else PROBE_MISS
+
+    def host_path(self, path: str) -> str | None:
+        """*path* itself: the frontend reads the host's own tree, so both spell a folder alike and the kernel follows
+        the links on the way for either — ``None`` where *path* cannot be told.
+        """
+        return None if self._unknowable(path) else path
+
+    def read_text_within(self, path: str, limit: int) -> ReadResult | TooLarge | None:
+        """The text at the host's *path*, links followed, read no further than *limit* + 1 bytes — ``too-large``
+        where the file holds more than *limit*, ``None`` where *path* cannot be told.
+        """
+        if self._unknowable(path):
+            return None
+        return _read_within(self.machine, path, limit)
+
+    def resolved(self, path: str) -> str | None:
+        """*path* with every link on the way followed, the kernel's way (:func:`_resolve_symlink_chain`) — ``None``
+        where it cannot be told: a path the view cannot place, or links that do not settle.
+        """
+        if self._unknowable(path):
+            return None
+        resolved = _resolve_symlink_chain(self.machine, path)[0]
+        return None if resolved is None else os.path.normpath(resolved)
+
+    def beneath(self, path: str, directory: str) -> bool:
+        """Whether *path* lies under *directory* once the links on the way to each are followed — a path or
+        directory whose links cannot be followed is compared as it is spelled.
+        """
+        inner = self.resolved(path) or os.path.normpath(path)
+        outer = self.resolved(directory) or os.path.normpath(directory)
+        return inner.startswith(outer.rstrip("/") + "/")
 
 
 # One file of the override chain as it is read: where it came from and its
@@ -1969,15 +2150,31 @@ class _SaveQuery:
     core_path_resolver: Callable[[str], _CoreLookup]
     arrangement: str
     arrangement_version: str | None
-    # Which system the question is about, where the asker knew — the catalogue
-    # routes do, because an entry is declared *for* a system. It narrows one
-    # thing only: a save-memory record is keyed by core and system together, so
-    # a core that behaves differently per system (mGBA answers a Game Boy
-    # cartridge's clock and a GBA cartridge's not at all) can be stated
-    # precisely instead of not at all. ``None`` is the honest state of the
-    # direct route, which is handed a core and nothing else, and it narrows
-    # nothing rather than picking one of a record's systems.
-    system: str | None = None
+    # The ES-DE names the asked system files a save-memory record under (#784
+    # D50), where the asker knew the system — the catalogue routes do, because
+    # an entry is declared *for* a system. They narrow one thing only: a record
+    # is keyed by core and system together, so a core that behaves differently
+    # per system (mGBA answers a Game Boy cartridge's clock and a GBA
+    # cartridge's not at all) can be stated precisely instead of not at all.
+    # One name is the record's key; several key it where the entries the
+    # record holds for them agree (:func:`_record_agreement`); none keys no
+    # record.
+    record_keys: tuple[str, ...] = ()
+    # Whether the asker named a system at all. No keys is both the direct
+    # route handed a core and nothing else, and an asked system that keys no
+    # record; only the first may fall back to the files every system of a
+    # record agrees on, since a system that was asked and keys nothing is not
+    # "no system".
+    system_asked: bool = False
+    # The pairs the asked system was named by, version aside, where they
+    # resolved to one system of the installation or to several: what an
+    # answer keying no record names as the system it holds none for (#784
+    # D55). Where they name several, each candidate's placement is keyed and
+    # asked with them, and the placements are compared (#784 D62). Empty
+    # where nothing was asked, and on the placement answered where no single
+    # system was named — unknown, conflict, or several that place apart — whose
+    # resolution states why.
+    asked: tuple[SystemPair, ...] = ()
     extra_sources: tuple[str, ...] = ()
     extra_caveats: tuple[Caveat, ...] = ()
     # The flatpak filesystem-revocation check for one resolved host path
@@ -2003,6 +2200,17 @@ class _SaveQuery:
     # there is no sandbox at all; ``sandbox.app_id`` tells those two apart
     # (:func:`_read_appended`).
     program_view: "Callable[[], _SandboxLaunchView] | None" = None
+
+    def __post_init__(self) -> None:
+        if (self.record_keys or self.asked) and not self.system_asked:
+            raise ValueError("_SaveQuery: record keys come from an asked system")
+        if self.record_keys and not self.asked:
+            raise ValueError("_SaveQuery: record keys come with the pairs that asked for them")
+
+    @property
+    def system(self) -> str | None:
+        """The one ES-DE name the asked system keys a record by, or ``None`` where it is not exactly one."""
+        return self.record_keys[0] if len(self.record_keys) == 1 else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -2191,6 +2399,48 @@ def _identify_core(
             " (retro_get_system_info)",
         ),
     )
+
+
+def _core_library_version(machine: Machine, query: "_SaveQuery", core_so: str) -> str | None:
+    """The ``library_version`` of the core the save route loads for *core_so*, or ``None`` where it is not read.
+
+    The same lookup :func:`_identify_core` makes — the path the configuration
+    resolves, or the caller's own where *core_so* is one — and the same probe,
+    which the machine keeps per path, so the save answer and this reading are
+    one observation of one file.
+    """
+    lookup = _CoreLookup(core_so) if os.sep in core_so else query.core_path_resolver(core_so)
+    if lookup.so_path is None:
+        return None
+    info = machine.read_core(lookup.so_path).info
+    return info.library_version if info is not None else None
+
+
+# Where a RetroDECK deploy states the build of a component it ships: the
+# component recipe writes the release it downloaded beside the binary
+# (``component_version``), which is what a standalone card's pinned build
+# states as its ``release`` (atlas.standalone_saves.StandaloneBuild).
+_COMPONENT_VERSION = "/app/retrodeck/components/{component}/component_version"
+
+
+def _component_release(machine: Machine, sandbox: "_Sandbox", token: str | None) -> str | None:
+    """The release a RetroDECK deploy states for the standalone emulator *token*, or ``None``.
+
+    The component's directory is the first segment of the binary the settings
+    table anchors the emulator's name to (``duckstation/bin/duckstation-qt``),
+    so the record read is the one beside the binary that runs. An emulator the
+    table does not carry, a deploy tree that holds no such file and a file that
+    cannot be read all leave the build unread.
+    """
+    try:
+        binary = emulator_settings.emulator_directory(token).stated(None).binary
+    except ValueError:
+        return None
+    path = sandbox.bundled(_COMPONENT_VERSION.format(component=binary.split("/", 1)[0]))
+    if path is None:
+        return None
+    result = machine.read_text(path)
+    return (result.text or "").strip() if result.status == READ_OK else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -2539,32 +2789,50 @@ def _visibility_note(app_id: str) -> Caveat:
 
 def _save_dir_visibility_note(app_id: str) -> Caveat:
     """The one #641 D1 note an answer carries where the view could not tell a folder the global cfg or an override
-    sets.
+    sets, or the working directory the answer reads (#647 D2, #660).
     """
     return Caveat(
         CAVEAT_SAVE_DIRECTORY_VISIBILITY_UNESTABLISHED,
         f"whether RetroArch in {app_id}'s sandbox sees the save folders the global cfg and the overrides "
-        "set, or the working directory a relative folder is opened from, was not established, so each was "
-        "tested as this host's own path — or, where only the sandbox can spell it, left untested",
+        "set, or the working directory it opens a relative save path from, was not established, so each was "
+        "read as this host's own path — or, where only the sandbox can spell it, left untested",
         {"app_id": app_id},
     )
 
 
 @dataclass(frozen=True, slots=True)
 class _LaunchDirectory:
-    """The working directory a relative save folder is opened from, and what the answer says about it (#647).
+    """The working directory RetroArch runs in, and what an answer that reads it says about it (#647, #660).
 
     ``unestablished`` is a working directory — the ``cwd``, or the sandbox's
     ``HOME`` it falls back to — whose visibility the sandbox model cannot
     tell, taken as shown; ``caveats`` the note where the sandbox does not show
-    the ``cwd`` and the process runs elsewhere. Either matters only to an
-    answer whose standing root, or a refusal it states, came from a relative
-    folder.
+    the ``cwd`` and the process runs elsewhere; ``app_id`` the sandbox, where
+    one is modelled. Either matters only to an answer that read the directory:
+    one whose standing root, or a refusal it states, came from a relative
+    folder, the ``working_directory`` root, a MAME tree joined to it.
     """
 
     directory: str
     caveats: tuple[Caveat, ...] = ()
     unestablished: bool = False
+    app_id: str | None = None
+
+    def notes(self) -> tuple[Caveat, ...]:
+        """What an answer that read this directory states: the hidden ``cwd``, or the unestablished visibility."""
+        if self.unestablished and self.app_id is not None:
+            return (*self.caveats, _save_dir_visibility_note(self.app_id))
+        return self.caveats
+
+
+def _unstated(notes: Sequence[Caveat], caveats: Sequence[Caveat]) -> tuple[Caveat, ...]:
+    """The launch's *notes* an answer's *caveats* do not carry yet — each note once per answer (#660).
+
+    The chain states them already where a relative save folder read the same
+    directory (:func:`_visibility_caveats`), so an answer that reads it a
+    second time adds only what is missing.
+    """
+    return tuple(note for note in notes if note not in caveats)
 
 
 def _launch_directory(view: "_SandboxLaunchView | None", cwd: str | None, home: str | None) -> _LaunchDirectory:
@@ -2588,21 +2856,22 @@ def _launch_directory(view: "_SandboxLaunchView | None", cwd: str | None, home: 
         return _LaunchDirectory(cwd)
     probe = view.is_directory(cwd)
     if probe == PROBE_HIT:
-        return _LaunchDirectory(cwd)
+        return _LaunchDirectory(cwd, app_id=view.app_id)
     if probe == PROBE_UNKNOWN:
-        return _LaunchDirectory(cwd, unestablished=True)
+        return _LaunchDirectory(cwd, unestablished=True, app_id=view.app_id)
     home_probe = view.is_directory(home) if home and home.startswith("/") else PROBE_MISS
     fallback = home if home_probe != PROBE_MISS and home else "/"
     return _LaunchDirectory(
         fallback,
         unestablished=home_probe == PROBE_UNKNOWN,
+        app_id=view.app_id,
         caveats=(
             Caveat(
                 CAVEAT_CWD_HIDDEN_IN_SANDBOX,
                 f"RetroArch in {view.app_id}'s sandbox cannot run in {cwd!r}: the sandbox shows no "
                 f"directory there, so bubblewrap starts it in {fallback!r} instead (flatpak-run.c:3634-3635 "
-                "at flatpak 1.16.6, bubblewrap.c:3407-3426 at v0.12.0), and a relative save folder is "
-                "opened from there",
+                "at flatpak 1.16.6, bubblewrap.c:3407-3426 at v0.12.0), and whatever it opens relative "
+                "to its working directory is opened from there",
                 {"app_id": view.app_id, "cwd": cwd, "working_directory": fallback},
             ),
         ),
@@ -3081,13 +3350,16 @@ def _rule_confirmed_choice(card: CoreCard, registered: Mapping[str, CoreOption])
     )
 
 
-def _options_unaudited(card: CoreCard, core_info: CoreInfo | None) -> Caveat | None:
+def _options_unaudited(card: CoreCard | None, core_info: CoreInfo | None) -> Caveat | None:
     """The ``core-options-unaudited`` statement for an applied card, where it holds.
 
     Keys against keys: the ones the card's audit record lists and the ones the
     installed core registers. What the caveat sees, what it leaves to other
     checks and why, is stated once, at :data:`CAVEAT_CORE_OPTIONS_UNAUDITED`.
+    A card that stepped aside (``None``) states nothing.
     """
+    if card is None:
+        return None
     audit = lookup_audit(card.key)
     recorded = audit.registration if audit is not None else None
     registered = core_info.options if core_info is not None else None
@@ -3289,6 +3561,10 @@ class _CardApplication:
     granularity: Granularity | None = None
     caveats: tuple[Caveat, ...] = ()
     excluded_observations: frozenset[str] = frozenset()
+    # What the launch's working directory says about itself, where the card's
+    # rule read it (ModeChoice.reads_cwd); the answer adds what it does not
+    # state yet (:func:`_unstated`).
+    launch_notes: tuple[Caveat, ...] = ()
 
 
 # ---------------------------------------------------------------------------
@@ -3369,13 +3645,13 @@ def _apply_card(
     cfg_label: str,
     layout: RetroArchCfg,
     card: CoreCard,
-    live_option: CoreOption | None,
-    live_options: Mapping[str, CoreOption] | None,
+    choice: _CardChoice,
     library_name: str | None,
     layers: Sequence[_CfgLayer],
     content: _Content,
     gates: _OverrideGates,
-    cwd: str | None = None,
+    launch: _LaunchDirectory,
+    system: str | None = None,
 ) -> _CardApplication:
     """Read the option that governs this card, live, and take the mode it selects.
 
@@ -3390,7 +3666,12 @@ def _apply_card(
     that would have looked there. A card governed by a rule takes its own
     route (:func:`_apply_rule_card`): the rule reads several switches, or none
     at all, and what it needs beyond the options files is threaded there.
+
+    *choice* is what feature detection established about *card*
+    (:func:`_select_card`) — the governing option and the whole registration
+    as the installed core registers them, read here, never re-derived.
     """
+    live_option, live_options = choice.live_option, choice.live_options
     if card.rule_options is not None:
         return _apply_rule_card(
             machine,
@@ -3404,7 +3685,8 @@ def _apply_card(
             layers=layers,
             content=content,
             gates=gates,
-            cwd=cwd,
+            launch=launch,
+            system=system,
         )
     if card.option_key is None:
         # The load refuses any other shape (_expect_selectable_modes), so the
@@ -3414,7 +3696,7 @@ def _apply_card(
             card=card,
             mode=mode,
             granularity=Granularity(
-                value=mode.granularity,
+                value=_content_groupings(mode, content)[0],
                 mode=MODE_ALWAYS,
                 readings=(),
                 alternatives=(),
@@ -3490,7 +3772,7 @@ def _apply_card(
     granularity = None
     if applied is not None and mode is not None:
         granularity = Granularity(
-            value=mode.granularity,
+            value=_content_groupings(mode, content)[0],
             mode=opt_value,
             readings=(
                 OptionReading(card.option_key, opt_value, opt_source, options_file),
@@ -3500,7 +3782,7 @@ def _apply_card(
                 ModeAlternative(
                     mode=value,
                     options=((card.option_key, value),),
-                    values=other.granularities,
+                    values=_content_groupings(other, content),
                 )
                 for value, other in card.modes.items()
                 if value != opt_value
@@ -3606,6 +3888,25 @@ def _rule_option_readings(
             source = f'core default: {key} = "{default}" (the stored value is not one the core registers)'
         values[key] = value
         readings[key] = OptionReading(key, value, source, options_file)
+    for key in card.listed_options:
+        # Registered from a listing the probe never sees, so no registered
+        # default or value set stands to normalise against: the stored value
+        # goes to the rule as it is, and the rule says what the core is handed
+        # (ModeChoice.handed).
+        value, source, options_file, _ = core_options_value(
+            machine,
+            override_config_dir=gates.override_config_dir,
+            global_file=option_gates.global_file,
+            library_name=library_name,
+            content_dir_name=content.dir_name,
+            rom_stem=content.rom_stem,
+            option_key=key,
+            option_default=None,
+            game_specific_options=option_gates.game_specific_options,
+            per_core_options=option_gates.per_core_options,
+        )
+        values[key] = value
+        readings[key] = OptionReading(key, value, source, options_file)
     return values, readings, caveats
 
 
@@ -3620,6 +3921,19 @@ def _rule_file_lookup(machine: Machine, base: str | None, name: str) -> FileLook
     if result.status == READ_MISSING:
         return FileLookup(None, FILE_ABSENT, path)
     return FileLookup(None, FILE_UNREADABLE, path)
+
+
+def _rule_files(machine: Machine, base: str | None, name: str) -> tuple[str, ...] | None:
+    """The regular files in one directory a rule asked about — :func:`_rule_entries`, files only."""
+    entries = _rule_entries(machine, base, name)
+    if entries is None or base is None:
+        return entries
+    directory = os.path.join(base, name)
+    return tuple(
+        entry
+        for entry in entries
+        if machine.path_kind(os.path.join(directory, entry)) == KIND_FILE
+    )
 
 
 def _rule_entries(machine: Machine, base: str | None, name: str) -> tuple[str, ...] | None:
@@ -3745,6 +4059,7 @@ def _rule_reading(
     content: _Content,
     retroarch_config_dir: str,
     cwd: str | None = None,
+    system: str | None = None,
 ) -> tuple[RuleReading, _ConsultedOptions]:
     """The machine, packaged for one rule: options, content class, files, paths.
 
@@ -3763,7 +4078,7 @@ def _rule_reading(
         )
         return None if root.needs or not root.reachable else root.base
 
-    system = _SystemReads(machine, _resolve_system_base)
+    system_reads = _SystemReads(machine, _resolve_system_base)
 
     # The home the emulator's own ``$HOME`` expands to is the sandbox
     # environment's HOME, which is shared with the host — so a rule's
@@ -3772,7 +4087,10 @@ def _rule_reading(
         return _rule_file_lookup(machine, sandbox.expansion_home, name)
 
     def system_entries(name: str) -> tuple[str, ...] | None:
-        return _rule_entries(machine, system.base(), name)
+        return _rule_entries(machine, system_reads.base(), name)
+
+    def system_files(name: str) -> tuple[str, ...] | None:
+        return _rule_files(machine, system_reads.base(), name)
 
     def home_entries(name: str) -> tuple[str, ...] | None:
         return _rule_entries(machine, sandbox.expansion_home, name)
@@ -3800,10 +4118,11 @@ def _rule_reading(
             option_values=recorder,
             content_extension=content.extension,
             content_stem=content.rom_stem,
-            system_file=system.file,
+            system_file=system_reads.file,
             home_file=home_file,
             system_entries=system_entries,
             home_entries=home_entries,
+            system_files=system_files,
             save_dirs=tuple(save_dirs),
             is_directory=is_directory,
             content_path=content.path,
@@ -3811,6 +4130,7 @@ def _rule_reading(
             archive_members=reads.members,
             whdload_slave=reads.slave,
             cwd=cwd,
+            system=system,
         ),
         recorder,
     )
@@ -3829,7 +4149,8 @@ def _apply_rule_card(
     layers: Sequence[_CfgLayer],
     content: _Content,
     gates: _OverrideGates,
-    cwd: str | None = None,
+    launch: _LaunchDirectory,
+    system: str | None = None,
 ) -> _CardApplication:
     """Hand the machine to the card's selection rule and take the mode it names.
 
@@ -3862,32 +4183,49 @@ def _apply_rule_card(
         layers=layers,
         content=content,
         retroarch_config_dir=retroarch_config_dir,
-        cwd=cwd,
+        # The directory the process runs in, which inside RetroDECK's sandbox
+        # need not be the caller's own (#660).
+        cwd=None if cwd_templated(launch.directory) else launch.directory,
+        system=system,
     )
     choice = MODE_RULES[card.key](reading)
     caveats.extend(choice.caveats)
+    launch_notes = launch.notes() if choice.reads_cwd else ()
     if choice.mode is None:
-        return _CardApplication(caveats=tuple(caveats))
+        return _CardApplication(caveats=tuple(caveats), launch_notes=launch_notes)
     mode = card.modes.get(choice.mode)
     if mode is None:
         raise ValueError(
             f"the rule for card {card.key!r} selected mode {choice.mode!r}, which the card does "
             "not state — the rule and the card shipped out of step"
         )
-    mode = _fill_rule_templates(card.key, choice.mode, mode, choice.fills)
+    mode = _fill_rule_templates(card.key, choice.mode, mode, choice.fills, choice.fill_slots)
+    mode = _fill_unnamed_slots(mode, choice.unnamed_slots)
+    card = _fill_rule_sizes(card, choice.fills)
     unknown = [name for name, _ in choice.alternatives if name not in card.modes]
     if unknown:
         raise ValueError(
             f"the rule for card {card.key!r} offered alternatives {unknown}, which the card does "
             "not state — the rule and the card shipped out of step"
         )
+    for key, value in choice.handed.items():
+        stored = readings[key]
+        readings[key] = OptionReading(
+            key,
+            value,
+            f'{key} = "{value}", as RetroArch hands it to the core from the values the core '
+            f"offers (stored: {stored.value!r}, {stored.provenance})",
+            stored.options_file,
+        )
     consulted = tuple(readings[key] for key in recorder.consulted) + choice.readings
     granularity = Granularity(
-        value=mode.granularity,
+        value=_content_groupings(mode, content)[0],
         mode=choice.mode,
         readings=consulted,
         alternatives=tuple(
-            ModeAlternative(mode=name, options=combo, values=card.modes[name].granularities)
+            ModeAlternative(
+                mode=name, options=combo, values=_content_groupings(card.modes[name], content)
+            )
             for name, combo in choice.alternatives
         ),
         provenance=(
@@ -3898,11 +4236,21 @@ def _apply_rule_card(
             )
         ),
     )
-    return _CardApplication(card=card, mode=mode, granularity=granularity, caveats=tuple(caveats))
+    return _CardApplication(
+        card=card,
+        mode=mode,
+        granularity=granularity,
+        caveats=tuple(caveats),
+        launch_notes=launch_notes,
+    )
 
 
 def _fill_rule_templates(
-    card_key: str, mode_name: str, mode: SaveMode, fills: Mapping[str, tuple[str, ...]]
+    card_key: str,
+    mode_name: str,
+    mode: SaveMode,
+    fills: Mapping[str, tuple[str, ...]],
+    fill_slots: Mapping[str, Mapping[str, tuple[str, ...]]] = MappingProxyType({}),
 ) -> SaveMode:
     """Substitute the templates the card's own rule fills, once, before anything reads the mode.
 
@@ -3914,8 +4262,39 @@ def _fill_rule_templates(
     if not any(_carries_rule_template(group) for group in mode.groups):
         return mode
     where = f"card {card_key!r} mode {mode_name!r}"
-    groups = tuple(_fill_rule_group(where, group, fills) for group in mode.groups)
+    groups = tuple(_fill_rule_group(where, group, fills, fill_slots) for group in mode.groups)
     return cast(SaveMode, _dc_replace(mode, groups=groups))
+
+
+def _fill_unnamed_slots(mode: SaveMode, slots: tuple[str, ...] | None) -> SaveMode:
+    """The mode with the slots its rule read stated on each ``unnamed`` group, whose cards no name follows for:
+    ``None`` where the rule cannot establish them (#577 D24)."""
+    if slots == ():
+        return mode
+    groups = tuple(
+        cast(SaveGroup, _dc_replace(group, unnamed_slots=slots)) if group.unnamed is not None else group
+        for group in mode.groups
+    )
+    return cast(SaveMode, _dc_replace(mode, groups=groups))
+
+
+def _fill_rule_sizes(card: CoreCard, fills: Mapping[str, tuple[str, ...]]) -> CoreCard:
+    """The card's size claims under the names its rule just filled into the mode.
+
+    A claim is keyed by the template the card spells (PUAE's
+    ``<archive_member_stem>_save.adf``), and :func:`_fill_rule_templates` has
+    just replaced that template in the mode's groups with every value the rule
+    read, so the claim is stated once per filled name too. A template this
+    reading filled nothing for stays as it is: no group of the answer carries it.
+    """
+    sizes = dict(card.sizes)
+    for name, fact in card.sizes.items():
+        carried = [token for token in RULE_FILLED_TEMPLATES if token in name]
+        if len(carried) != 1 or not fills.get(carried[0]):
+            continue
+        for value in fills[carried[0]]:
+            sizes.setdefault(name.replace(carried[0], value), fact)
+    return card if sizes == dict(card.sizes) else cast(CoreCard, _dc_replace(card, sizes=sizes))
 
 
 def _carries_rule_template(group: SaveGroup) -> bool:
@@ -3933,7 +4312,10 @@ def _carries_rule_template(group: SaveGroup) -> bool:
 
 
 def _fill_rule_group(
-    where: str, group: SaveGroup, fills: Mapping[str, tuple[str, ...]]
+    where: str,
+    group: SaveGroup,
+    fills: Mapping[str, tuple[str, ...]],
+    fill_slots: Mapping[str, Mapping[str, tuple[str, ...]]] = MappingProxyType({}),
 ) -> SaveGroup:
     return cast(
         SaveGroup,
@@ -3942,8 +4324,29 @@ def _fill_rule_group(
             subdir=_fill_rule_subdir(where, group.subdir, fills),
             files=_fill_rule_names(where, group.files, fills),
             observe=_fill_rule_names(where, group.observe, fills),
+            slots=_fill_rule_slots(group, fills, fill_slots),
         ),
     )
+
+
+def _fill_rule_slots(
+    group: SaveGroup,
+    fills: Mapping[str, tuple[str, ...]],
+    fill_slots: Mapping[str, Mapping[str, tuple[str, ...]]],
+) -> Mapping[str, tuple[str, ...]]:
+    """The slots of each name once the rule's templates are filled: a filled name is read by the slots the rule
+    says read its value, and otherwise by its template's (#577 D23)."""
+    slots = dict(group.slots)
+    for name in (*(group.files or ()), *(group.observe or ())):
+        carried = [token for token in RULE_FILLED_TEMPLATES if token in name]
+        if len(carried) != 1:
+            continue
+        token = carried[0]
+        for value in fills.get(token, ()):
+            read_by = fill_slots.get(token, {}).get(value) or group.slots.get(name, ())
+            if read_by:
+                slots[name.replace(token, value)] = read_by
+    return MappingProxyType(slots)
 
 
 def _fill_rule_subdir(
@@ -4011,23 +4414,28 @@ def _card_file_set(
     content_dir_name: str | None,
     observable: bool,
     excluded: frozenset[str] = frozenset(),
-) -> FileSet:
+) -> tuple[FileSet, tuple[Caveat, ...]]:
     """What the card says lies in its own directory — declared, or observed there.
 
     A template file that cannot be filled leaves the set honestly unknown; with
     a hole in the names there is nothing to look for, and where the directory
     itself is a hole or a path this host cannot reach there is nowhere to look
-    (*observable* false), so the declaration stands unobserved.
+    (*observable* false), so the declaration stands unobserved. The caveats are
+    what stating each file once said (:func:`_one_entry_per_file`).
     """
     declared = _card_files(mode.files, rom_stem) if mode.files is not None else None
     if declared is None:
-        return UNKNOWN_FILE_SET
+        return UNKNOWN_FILE_SET, ()
     groups = _declared_groups(
-        mode, directory=directory, rom_stem=rom_stem or "", content_dir_name=content_dir_name
+        mode,
+        directory=directory,
+        rom_stem=rom_stem or "",
+        content_dir_name=content_dir_name,
+        sizes=card.sizes,
     )
     if not observable or file_set_holes(declared):
-        return FileSet(
-            "declared",
+        return _grouped_file_set(
+            FILE_SET_DECLARED,
             declared,
             f"declared by rule card '{card.key}'",
             complete=mode.complete,
@@ -4039,21 +4447,27 @@ def _card_file_set(
     # candidate cannot exist here (issue #89): a stale file under an excluded
     # name is not part of what this configuration reads or writes.
     observe = _card_files(mode.observe, rom_stem) if mode.observe is not None else None
-    candidates = tuple(f for f in (observe if observe is not None else declared) if f not in excluded)
+    # Each name once: two groups declaring one file make it one candidate, and
+    # one file found, not two.
+    candidates = tuple(
+        dict.fromkeys(f for f in (observe if observe is not None else declared) if f not in excluded)
+    )
     present = tuple(f for f in candidates if machine.path_kind(os.path.join(directory, f)) == KIND_FILE)
     if present:
-        return FileSet(
-            "observed",
+        return _grouped_file_set(
+            FILE_SET_OBSERVED,
             present,
             f"observed on the machine: {directory}",
             complete=mode.complete,
             # Every candidate came from a group of this mode, so the found ones
             # keep the role and grouping that group states — the declaration is
             # not worth less for having been confirmed.
-            groups=_observed_groups(present, directory=directory, rom_stem=rom_stem, mode=mode),
+            groups=_observed_groups(
+                present, directory=directory, rom_stem=rom_stem, mode=mode, sizes=card.sizes
+            ),
         )
-    return FileSet(
-        "declared",
+    return _grouped_file_set(
+        FILE_SET_DECLARED,
         declared,
         f"declared by rule card '{card.key}' (none present yet)",
         complete=mode.complete,
@@ -4392,7 +4806,9 @@ def _core_system_root(
     return cast(_SystemRoot, _dc_replace(root, caveats=(*caveats, *root.caveats)))
 
 
-def _with_cross_parts(file_set: FileSet, cross_parts: "_CrossParts") -> FileSet:
+def _with_cross_parts(
+    file_set: FileSet, cross_parts: "_CrossParts"
+) -> tuple[FileSet, tuple[Caveat, ...]]:
     """The declared decomposition gains the parts under the other roots.
 
     The flat ``files`` stays the answer's own directory, as it always was. An
@@ -4401,16 +4817,28 @@ def _with_cross_parts(file_set: FileSet, cross_parts: "_CrossParts") -> FileSet:
     looked at, so appending its declared names would state files nobody saw
     inside an answer whose state says *seen*. The spans-roots caveat carries
     those parts for both, which is the carrier that survives an observation.
+
+    Another root can resolve to this answer's own directory: Flycast's shared
+    VMUs and console flash stay in ``<system>/dc``, and with
+    ``savefile_directory`` set to that directory and sorting off, the per-game
+    VMU lies there too. Those parts' names then lie in the answer's own
+    directory, so they join ``files`` — which is that directory's names — and
+    one of them meeting a name already there is stated once, the way every
+    route states a file (:func:`_one_entry_per_file`).
     """
     if cross_parts.groups and file_set.state == FILE_SET_DECLARED and file_set.groups:
-        return FileSet(
-            state=file_set.state,
-            files=file_set.files,
-            provenance=file_set.provenance,
+        own = file_set.groups[0].dir
+        here = tuple(
+            name for group in cross_parts.groups if group.dir == own for name in group.files or ()
+        )
+        return _grouped_file_set(
+            file_set.state,
+            (*file_set.files, *here),
+            file_set.provenance,
             complete=file_set.complete,
             groups=(*file_set.groups, *cross_parts.groups),
         )
-    return file_set
+    return file_set, ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -4474,22 +4902,15 @@ def _cross_root_parts(
         directory = os.path.join(base.base, *[seg for seg in (group.subdir or "").split("/") if seg])
         filled = _card_files(group.files or (), content.rom_stem)
         names = filled if filled is not None else group.files or ()
-        groups_out.append(
-            FileGroup(
-                dir=directory,
-                files=names,
-                granularity=group.granularity,
-                role=group.role,
-                size_fixed=_card_group_size(group.granularity),
-            )
-        )
+        groups_out.extend(_slotted_file_groups(group, names, directory=directory, sizes=card.sizes))
         holes.extend(base.needs)
         caveats.append(
             Caveat(
                 CAVEAT_FILE_SET_SPANS_ROOTS,
                 f"core {card.key!r}{suffix}: part of the save stays under {directory} — "
-                f"{', '.join(names)} — beyond this answer's own root; where the file set is "
-                "declared, the same part is in file_set.groups",
+                f"{', '.join(names)} — resolved from another root than this answer's own, "
+                "which can name the same directory; where the file set is declared, the same "
+                "part is in file_set.groups",
                 {
                     "core": card.key,
                     "mode": mode_value or "",
@@ -4582,7 +5003,7 @@ def _card_root_placement(
             )
         )
     observable = root.reachable and not root.needs
-    file_set = _card_file_set(
+    file_set, merge_caveats = _card_file_set(
         machine,
         card=card,
         mode=mode,
@@ -4592,6 +5013,7 @@ def _card_root_placement(
         observable=observable,
         excluded=excluded,
     )
+    all_caveats.extend(merge_caveats)
     # After the file set, because whether the card's other directories dropped
     # out of the answer is a fact about the set's state.
     if granularity is not None:
@@ -4636,7 +5058,7 @@ def _system_directory_placement(
     sources: tuple[str, ...],
     caveats: tuple[Caveat, ...],
     excluded: frozenset[str] = frozenset(),
-    cwd: str | None = None,
+    launch: _LaunchDirectory,
 ) -> SavefilePlacement:
     """The placement for a card whose core roots its saves in the system directory.
 
@@ -4682,7 +5104,7 @@ def _content_directory_placement(
     sources: tuple[str, ...],
     caveats: tuple[Caveat, ...],
     excluded: frozenset[str] = frozenset(),
-    cwd: str | None = None,
+    launch: _LaunchDirectory,
 ) -> SavefilePlacement:
     """The placement for a card whose core writes into the content's own tree.
 
@@ -4788,16 +5210,13 @@ def _observed_file_set(
         # A groups-less statement leaves nothing to observe: the mode says no
         # separate save file exists, and a leftover from an earlier mode lying
         # in the directory must not be presented as this configuration's save.
-        return (
-            _file_set_of(
-                [],
-                directory=directory,
-                rom_stem=rom_stem,
-                content_dir_name=content_dir_name,
-                card=card,
-                mode=mode,
-            ),
-            (),
+        return _file_set_of(
+            [],
+            directory=directory,
+            rom_stem=rom_stem,
+            content_dir_name=content_dir_name,
+            card=card,
+            mode=mode,
         )
     content_file = content_file_name(content_path) if content_path else None
     pattern = os.path.join(_glob_escape(directory), _glob_escape(rom_stem) + ".*")
@@ -4817,17 +5236,15 @@ def _observed_file_set(
         # holding, the matches would be a partly-read directory presented as an
         # observed set, which a `complete` rule card could then close over.
         return UNKNOWN_FILE_SET, caveats
-    return (
-        _file_set_of(
-            matches,
-            directory=directory,
-            rom_stem=rom_stem,
-            content_dir_name=content_dir_name,
-            card=card,
-            mode=mode,
-        ),
-        caveats,
+    file_set, merge_caveats = _file_set_of(
+        matches,
+        directory=directory,
+        rom_stem=rom_stem,
+        content_dir_name=content_dir_name,
+        card=card,
+        mode=mode,
     )
+    return file_set, (*caveats, *merge_caveats)
 
 
 def _unlistable_caveat(path: str) -> Caveat:
@@ -4876,8 +5293,18 @@ def _base_of(directory: str, subdir: str | None) -> str:
     return directory
 
 
+# A card that states no size for any file its core writes — every group then
+# answers by its granularity alone (:func:`_card_group_size`).
+_NO_SIZES: Mapping[str, SizeFact] = MappingProxyType({})
+
+
 def _declared_groups(
-    mode: SaveMode | None, *, directory: str, rom_stem: str, content_dir_name: str | None
+    mode: SaveMode | None,
+    *,
+    directory: str,
+    rom_stem: str,
+    content_dir_name: str | None,
+    sizes: Mapping[str, SizeFact] = _NO_SIZES,
 ) -> tuple[FileGroup, ...]:
     """The card's own decomposition of a declared set, each part in its directory.
 
@@ -4910,28 +5337,242 @@ def _declared_groups(
         subdir, _ = _fill_subdir(
             group.subdir or "", rom_stem=rom_stem or None, content_dir_name=content_dir_name
         )
-        groups.append(
-            FileGroup(
-                dir=os.path.join(base, *[s for s in subdir.split("/") if s]),
-                files=names,
-                granularity=group.granularity,
-                role=group.role,
-                size_fixed=_card_group_size(group.granularity),
-            )
-        )
+        directory_of_group = os.path.join(base, *[s for s in subdir.split("/") if s])
+        groups.extend(_slotted_file_groups(group, names, directory=directory_of_group, sizes=sizes))
     return tuple(groups)
 
 
-def _card_group_size(granularity: str) -> bool | None:
-    """What a card group says about its files' size before anything else is known.
+def _slot_buckets(
+    group: SaveGroup, names: tuple[str, ...] | None, templates: tuple[str, ...]
+) -> tuple[tuple[tuple[str, ...] | None, tuple[str, ...] | None, tuple[str, ...]], ...]:
+    """A card group's names split by the slots that read them: ``(slots, names, templates)`` per bucket.
+
+    A group whose names different slots read is stated as one group per slot
+    (#577 D23); a group the card states no slots for is one bucket with none.
+    *templates* are the card's spellings of *names*, one for one.
+    """
+    if names is None:
+        return ((group.unnamed_slots, names, templates),)
+    if not group.slots:
+        return (((), names, templates),)
+    buckets: dict[tuple[str, ...], tuple[list[str], list[str]]] = {}
+    for name, template in zip(names, templates):
+        bucket = buckets.setdefault(group.slots.get(template, ()), ([], []))
+        bucket[0].append(name)
+        bucket[1].append(template)
+    return tuple((slots, tuple(named), tuple(spelled)) for slots, (named, spelled) in buckets.items())
+
+
+def _slotted_file_groups(
+    group: SaveGroup, names: tuple[str, ...] | None, *, directory: str, sizes: Mapping[str, SizeFact]
+) -> list[FileGroup]:
+    """A declared card group as the answer states it: one group per set of slots its names are read by (#577 D23)."""
+    return [
+        FileGroup(
+            dir=directory,
+            files=named,
+            granularity=group.granularity,
+            role=group.role,
+            size_fixed=_card_group_size(group, sizes, spelled if slots else None),
+            slots=slots,
+        )
+        for slots, named, spelled in _slot_buckets(group, names, group.files or ())
+    ]
+
+
+def _card_group_size(
+    group: SaveGroup, sizes: Mapping[str, SizeFact], templates: Sequence[str] | None = None
+) -> bool | None:
+    """What a card group says about its files' size, from the card alone.
 
     A directory per game is a folder save: the game writes the files below it
     at whatever length it likes, so no file there keeps a size — ``False``.
-    Every other card group is ``None`` here: a file RetroArch writes gets its
-    claim from :func:`_frontend_sizes`, and a file the core writes itself has
-    not been read for one yet.
+    Otherwise the claim is the one the card's ``sizes`` block states for every
+    file of the group, by template — the group's own list, or *templates*
+    where an observation found only some of its names — and ``None`` where
+    any of them is unstated or they differ. A file RetroArch writes is never
+    in that block; it gets its claim from :func:`_frontend_sizes`.
     """
-    return False if granularity == GRANULARITY_PER_GAME_DIRECTORY else None
+    if group.granularity == GRANULARITY_PER_GAME_DIRECTORY:
+        return False
+    named = group.files if templates is None else templates
+    if not named:
+        return None
+    return _one_claim([sizes.get(name) for name in named])
+
+
+def _observed_templates_of(group: SaveGroup, names: Sequence[str], rom_stem: str | None) -> tuple[str, ...]:
+    """The template of *group* each of the observed *names* resolves from, one for one."""
+    candidates = group.observe if group.observe is not None else group.files or ()
+    spelled = {(_card_files((template,), rom_stem) or ("",))[0]: template for template in candidates}
+    return tuple(spelled.get(name, name) for name in names)
+
+
+def _observed_templates(group: SaveGroup, names: Sequence[str], rom_stem: str | None) -> tuple[str, ...]:
+    """The templates of *group* that resolve to one of the observed *names*."""
+    candidates = group.observe if group.observe is not None else group.files or ()
+    return tuple(
+        template for template in candidates if (_card_files((template,), rom_stem) or ("",))[0] in names
+    )
+
+
+# A group's ``size_fixed`` as ``file-set-claims-merged`` lists it: caveat data
+# holds words, and these are the words the group's own field serializes as.
+_SIZE_FIXED_WORDS: Mapping[bool | None, str] = MappingProxyType(
+    {True: "true", False: "false", None: "null"}
+)
+
+
+def _one_entry_per_file(
+    groups: Sequence[FileGroup],
+) -> tuple[tuple[FileGroup, ...], tuple[Caveat, ...]]:
+    """The groups with each file in one entry, and the collisions whose claims disagreed.
+
+    The readings a save answer is assembled from can name one file twice: two
+    slots of one emulator configured onto one path, a per-game name that comes
+    out equal to a shared one, a part under another root that resolves into
+    this answer's own directory. :class:`~atlas.placement.FileSet` refuses the
+    repeat, so every route that assembles groups passes them through here
+    first. Entries naming the same files in one directory become one, at the
+    first one's position; see :func:`_merged_entry` for what it states.
+
+    A group whose names are not established is one claim about a directory,
+    and two that state the same directory alike — two slots on one folder card
+    — are one entry the same way, with no caveat: nothing was lost. Two shapes
+    pass through untouched. Unnamed groups of one directory that differ in a
+    field are not decided, and no route builds them: every unnamed group two
+    slots can share states the same fields. And a group sharing some of its
+    names with another but not all of them is not one claim about one file:
+    no route builds one — every group that can meet another names a single
+    file — and what it should state is undecided, so the set refuses it rather
+    than this guessing.
+    """
+    claims: dict[tuple[object, ...], list[FileGroup]] = {}
+    for group in groups:
+        key: tuple[object, ...] = (
+            (group.dir, frozenset(group.files))
+            if group.files is not None
+            else (group.dir, None, group.granularity, group.role, group.size_fixed)
+        )
+        claims.setdefault(key, []).append(group)
+    merged: list[FileGroup] = []
+    caveats: list[Caveat] = []
+    for met in claims.values():
+        entry, said = _merged_entry(met)
+        merged.append(entry)
+        caveats.extend(said)
+    return tuple(merged), tuple(caveats)
+
+
+def _merged_slots(claims: Sequence[FileGroup]) -> tuple[str, ...] | None:
+    """Every slot the claims on one file name, or ``None`` where one of them leaves its slots unestablished."""
+    if any(claim.slots is None for claim in claims):
+        return None
+    return tuple(dict.fromkeys(slot for claim in claims for slot in claim.slots or ()))
+
+
+def _merged_entry(claims: Sequence[FileGroup]) -> tuple[FileGroup, tuple[Caveat, ...]]:
+    """One entry for the claims that met on one file, and a caveat per file where they disagreed.
+
+    A field stands where every claim stated the same value. Otherwise the role
+    is :data:`~atlas.placement.ROLE_UNKNOWN` and ``size_fixed`` is ``None``,
+    the values that say nothing settled them, and the granularity is
+    ``shared-file``: a file that is not one game's alone is never synced as
+    one game's. Claims that agree in every field are one entry and no caveat —
+    nothing was lost. The caveat's lists hold each value once, in the order
+    the claims came in.
+    """
+    first = claims[0]
+    roles = tuple(dict.fromkeys(claim.role for claim in claims))
+    granularities = tuple(dict.fromkeys(claim.granularity for claim in claims))
+    sizes = tuple(dict.fromkeys(claim.size_fixed for claim in claims))
+    # Two slots set to one file are one group read by both (#577 D23); where
+    # one claim cannot say which slots read the file, neither can the entry
+    # (#577 D24).
+    slots = _merged_slots(claims)
+    if len(roles) == len(granularities) == len(sizes) == 1:
+        return (first if slots == first.slots else _dc_replace(first, slots=slots)), ()
+    entry = FileGroup(
+        dir=first.dir,
+        files=first.files,
+        granularity=granularities[0] if len(granularities) == 1 else GRANULARITY_SHARED_FILE,
+        role=roles[0] if len(roles) == 1 else ROLE_UNKNOWN,
+        size_fixed=sizes[0] if len(sizes) == 1 else None,
+        slots=slots,
+    )
+    size_words = tuple(_SIZE_FIXED_WORDS[size] for size in sizes)
+    return entry, tuple(
+        Caveat(
+            CAVEAT_FILE_SET_CLAIMS_MERGED,
+            f"{name} in {first.dir} is named by {len(claims)} parts of this answer that disagree "
+            f"(role {', '.join(roles)}; granularity {', '.join(granularities)}; size fixed "
+            f"{', '.join(size_words)}) — it is stated once, keeping only what every part said",
+            {
+                "dir": first.dir,
+                "file": name,
+                "roles": roles,
+                "granularities": granularities,
+                "size_fixed": size_words,
+            },
+        )
+        for name in first.files or ()
+    )
+
+
+def _content_groupings(mode: SaveMode, content: "_Content") -> tuple[str, ...]:
+    """Every distinct grouping a mode's answer states for this content, its first group's first.
+
+    :attr:`~atlas.oddities.SaveMode.granularities` is the card's list, and the
+    card cannot know the content: a content whose name makes two of the mode's
+    files one — Genesis Plus GX content named ``4Mbit_cart`` turns the per-game
+    ``<rom_stem>.brm`` into the shared ``4Mbit_cart.brm`` — is answered with one
+    ``shared-file`` group, and a granularity block that still said
+    ``per-game-file`` would contradict the groups beside it. So the mode's
+    groups are named for this content and stated once, by the same merge the
+    answer goes through (:func:`_one_entry_per_file`), and the groupings are
+    read off what is left. Each group's directory is spelled by its root and
+    subdirectory, which is all two groups of one mode differ by. Without a
+    content stem no name is filled, nothing can meet, and the card's list is
+    the answer's.
+    """
+    if mode.stated is not None or content.rom_stem is None:
+        return mode.granularities
+    merged, _ = _one_entry_per_file(
+        [
+            FileGroup(
+                dir=f"{group.root or mode.root}/{group.subdir or ''}",
+                files=_card_files(group.files, content.rom_stem) if group.files is not None else None,
+                granularity=group.granularity,
+                role=group.role,
+            )
+            for group in mode.groups
+        ]
+    )
+    # The mode's own grouping is its first named group's, the way the card
+    # reads it (SaveMode.primary), and an unnamed group is a grouping too.
+    first = next((group for group in merged if group.files is not None), merged[0])
+    return tuple(dict.fromkeys([first.granularity, *(group.granularity for group in merged)]))
+
+
+def _grouped_file_set(
+    state: FileSetState,
+    files: tuple[str, ...],
+    provenance: str,
+    *,
+    complete: bool,
+    groups: Sequence[FileGroup],
+) -> tuple[FileSet, tuple[Caveat, ...]]:
+    """A file set whose groups state each file once, with the caveats merging them gave.
+
+    ``files`` keeps each name once too, at its first place: it is the names
+    of the groups in the answer's own directory, so the merge that joins two
+    entries there joins their names in it as well.
+    """
+    merged, caveats = _one_entry_per_file(groups)
+    return (
+        FileSet(state, tuple(dict.fromkeys(files)), provenance, complete=complete, groups=merged),
+        caveats,
+    )
 
 
 def _observation_names(group: SaveGroup, rom_stem: str | None) -> frozenset[str]:
@@ -4980,7 +5621,12 @@ def _unnamed_here(mode: SaveMode | None) -> SaveGroup | None:
 
 
 def _observed_groups(
-    observed: tuple[str, ...], *, directory: str, rom_stem: str | None, mode: SaveMode | None
+    observed: tuple[str, ...],
+    *,
+    directory: str,
+    rom_stem: str | None,
+    mode: SaveMode | None,
+    sizes: Mapping[str, SizeFact] = _NO_SIZES,
 ) -> tuple[FileGroup, ...]:
     """Every observed name in a group, carrying the role its declaration knows.
 
@@ -4994,7 +5640,12 @@ def _observed_groups(
     which is what the two states can each honestly say. Three passes, most
     specific first:
 
-    1. the named groups take the names they declare or watch for;
+    1. the named groups take the names they declare or watch for — each one
+       all of them, so a name two groups both declare (Genesis Plus GX's
+       per-game ``<rom_stem>.brm`` for content named ``4Mbit_cart``, beside
+       the shared ``4Mbit_cart.brm``) reaches
+       :func:`_one_entry_per_file` as two claims instead of going to whichever
+       group was asked first;
     2. the group that states this directory's role without its names — see
        :func:`_unnamed_here` — takes what is left, because the card did say
        what lies here and only refused to spell it;
@@ -5029,23 +5680,29 @@ def _observed_groups(
     the narrow one — these groups are what was found, where it was found — and
     the type's own docstring states it for callers.
     """
-    unclaimed = list(observed)
+    claimed: set[str] = set()
     groups: list[FileGroup] = []
     for group in mode.here if mode is not None and mode.stated is None else ():
         names = _observation_names(group, rom_stem)
-        mine = tuple(name for name in unclaimed if name in names)
+        mine = tuple(name for name in observed if name in names)
         if not mine:
             continue
-        unclaimed = [name for name in unclaimed if name not in names]
-        groups.append(
-            FileGroup(
-                dir=directory,
-                files=mine,
-                granularity=group.granularity,
-                role=group.role,
-                size_fixed=_card_group_size(group.granularity),
+        claimed.update(mine)
+        spelled = _observed_templates_of(group, mine, rom_stem)
+        for slots, named, templates in _slot_buckets(group, mine, spelled):
+            groups.append(
+                FileGroup(
+                    dir=directory,
+                    files=named,
+                    granularity=group.granularity,
+                    role=group.role,
+                    size_fixed=_card_group_size(
+                        group, sizes, templates if slots else _observed_templates(group, mine, rom_stem)
+                    ),
+                    slots=slots,
+                )
             )
-        )
+    unclaimed = [name for name in observed if name not in claimed]
     catchall = _unnamed_here(mode) if unclaimed else None
     if catchall is not None:
         groups.append(
@@ -5054,7 +5711,8 @@ def _observed_groups(
                 files=tuple(unclaimed),
                 granularity=catchall.granularity,
                 role=catchall.role,
-                size_fixed=_card_group_size(catchall.granularity),
+                size_fixed=_card_group_size(catchall, sizes),
+                slots=catchall.unnamed_slots,
             )
         )
         unclaimed = []
@@ -5080,8 +5738,11 @@ def _file_set_of(
     content_dir_name: str | None,
     card: CoreCard | None,
     mode: SaveMode | None,
-) -> FileSet:
-    """What was found, else what the card declares, else nothing stated."""
+) -> tuple[FileSet, tuple[Caveat, ...]]:
+    """What was found, else what the card declares, else nothing stated.
+
+    The caveats are what stating each file once said (:func:`_one_entry_per_file`).
+    """
     declared = None
     if card is not None and mode is not None and mode.files is not None:
         declared = _card_files(mode.files, rom_stem)
@@ -5090,27 +5751,40 @@ def _file_set_of(
         complete = (
             mode is not None and mode.complete and declared is not None and set(observed) <= set(declared)
         )
-        return FileSet(
-            state=FILE_SET_OBSERVED,
-            files=observed,
-            provenance=f"observed on the machine: {directory}",
+        return _grouped_file_set(
+            FILE_SET_OBSERVED,
+            observed,
+            f"observed on the machine: {directory}",
             complete=complete,
-            groups=_observed_groups(observed, directory=directory, rom_stem=rom_stem, mode=mode),
-        )
-    if declared is not None and card is not None:
-        return FileSet(
-            state=FILE_SET_DECLARED,
-            files=declared,
-            provenance=f"declared by rule card '{card.key}' (none present yet)",
-            complete=mode.complete if mode is not None else False,
-            groups=_declared_groups(
-                mode, directory=directory, rom_stem=rom_stem, content_dir_name=content_dir_name
+            groups=_observed_groups(
+                observed,
+                directory=directory,
+                rom_stem=rom_stem,
+                mode=mode,
+                sizes=card.sizes if card is not None else _NO_SIZES,
             ),
         )
-    return FileSet(
-        state=FILE_SET_UNKNOWN,
-        files=(),
-        provenance=f"no files present at {directory} — file set not stated (never guessed)",
+    if declared is not None and card is not None:
+        return _grouped_file_set(
+            FILE_SET_DECLARED,
+            declared,
+            f"declared by rule card '{card.key}' (none present yet)",
+            complete=mode.complete if mode is not None else False,
+            groups=_declared_groups(
+                mode,
+                directory=directory,
+                rom_stem=rom_stem,
+                content_dir_name=content_dir_name,
+                sizes=card.sizes,
+            ),
+        )
+    return (
+        FileSet(
+            state=FILE_SET_UNKNOWN,
+            files=(),
+            provenance=f"no files present at {directory} — file set not stated (never guessed)",
+        ),
+        (),
     )
 
 
@@ -5246,7 +5920,22 @@ def _sized_file_set(
     """
     if declaration.file_set is not None:
         file_set = _standard_groups(file_set, declaration.frontend, directory=directory)
-    return _frontend_sizes(file_set, declaration.frontend or _card_frontend(mode, rom_stem), layers)
+    # The claim is applied to the set as merged (_one_entry_per_file), so a
+    # group that merged a RetroArch-written file with another part's claim
+    # would take RetroArch's claim over the null the merge stated. None can
+    # today: every file a card says RetroArch writes lies in the save
+    # directory itself, and no other group of its mode comes out with the
+    # same name there under any content name — a test walks every shipped
+    # mode under every content name that makes two of its files one, and
+    # fails on the first card that changes that. It compares each group's
+    # own root and subdirectory, so a group under another root that a
+    # configuration resolves into the save directory is outside its view.
+    return _frontend_sizes(
+        file_set,
+        declaration.frontend or _card_frontend(mode, rom_stem),
+        layers,
+        directory=directory,
+    )
 
 
 def _card_frontend(
@@ -5265,13 +5954,20 @@ def _card_frontend(
 
 
 def _frontend_sizes(
-    file_set: FileSet, frontend: tuple[tuple[str, SizeFact | None], ...], layers: Sequence[_CfgLayer]
+    file_set: FileSet,
+    frontend: tuple[tuple[str, SizeFact | None], ...],
+    layers: Sequence[_CfgLayer],
+    *,
+    directory: str,
 ) -> tuple[FileSet, tuple[Caveat, ...]]:
     """Whether each file RetroArch writes keeps its size, with what that rests on.
 
-    Applied to every group whose files are all ones the frontend writes,
-    declared or observed alike, so the same file answers the same way whether
-    or not it has been written yet. ``save_file_compression`` is read live,
+    Applied to every group in *directory*, the one RetroArch writes into, whose
+    files are all ones the frontend writes, declared or observed alike, so the
+    same file answers the same way whether or not it has been written yet. A
+    file is its directory and its name: a group under another root whose names
+    RetroArch also writes is a different file, and the claim is not its to
+    take. ``save_file_compression`` is read live,
     through the same chain as the save directory: where it is on, the file is an
     RZIP stream whose length follows its content, so the core's report no
     longer decides and every such group is false. Otherwise the claim is the
@@ -5281,7 +5977,7 @@ def _frontend_sizes(
     touched = [
         index
         for index, group in enumerate(file_set.groups)
-        if group.files and all(name in sizes for name in group.files)
+        if group.dir == directory and group.files and all(name in sizes for name in group.files)
     ]
     if not touched:
         return file_set, ()
@@ -5371,7 +6067,97 @@ def _every_recorded_system(record: SaveMemoryRecord) -> str:
     return ", ".join(sorted(record.systems))
 
 
-def _across_systems_caveat(record: SaveMemoryRecord, *, system: str | None) -> Caveat | None:
+def _record_agreement(record: SaveMemoryRecord, query: _SaveQuery) -> Agreement[SystemMemory]:
+    """The entry of *record* the save question keys, with the systems it was keyed over.
+
+    A system asked as several ES-DE names keys the entry the record states
+    alike for the ones it holds (:meth:`SaveMemoryRecord.agreement`). A system
+    that was asked and keys no record is not "no system", so the files every
+    recorded system agrees on are no answer for it; only a question naming no
+    system falls to them.
+    """
+    return record.agreement(query.record_keys if query.system_asked else tuple(record.systems))
+
+
+def _record_scope(
+    record: SaveMemoryRecord, query: _SaveQuery, agreed: Agreement[SystemMemory]
+) -> tuple[str, tuple[Caveat, ...]]:
+    """Which systems a keyed record's answer is about, and what says how far it reaches.
+
+    Named or not, the answer has to say which systems it is about: the one
+    named, the several it stands for that the record holds, or — none named —
+    every system the record covers, because it answered only where they all
+    agree. Scoped across the record's systems only where no system was asked:
+    an asked system keyed its entry, by one name or by several that agree, and
+    an asked name the record holds no entry for is named beside the answer.
+    """
+    if not query.system_asked:
+        return _every_recorded_system(record), (_across_systems_caveat(record),)
+    return ", ".join(agreed.held), _as_tuple(_record_partial(record, agreed) if agreed.uncovered else None)
+
+
+def _record_unkeyed(record: SaveMemoryRecord, query: _SaveQuery, agreed: Agreement[SystemMemory]) -> Caveat | None:
+    """Why the save question keyed none of *record*'s entries, where that is worth saying.
+
+    Only an asked system stands for names whose disagreement or absence is
+    worth stating (#784 D50, D55); a question naming none falls to the
+    record's own systems, and their disagreement is the record's shape, not a
+    refusal. Pairs that named several systems key the record once per
+    candidate (#784 D62); where the candidates' placements differ, nothing is
+    keyed and the resolution states why.
+    """
+    if not query.system_asked:
+        return None
+    if agreed.differs:
+        return _record_ambiguous(record, agreed)
+    return _record_unrecorded(record, query.asked) if query.asked else None
+
+
+def _record_unrecorded(record: SaveMemoryRecord, asked: tuple[SystemPair, ...]) -> Caveat:
+    """That the system asked is none *record* holds an entry for (#784 D55)."""
+    message = (
+        f"the system asked ({', '.join(spelled(pair) for pair in asked)}) is none core {record.key!r}'s record "
+        "holds an entry for — which files the core writes for it is not recorded, so no file set is applied"
+    )
+    if len(asked) == 1:
+        return Caveat(
+            CAVEAT_SAVE_RECORD_UNRECORDED,
+            message,
+            {"core": record.key, "source": asked[0][0], "key": asked[0][1]},
+        )
+    sources, keys = parallel_lists(asked)
+    return Caveat(
+        CAVEAT_SAVE_RECORD_UNRECORDED,
+        message,
+        {"core": record.key, "sources": sources, "keys": keys},
+    )
+
+
+def _record_ambiguous(record: SaveMemoryRecord, agreed: Agreement[SystemMemory]) -> Caveat:
+    """Why a system asked as several ES-DE names keyed none of *record*'s entries (#784 D50)."""
+    held = agreed.held
+    return Caveat(
+        CAVEAT_SAVE_RECORD_AMBIGUOUS,
+        f"the system asked stands for ES-DE's {', '.join(held)}{', among others' if agreed.uncovered else ''}, "
+        f"and core {record.key!r}'s record states different files for them — no recorded file set is applied "
+        "rather than one picked",
+        {"core": record.key, "sources": tuple(ESDE_SOURCE for _ in held), "keys": held},
+    )
+
+
+def _record_partial(record: SaveMemoryRecord, agreed: Agreement[SystemMemory]) -> Caveat:
+    """The ES-DE names a system was asked as that *record* holds no entry for (#784 D50)."""
+    uncovered = agreed.uncovered
+    return Caveat(
+        CAVEAT_SAVE_RECORD_PARTIAL,
+        f"the system asked stands for ES-DE's {', '.join((*agreed.held, *uncovered))}, and core "
+        f"{record.key!r}'s record holds {', '.join(agreed.held)} but not {', '.join(uncovered)} — the files "
+        "answered are the ones it states for the systems it holds, and for the others it states nothing",
+        {"core": record.key, "sources": tuple(ESDE_SOURCE for _ in uncovered), "keys": uncovered},
+    )
+
+
+def _across_systems_caveat(record: SaveMemoryRecord) -> Caveat:
     """Said whenever a record answered without a system to key it by.
 
     The answer is not weaker for it — every system this record covers writes
@@ -5380,15 +6166,13 @@ def _across_systems_caveat(record: SaveMemoryRecord, *, system: str | None) -> C
     recorded has established nothing here, and a client reading the names as
     universal would carry that mistake into a system atlas never spoke about.
     """
-    if system is not None:
-        return None
     systems = sorted(record.systems)
     return Caveat(
         CAVEAT_FILE_SET_ACROSS_SYSTEMS,
         f"no system was named, and core {record.key!r} writes the same files for every system it "
         f"is recorded for ({', '.join(systems)}) — so this answer holds for whichever of them the "
         "content is, and states nothing about any other",
-        {"core": record.key, "systems": systems},
+        {"core": record.key, "sources": tuple(ESDE_SOURCE for _ in systems), "keys": tuple(systems)},
     )
 
 
@@ -5475,9 +6259,10 @@ def _standard_declaration(
       fill it and the shape is not the answer.
     - **The core has no record**, which is not "it writes nothing" but "nobody
       has read its source yet".
-    - **The system is unknown or not in the record.** A record is keyed by core
-      *and* system because one core is not one behaviour, and narrowing by
-      guessing which system was meant is the guess this package refuses.
+    - **The system is unknown or not in the record**, or was asked and keys
+      none. A record is keyed by core *and* system because one core is not
+      one behaviour, and narrowing by guessing which system was meant is the
+      guess this package refuses.
     - **The installed core could not be examined at all.** A record is read
       out of one build's source, and applying it on the strength of a ``.so``
       file name would state a source-verified claim about a binary nobody
@@ -5500,14 +6285,11 @@ def _standard_declaration(
     record = lookup_save_memory(so_basename=so_basename, library_name=library_name)
     if record is None:
         return _Declaration()
-    entry = record.for_system(query.system)
+    agreed = _record_agreement(record, query)
+    entry = agreed.entry
     if entry is None:
-        return _Declaration()
-    # Named or not, the answer has to say which systems it is about. With one
-    # named it is that one; without, the record answered because every system
-    # it covers agrees, and the scope is all of them.
-    scope = query.system if query.system is not None else _every_recorded_system(record)
-    across = _as_tuple(_across_systems_caveat(record, system=query.system))
+        return _Declaration(caveats=_as_tuple(_record_unkeyed(record, query, agreed)))
+    scope, across = _record_scope(record, query, agreed)
     # Last, and deliberately after the system check: this is the only refusal
     # here that states a caveat, so it must fire exactly where a declaration
     # was actually withheld. Asked without a system the record could never
@@ -5531,7 +6313,7 @@ def _standard_declaration(
     if files is None:
         return _Declaration()
     frontend = tuple(
-        (name, record.size(query.system, memory_type))
+        (name, record.size_among(agreed.held, memory_type))
         for name, memory_type in zip(files, entry.memory_types)
     )
     if entry.frontend_writes_nothing:
@@ -5809,7 +6591,8 @@ def _standard_placement(
             )
         )
     all_caveats.extend(cross_parts.caveats)
-    file_set = _with_cross_parts(file_set, cross_parts)
+    file_set, merge_caveats = _with_cross_parts(file_set, cross_parts)
+    all_caveats.extend(merge_caveats)
     file_set, size_caveats = _sized_file_set(
         file_set,
         declaration,
@@ -5870,6 +6653,10 @@ class _Chain:
     # The rider of a <cwd>-templated save root (#647), for the answers that
     # hang off that root to add (:func:`_rooted_rider`); never in ``caveats``.
     save_root_rider: tuple[Caveat, ...] = ()
+    # The working directory RetroArch runs in (#647 D2), for the answers past
+    # the chain that read it as well — the working_directory root, a MAME
+    # tree (#660) — so one launch states one directory.
+    launch: _LaunchDirectory = _LaunchDirectory(TEMPLATE_CWD)
 
     @property
     def effective_root(self) -> str:
@@ -5999,6 +6786,7 @@ def _read_chain(machine: Machine, query: _SaveQuery, keys: LayoutKeys) -> _Chain
         caveats=tuple(caveats),
         appended_unreachable=appended.unreachable,
         save_root_rider=saves_root.rider,
+        launch=launch,
     )
 
 
@@ -6016,7 +6804,7 @@ def _working_directory_placement(
     sources: tuple[str, ...],
     caveats: tuple[Caveat, ...],
     excluded: frozenset[str] = frozenset(),
-    cwd: str | None = None,
+    launch: _LaunchDirectory,
 ) -> SavefilePlacement:
     """The placement for a card whose core writes relative to the launch's cwd.
 
@@ -6028,7 +6816,10 @@ def _working_directory_placement(
     launcher, and the launcher knows its own working directory. The caveat
     carries the sentence, so the template is never mistaken for a directory
     atlas merely failed to fill. With *cwd* — the host path the caller names
-    — the root is that directory, read like any other root.
+    — the root is the directory RetroArch runs in for it (*launch*): that
+    path itself, or inside RetroDECK's sandbox the one bubblewrap starts the
+    process in where the sandbox does not show it (#647 D2, #660), with the
+    launch's notes. It is read like any other root.
 
     The unused parameters keep the three diverted routes one signature, which
     is what lets the router pick a route instead of a call shape.
@@ -6038,11 +6829,13 @@ def _working_directory_placement(
         f"rule card '{card.key}': the core writes relative to the launching process's "
         "working directory"
     )
-    caveats_out = caveats
-    if cwd is not None:
+    if not cwd_templated(launch.directory):
         root = _SystemRoot(
-            cwd, ROOT_WORKING_DIRECTORY, sources=(f"{source}, which the caller named",)
+            launch.directory,
+            ROOT_WORKING_DIRECTORY,
+            sources=(f"{source}, the one it runs in for the cwd the caller named",),
         )
+        caveats_out = (*caveats, *_unstated(launch.notes(), caveats))
     else:
         root = _SystemRoot(
             TEMPLATE_CWD,
@@ -6101,7 +6894,100 @@ def _retroarch_savefile_location(machine: Machine, query: _SaveQuery) -> Savefil
     )
 
 
-def _savefile_location_resolved(machine: Machine, query: _SaveQuery) -> SavefilePlacement | Unresolved:
+# Cards whose save folder another core composes for itself too, keyed by the
+# card: the other core's card key and its ``.so``. PCEE2 and LRPS2 each open
+# <system>/pcsx2/memcards on their own — pcee2-libretro's DataRoot is the
+# system directory joined with pcsx2 (Libretro.cpp:481-487 at 340ce04) and its
+# card folder memcards below it (Pcsx2Config.cpp:2311, :2337), and LRPS2 the
+# same at libretro/ps2 14d19f8, the build RetroDECK deploys (DataRoot at
+# libretro/main.cpp:1909-1913, memcards at pcsx2/Pcsx2Config.cpp:1043, :1062) —
+# so whether the two meet is read off the machine through the other core's own
+# answer for the same content (:func:`_save_files_shared`), never assumed. The
+# entry stands both ways, because each core's answer states the other.
+_SAVE_FOLDER_SHARED_WITH: Mapping[str, tuple[str, str]] = MappingProxyType(
+    {"pcee2": ("pcsx2", "pcsx2_libretro.so"), "pcsx2": ("pcee2", "pcee2_libretro.so")}
+)
+
+
+def _save_files_shared(
+    machine: Machine,
+    query: _SaveQuery,
+    *,
+    card: CoreCard,
+    mode: SaveMode,
+    placement: SavefilePlacement,
+    check: bool,
+) -> SavefilePlacement:
+    """*placement* with ``save-files-shared-with-core`` where another core writes its folder too.
+
+    The other core's folder is its own save answer, asked of the same machine
+    with the same content and only the core swapped — its options, its system
+    directory and whether it is installed at all are read the way they are for
+    any question about it — and the two are compared after links are resolved,
+    since a link is how two spellings name one folder. That answer is asked
+    without this check (*check* false), so two cards naming each other cannot
+    ask forever. A mode that keeps no file shares none, and a folder that is
+    still a template is no folder to compare.
+    """
+    other = _SAVE_FOLDER_SHARED_WITH.get(card.key)
+    if not check or other is None or query.core_so is None:
+        return placement
+    if mode.stated is not None or placement.needs:
+        return placement
+    other_key, other_so = other
+    sibling = (
+        os.path.join(os.path.dirname(query.core_so), other_so)
+        if os.sep in query.core_so
+        else other_so
+    )
+    swapped = cast(_SaveQuery, _dc_replace(query, core_so=sibling))
+    answer = _savefile_location_resolved(machine, swapped, check_shared=False)
+    folder = placement.physical_dir or placement.dir
+    if isinstance(answer, Unresolved) or answer.needs or (answer.physical_dir or answer.dir) != folder:
+        return placement
+    shared = Caveat(
+        CAVEAT_SAVE_FILES_SHARED_WITH_CORE,
+        f"core {other_key!r} writes its save files in this same folder ({folder}) — both "
+        "cores keep their cards here, so a card either one uses can be the other's too, "
+        "and syncing or backing up this folder handles both cores' cards",
+        {"core": other_key, "dir": folder},
+    )
+    return cast(SavefilePlacement, _dc_replace(placement, caveats=(*placement.caveats, shared)))
+
+
+def _coded_answer(
+    machine: Machine,
+    query: _SaveQuery,
+    *,
+    chain: _Chain,
+    card: CoreCard | None,
+    granularity: Granularity | None,
+    sources: Sequence[str],
+    caveats: Sequence[Caveat],
+) -> SavefilePlacement | Unresolved | None:
+    """The answer of a card whose tree is stated in code past its mode, or ``None`` for every other card.
+
+    Only where the card was applied and its rule chose a mode
+    (:data:`_CODE_ANSWERED_CARDS`); a card that stepped aside leaves the
+    standard answer to stand, as it does for every rule that cannot decide.
+    """
+    coded = _CODE_ANSWERED_CARDS.get(card.key) if card is not None else None
+    if card is None or coded is None or granularity is None or not granularity.mode:
+        return None
+    return coded(
+        machine,
+        query,
+        chain=chain,
+        card=card,
+        mode_name=granularity.mode,
+        sources=tuple(sources),
+        caveats=tuple(caveats),
+    )
+
+
+def _savefile_location_resolved(
+    machine: Machine, query: _SaveQuery, *, check_shared: bool = True
+) -> SavefilePlacement | Unresolved:
     """Where the savefile lands: the shared chain, then the per-core rule cards.
 
     The cards are what this route has and the savestate one does not — cores
@@ -6111,6 +6997,9 @@ def _savefile_location_resolved(machine: Machine, query: _SaveQuery) -> Savefile
     A core the machine established is not installed ends the question instead of
     steering it: there is no answer to give about where a core that is not here
     keeps its saves, and the typed refusal says so.
+
+    *check_shared* asks whether another core writes the same folder
+    (:func:`_save_files_shared`); that core's own answer is asked without it.
     """
     chain = _read_chain(machine, query, SAVEFILE_KEYS)
     if chain.core.not_installed is not None:
@@ -6150,26 +7039,31 @@ def _savefile_location_resolved(machine: Machine, query: _SaveQuery) -> Savefile
             cfg_label=query.cfg_label,
             layout=layout,
             card=card,
-            live_option=choice.live_option,
-            live_options=choice.live_options,
+            choice=choice,
             library_name=core.library_name,
             layers=layers,
             content=content,
             gates=chain.gates,
-            cwd=query.cwd,
+            launch=chain.launch,
+            system=query.system,
         )
         card, card_mode, granularity = applied.card, applied.mode, applied.granularity
         caveats.extend(applied.caveats)
-        if card is not None:
-            caveats.extend(_optional(_options_unaudited(card, core.info)))
+        caveats.extend(_unstated(applied.launch_notes, caveats))
+        caveats.extend(_optional(_options_unaudited(card, core.info)))
 
+    coded = _coded_answer(
+        machine, query, chain=chain, card=card, granularity=granularity, sources=sources_extra, caveats=caveats
+    )
+    if coded is not None:
+        return coded
     if card is not None and card_mode is not None and card_mode.root != ROOT_SAVEFILE_DIRECTORY:
         diverted = {
             ROOT_SYSTEM_DIRECTORY: _system_directory_placement,
             ROOT_CONTENT_DIRECTORY: _content_directory_placement,
             ROOT_WORKING_DIRECTORY: _working_directory_placement,
         }[card_mode.root]
-        return diverted(
+        placement = diverted(
             machine,
             sandbox=query.sandbox,
             cfg_label=query.cfg_label,
@@ -6182,7 +7076,10 @@ def _savefile_location_resolved(machine: Machine, query: _SaveQuery) -> Savefile
             sources=tuple(sources_extra),
             caveats=tuple(caveats),
             excluded=applied.excluded_observations,
-            cwd=query.cwd,
+            launch=chain.launch,
+        )
+        return _save_files_shared(
+            machine, query, card=card, mode=card_mode, placement=placement, check=check_shared
         )
 
     cross_parts = _CrossParts()
@@ -6678,11 +7575,32 @@ def _read_unestablished_caveat(core_key: str) -> Caveat | None:
     record. When the audit closes it — issue #98 — the verdict changes and this
     caveat retires or converts by that edit alone, exactly the way
     ``arrangement-unverified`` retires by an edit to
-    ``arrangement_evidence.json``. No resolver names a core here, which is what
-    keeps the retirement a data change rather than a code change.
+    ``arrangement_evidence.json``.
+
+    One core keeps the caveat past that edit (#616 D2): the Dolphin core's
+    save verdict rests on its source, which also places its content trees
+    (:data:`_CORES_ON_THE_HANDED_SAVE_DIR`), and no data it wrote has
+    confirmed the tree. So for a core in that table the caveat stays while its
+    audit record is verified on no arrangement, and the first verification
+    retires it — still a data edit — with the verdict the record states and a
+    sentence saying where the arrangement links the trees instead.
     """
     entry = lookup_audit(core_key)
-    if entry is None or entry.verdict != "suspect":
+    if entry is None:
+        return None
+    linked = _CORES_ON_THE_HANDED_SAVE_DIR.get(core_key)
+    if linked is not None and entry.verdict != "suspect":
+        if any(entry.verified.values()):
+            return None
+        return Caveat(
+            CAVEAT_EMULATOR_READ_UNESTABLISHED,
+            f"core {core_key!r} builds its user directory below the save directory RetroArch hands "
+            "it, which is read from its source and not yet from data it wrote on any arrangement, "
+            "so the directory below is the one the reading derives and nothing has confirmed the "
+            f"core reads it; {linked} (docs/research/core-audit.md)",
+            {"core": core_key, "verdict": entry.verdict},
+        )
+    if entry.verdict != "suspect":
         return None
     return Caveat(
         CAVEAT_EMULATOR_READ_UNESTABLISHED,
@@ -6694,11 +7612,35 @@ def _read_unestablished_caveat(core_key: str) -> Caveat | None:
     )
 
 
+# The cores whose content trees hang off the save directory as RetroArch hands
+# it — sorted — rather than off the unsorted root every other card reads
+# (:func:`_card_root`). One today: the Dolphin core joins its whole user tree,
+# the Load tree and the configuration included, to the one directory
+# GET_SAVE_DIRECTORY returns (Boot.cpp:61-69 at libretro/dolphin fd1aca3a;
+# FileUtil.cpp:864-910 hangs every user path off it), and its save answer
+# already resolves that directory (:func:`_handed_save_dir`). Issue #616 D2.
+# The value says where an arrangement links the core's trees instead, for the
+# open-root caveat to name.
+_CORES_ON_THE_HANDED_SAVE_DIR: Mapping[str, str] = MappingProxyType(
+    {
+        "dolphin": (
+            "RetroDECK prepares this core's texture and mod links below <RetroArch config "
+            "dir>/saves/dolphin-emu/User/Load (components/retroarch/component_prepare.sh:168-169, "
+            "component_prepare.sh:226, component_prepare.sh:239), a directory the core reaches only "
+            "with that saves directory sorted by core name, which RetroDECK's shipped retroarch.cfg "
+            "never sets (rd_config/retroarch.cfg:3233, retroarch.cfg:3275-3276)"
+        ),
+    }
+)
+
+
 def _card_root(
+    machine: Machine,
     *,
     root: str,
     chain: _Chain,
     query: _SaveQuery,
+    core: str,
 ) -> _SystemRoot:
     """The directory the core builds its content tree under, resolved live.
 
@@ -6732,12 +7674,34 @@ def _card_root(
     run ever shows a texture tree under a sorted directory, this branch is the
     one to revisit.
 
+    One core leaves that rule, on source rather than on an observation: the
+    Dolphin core (:data:`_CORES_ON_THE_HANDED_SAVE_DIR`) builds its user tree
+    in one join below the directory it is handed, the Load tree and its
+    configuration with it, so its trees hang off the sorted directory its save
+    answer states — and RetroDECK's links for it sit below the config tree's
+    own saves directory, a third place neither reading reaches, so they decide
+    nothing here. Its answers keep ``emulator-read-unestablished`` until data
+    the core wrote confirms the tree (:func:`_read_unestablished_caveat`).
+
     The return type is the system route's, reused rather than copied: what a
     texture root needs from a resolution is exactly what that one already
     carries — the base, the holes it left, whether it can be looked at from
     here, and its provenance. Only ``root_kind`` goes unread, because nothing
     asked this question which root it was.
     """
+    if core in _CORES_ON_THE_HANDED_SAVE_DIR and root == ROOT_SAVEFILE_DIRECTORY:
+        handed = _handed_save_dir(machine, chain, sources=())
+        return _SystemRoot(
+            handed.directory,
+            handed.standard.root_kind,
+            needs=handed.standard.needs,
+            reachable=chain.reachable,
+            caveats=handed.caveats,
+            sources=(
+                f"{query.cfg_label} chain: the core builds its user directory under the save "
+                f"directory RetroArch hands it, sorting applied ({handed.directory})",
+            ),
+        )
     if root == ROOT_SYSTEM_DIRECTORY:
         return _core_system_root(
             sandbox=query.sandbox,
@@ -6935,7 +7899,7 @@ def _retroarch_texture_pack_location(
             {"core_so": so_basename} if so_basename is not None else {},
         )
 
-    root = _card_root(root=card.root, chain=chain, query=query)
+    root = _card_root(machine, root=card.root, chain=chain, query=query, core=card.key)
     directory = os.path.join(root.base, card.subdir)
     enabled, enabled_sources, enabled_caveats = _texture_enabled(
         machine,
@@ -7036,11 +8000,11 @@ def _pcsx2_folder_below_dataroot(
     per-game settings layer's — and every one used to fold a
     present-but-empty line into "key absent". The emulator does not: ``GetStringValue`` falls to
     the compiled default only when the lookup FAILS (SettingsInterface.h:83-89
-    at v2.6.3) — SimpleIni stores the empty value a ``Key =`` line carries and
+    at v2.8.2) — SimpleIni stores the empty value a ``Key =`` line carries and
     hands it back — and ``Path::Combine(DataRoot, "")`` is the **DataRoot
     itself**, because the combine strips trailing separators after appending
-    the empty component (FileSystem.cpp:847-862). A relative value joins the
-    DataRoot (LoadPathFromSettings, Pcsx2Config.cpp:2272-2278). An absolute
+    the empty component (FileSystem.cpp:848-863). A relative value joins the
+    DataRoot (LoadPathFromSettings, Pcsx2Config.cpp:2301-2307). An absolute
     value is the caller's to translate through the launch's sandbox, which
     this helper cannot know: it returns ``(None, sentence)`` for that case.
     *spelled* is the case-variant spelling actually found in the file, where
@@ -7056,13 +8020,13 @@ def _pcsx2_folder_below_dataroot(
         return data_root, (
             f'PCSX2.ini: [Folders] {shown} = "" — a present-but-empty key keeps its empty '
             "value (GetStringValue defaults only when the lookup fails, "
-            'SettingsInterface.h:83-89 at v2.6.3) and Path::Combine(DataRoot, "") is the '
-            "DataRoot itself (FileSystem.cpp:847-862), not the compiled default"
+            'SettingsInterface.h:83-89 at v2.8.2) and Path::Combine(DataRoot, "") is the '
+            "DataRoot itself (FileSystem.cpp:848-863), not the compiled default"
         )
     if not os.path.isabs(raw):
         return os.path.join(data_root, raw), (
             f'PCSX2.ini: [Folders] {shown} = "{raw}" — a relative value joins the DataRoot '
-            "(LoadPathFromSettings, Pcsx2Config.cpp:2272-2278)"
+            "(LoadPathFromSettings, Pcsx2Config.cpp:2301-2307)"
         )
     return None, f'PCSX2.ini: [Folders] {shown} = "{raw}"'
 
@@ -7241,7 +8205,7 @@ def _pcsx2_rejected_switch(
             CAVEAT_CFG_VALUE_REJECTED,
             f'{switch.section}/{switch.key} = "{raw}" is not a value this emulator reads as a '
             "boolean — FromChars<bool> takes true/yes/on/1/enabled and false/no/off/0/disabled "
-            "(StringUtil.h:178-197 at v2.6.3), and GetBoolValue leaves the caller's variable "
+            "(StringUtil.h:175-194 at v2.8.2), and GetBoolValue leaves the caller's variable "
             "untouched when it yields nothing (INISettingsInterface.cpp:198-210), so the "
             f"compiled default {str(governing).lower()} governs; the setting does not become "
             "false because the value was unreadable",
@@ -7253,9 +8217,9 @@ def _pcsx2_rejected_switch(
 # What every PCSX2 route citing the layer cites, written once so two answers
 # cannot drift into two tellings of one fact.
 _PCSX2_LAYER = (
-    "UpdateGameSettingsLayer, VMManager.cpp:932-997 at PCSX2 v2.6.3 — the file is "
+    "UpdateGameSettingsLayer, VMManager.cpp:970-1035 at PCSX2 v2.8.2 — the file is "
     "<serial>_<CRC>.ini below [Folders] GameSettings, with <CRC>.ini as the legacy "
-    "spelling (GetGameSettingsPath, :774-781)"
+    "spelling (GetGameSettingsPath, :812-819)"
 )
 
 # The door every layered PCSX2 key comes through. ``VMManager::LoadSettings``
@@ -7264,7 +8228,7 @@ _PCSX2_LAYER = (
 # ``Pcsx2Config::LoadSave`` reads can be answered differently for one game.
 _PCSX2_LOAD_CORE = (
     "VMManager::LoadCoreSettings on Host::GetSettingsInterface, the layered interface "
-    "itself — VMManager.cpp:598-607 and :645-648, Host.cpp:173-176"
+    "itself — VMManager.cpp:606-615 and :653-656, Host.cpp:173-176"
 )
 
 # Why the directory half of every PCSX2 answer is immovable, and the reason so
@@ -7273,18 +8237,18 @@ _PCSX2_LOAD_CORE = (
 # ``[Folders]`` keys, and it has exactly two call sites, both handed the base
 # layer. No per-game file reaches any of them.
 _PCSX2_FOLDERS_ARE_BASE_ONLY = (
-    "EmuFolders::LoadConfig (Pcsx2Config.cpp:2280-2316) is the only reader of the [Folders] "
-    "keys and is handed the base layer at both of its call sites (VMManager.cpp:552, :835)"
+    "EmuFolders::LoadConfig (Pcsx2Config.cpp:2309-2345) is the only reader of the [Folders] "
+    "keys and is handed the base layer at both of its call sites (VMManager.cpp:560, :873)"
 )
 
 # PCSX2 has NO off switch for this layer, and that is a checked negative rather
-# than an unasked question: at v2.6.3 nothing named ApplyGameSettings exists,
-# and none of UpdateGameSettingsLayer's four call sites (VMManager.cpp:765,
-# :1108, :1334, :1650) is conditional on a setting — the function branches only
-# on a non-zero disc CRC (:935) and on the file existing (:938, :944). The two
+# than an unasked question: at v2.8.2 nothing named ApplyGameSettings exists,
+# and none of UpdateGameSettingsLayer's four call sites (VMManager.cpp:803,
+# :1146, :1374, :1697) is conditional on a setting — the function branches only
+# on a non-zero disc CRC (:973) and on the file existing (:976, :982). The two
 # switches that look like it are not: [EmuCore] EnableGameFixes gates the game
-# DATABASE's fixes (VMManager.cpp:703, :3295) and [EmuCore] EnablePatches /
-# EnableCheats gate the pnach patch and cheat system (Patch.cpp:815, :831).
+# DATABASE's fixes (VMManager.cpp:741, :3372) and [EmuCore] EnablePatches /
+# EnableCheats gate the pnach patch and cheat system (Patch.cpp:774, :790).
 # So the statements below are unconditional, unlike DuckStation's
 # (:func:`atlas.duckstation.applies_game_settings`).
 
@@ -7292,7 +8256,7 @@ _PCSX2_FOLDERS_ARE_BASE_ONLY = (
 # answer are named from the CARD rather than written here, so a card that renamed
 # either setting cannot leave this statement quietly describing the old one.
 _PCSX2_TEXTURE_READ_THROUGH = (
-    f"GSOptions::LoadSave, Pcsx2Config.cpp:908 and :1004, reached from {_PCSX2_LOAD_CORE}"
+    f"GSOptions::LoadSave, Pcsx2Config.cpp:923 and :1026, reached from {_PCSX2_LOAD_CORE}"
 )
 
 
@@ -7324,7 +8288,7 @@ def _pcsx2_game_settings_caveats(
     reads can be answered differently for one game than the global ``PCSX2.ini``
     answers it. The directory is the usual ``LoadPathFromSettings`` shape,
     ``[Folders] GameSettings`` defaulting to ``gamesettings`` below the DataRoot
-    (Pcsx2Config.cpp:2290).
+    (Pcsx2Config.cpp:2319).
 
     What the layer reaches is not "the configuration" — it is exactly the keys
     read through :data:`_PCSX2_LOAD_CORE`. Every ``[Folders]`` key goes through
@@ -7361,7 +8325,7 @@ def _pcsx2_game_settings_caveats(
         raw,
         key="GameSettings",
         default="gamesettings",
-        default_citation="Pcsx2Config.cpp:2290",
+        default_citation="Pcsx2Config.cpp:2319",
         data_root=data_root,
         spelled=spelled_dir,
     )
@@ -7677,7 +8641,7 @@ def _standalone_texture_unresolved(spec: EmulatorSpec) -> Unresolved:
         f"where standalone emulator {spec.label!r} ({spec.system}) reads texture packs is not "
         "resolvable yet — its texture directory is named in a configuration of its own, and "
         "reading those is the standalone roadmap block (ROADMAP.md)",
-        {"label": spec.label, "system": spec.system},
+        {"label": spec.label, "source": spec.catalogue_source, "key": spec.system},
     )
 
 
@@ -7703,7 +8667,7 @@ def _cites(card: StandaloneSaveCard, homes: _XdgHomes) -> _Cite:
     return cite
 
 
-# Dolphin 2603a, and its fork PrimeHack: one reading serves both, because the
+# Dolphin 2609, and its fork PrimeHack: one reading serves both, because the
 # fork inherits the shape whole — the same EXI ids, the same registered slot
 # defaults, the same compile-time region directories and card file stems, the
 # same NAND tree. What it does not inherit is the line numbers, so every
@@ -7717,6 +8681,7 @@ _DOLPHIN_CITATION_SLOTS = frozenset(
         "slot_parse",  # how a SlotA/SlotB value is parsed, and when the default wins
         "session_overrides",  # the GCIFolder*PathOverride keys a session sets
         "gci_names",  # how a .gci file inside a folder card is named
+        "gci_members",  # which .gci files of a folder a running game is given: by the header's game code
         "nand_tree",  # the Wii NAND's title/<hi>/<lo>/data shape
         "title_id",  # where a disc's title id comes from: its game partition's ticket
         "title_created",  # the disc boot that creates title/<hi>/<lo>/data
@@ -7741,9 +8706,11 @@ class _DolphinGameLayer:
       every other Dolphin answer already resolves, so its contents are a
       listing, counted like PCSX2's (:func:`_pcsx2_game_settings_caveats`).
     * ``GlobalGame`` reads ``GetSysDirectory() + GameSettings/`` — the build's
-      own tree, and ``GetSysDirectory()`` is the compile-time ``DATA_DIR "sys/"``
-      that is written **nowhere on a running machine**. Nothing atlas reads
-      spells it, so it is stated and never counted.
+      own tree, whose location the build decides and writes **nowhere on a
+      running machine**: the compile-time ``DATA_DIR "sys/"`` at both PrimeHack
+      pins, and at Dolphin 2609 a ``Sys`` directory beside the executable where
+      one exists, else the compile-time ``DATA_DIR "Sys/"``. Nothing atlas
+      reads spells it, so it is stated and never counted.
 
     Which is why this record lives in code rather than on a card: it is the
     emulator's own source, shared by the save, texture and mod answers alike,
@@ -7763,40 +8730,56 @@ class _DolphinGameLayer:
     unfiltered: str
     # LocalGame > GlobalGame > CommandLine > Base.
     order: str
-    # ``GetSysDirectory()`` is the compile-time ``DATA_DIR "sys/"``.
+    # Where ``GetSysDirectory()`` looks, and the lines that say so — the
+    # parenthetical of the build-layer caveat, because the place is not the
+    # same at every build.
     sys_dir: str
 
 
-# Two line sets, not four: PrimeHack's Flathub build is a later rebase onto
-# modern Dolphin and carries Dolphin's line numbers, while the revision
-# RetroDECK builds is three years older and carries its own. Which set a launch
-# gets is decided by the build it runs, never by the emulator's name.
+# Three line sets, not four: Dolphin 2609, the Flathub PrimeHack — a later
+# rebase onto Dolphin that carries the line numbers Dolphin had at 2603a — and
+# the revision RetroDECK builds PrimeHack from, three years older, which carries
+# its own. Which set a launch gets is decided by the build it runs, never by the
+# emulator's name.
 #
 # Only what a message actually says is data here. Two more facts were read at
 # these same pins and belong in the record without being fields no sentence
 # surfaces:
 #
 #   * the user directory's join, ``D_GAMESETTINGS_IDX = D_USER_IDX +
-#     GAMESETTINGS_DIR DIR_SEP`` — FileUtil.cpp:843 modern, :840 fork. The
-#     caveats name that directory by its resolved path, not by its citation,
-#     because it is a path atlas really walked.
+#     GAMESETTINGS_DIR DIR_SEP`` — FileUtil.cpp:843 at 2609 and 53f53e0, :840
+#     fork. The caveats name that directory by its resolved path, not by its
+#     citation, because it is a path atlas really walked.
 #   * the reachability proof — the layers are installed at
-#     ConfigManager.cpp:254-255 (modern) / :189-190 (fork), reached from
-#     BootManager.cpp:56 / :65, which runs before ``Core::Init`` and therefore
-#     before the emulated hardware opens a memory card or the video backend
-#     opens the Load tree. Adding a layer fires the config-changed callback
-#     that re-runs ``InitCustomPaths`` (UICommon.cpp:102-118, :131-135 modern;
-#     :101-118, :130 fork), which is how one ``LoadPath`` line moves both the
-#     texture tree and the graphics-mod tree (FileUtil.cpp:967-972 / :946-950).
-#     This is why the caveats are stated at all rather than hedged: the layer
-#     is provably in place before every read they qualify.
-_DOLPHIN_MODERN_LINES = {
+#     ConfigManager.cpp:286-287 (2609) / :254-255 (53f53e0) / :189-190 (fork),
+#     reached from BootManager.cpp:56 (2609 and 53f53e0) / :65 (fork), which
+#     runs before ``Core::Init`` and therefore before the emulated hardware
+#     opens a memory card or the video backend opens the Load tree. Adding a
+#     layer fires the config-changed callback that re-runs ``InitCustomPaths``
+#     (UICommon.cpp:102-118, :131-135 at 2609 and 53f53e0; :101-118, :130
+#     fork), which is how one ``LoadPath`` line moves both the texture tree and
+#     the graphics-mod tree (FileUtil.cpp:967-972 at 2609, :969-974 at
+#     53f53e0, :946-950 fork). This is why
+#     the caveats are stated at all rather than hedged: the layer is provably in
+#     place before every read they qualify.
+_DOLPHIN_2609_LINES = {
     "loader": "GameConfigLoader.cpp:185-197",
     "unfiltered": (
         "GameConfigLoader.cpp:261-277, the IsSettingSaveable filter being Save's own at :294"
     ),
     "order": "Enums.h:39-47",
-    "sys_dir": "FileUtil.cpp:760-793",
+    "sys_dir": (
+        "a Sys directory beside the executable where one exists, else the one compiled in, "
+        "FileUtil.cpp:760-793"
+    ),
+}
+_DOLPHIN_REBASED_FORK_LINES = {
+    "loader": "GameConfigLoader.cpp:185-197",
+    "unfiltered": (
+        "GameConfigLoader.cpp:261-277, the IsSettingSaveable filter being Save's own at :294"
+    ),
+    "order": "Enums.h:39-47",
+    "sys_dir": "compiled in, FileUtil.cpp:760-793",
 }
 _DOLPHIN_FORK_LINES = {
     "loader": "GameConfigLoader.cpp:176-198",
@@ -7804,7 +8787,7 @@ _DOLPHIN_FORK_LINES = {
         "GameConfigLoader.cpp:253-272, the IsSettingSaveable filter being Save's own at :292"
     ),
     "order": "Enums.h:40-48",
-    "sys_dir": "FileUtil.cpp:758-791",
+    "sys_dir": "compiled in, FileUtil.cpp:758-791",
 }
 
 # The tokens this layer is established for. Kept beside the table rather than
@@ -7817,7 +8800,21 @@ _DOLPHIN_FAMILY = frozenset({"DOLPHIN", "PRIMEHACK"})
 
 # The Dolphin build the cards cite, the same string as their
 # ``citations.build``.
-_DOLPHIN_BUILD = "dolphin 2603a"
+_DOLPHIN_BUILD = "dolphin 2609"
+# The PrimeHack builds the cards cite, the same strings as their
+# ``citations.build``: the revision RetroDECK's component master-230724.27 is
+# built from, and the one the Flathub flatpak ships.
+_PRIMEHACK_BUILD = "shiiion/dolphin 81bfb96"
+_PRIMEHACK_FLATHUB_BUILD = "shiiion/dolphin 53f53e0"
+
+# The libretro Dolphin core RetroDECK deploys: libretro/dolphin at
+# fd1aca3af7db75504ed7512406d8a4cf4187110a, the revision the shipped
+# ``dolphin_libretro.so`` names in its ``library_version`` and carries as one
+# whole NUL-delimited constant (``tests/test_dolphin_core_build_tripwire.py``
+# holds the deployed core to it). Every line the core's answer cites is read
+# at this revision (:data:`_DOLPHIN_CORE_LINES`).
+_DOLPHIN_CORE_REVISION = "fd1aca3a"
+_DOLPHIN_CORE_BUILD = f"libretro/dolphin {_DOLPHIN_CORE_REVISION}"
 
 # Keyed the way every standalone registry is: the token, and the flatpak app id
 # where the build differs per installation (#246). ``None`` covers an
@@ -7826,21 +8823,21 @@ _DOLPHIN_BUILD = "dolphin 2603a"
 # block exists to prevent, which is why that row is keyed separately.
 _DOLPHIN_GAME_LAYERS: dict[tuple[str, str | None], _DolphinGameLayer] = {
     ("DOLPHIN", None): _DolphinGameLayer(
-        name="Dolphin", build=_DOLPHIN_BUILD, **_DOLPHIN_MODERN_LINES
+        name="Dolphin", build=_DOLPHIN_BUILD, **_DOLPHIN_2609_LINES
     ),
     ("DOLPHIN", "org.DolphinEmu.dolphin-emu"): _DolphinGameLayer(
-        name="Dolphin", build=_DOLPHIN_BUILD, **_DOLPHIN_MODERN_LINES
+        name="Dolphin", build=_DOLPHIN_BUILD, **_DOLPHIN_2609_LINES
     ),
     ("PRIMEHACK", None): _DolphinGameLayer(
-        name="PrimeHack", build="shiiion/dolphin 81bfb96", **_DOLPHIN_FORK_LINES
+        name="PrimeHack", build=_PRIMEHACK_BUILD, **_DOLPHIN_FORK_LINES
     ),
     ("PRIMEHACK", "io.github.shiiion.primehack"): _DolphinGameLayer(
-        name="PrimeHack", build="shiiion/dolphin 53f53e0", **_DOLPHIN_MODERN_LINES
+        name="PrimeHack", build=_PRIMEHACK_FLATHUB_BUILD, **_DOLPHIN_REBASED_FORK_LINES
     ),
 }
 
 # The user directory's per-game tree, below the emulator's own XDG data root —
-# the LocalGame layer's source (FileUtil.cpp:843 at dolphin 2603a).
+# the LocalGame layer's source (FileUtil.cpp:843 at dolphin 2609).
 _DOLPHIN_GAME_SETTINGS_DIR = "GameSettings"
 
 
@@ -7860,8 +8857,9 @@ def _dolphin_game_settings_caveats(
     listing fails ``per-game-layer-unread`` says the check did not happen — the
     PCSX2 vocabulary unchanged, because the situation is unchanged. The
     **build's** directory is not a listing atlas can make at all: its location
-    is compiled into the binary, so ``per-game-build-layer-unread`` states it
-    and no count of it will ever appear.
+    is one the build decides and writes nowhere on a running machine, so
+    ``per-game-build-layer-unread`` states it and no count of it will ever
+    appear.
 
     That second caveat is unconditional, and that is the point. Under the PCSX2
     shape, silence means "this answer holds for every game" — and for a
@@ -7900,15 +8898,14 @@ def _dolphin_game_settings_caveats(
         )
     spelled = ", ".join(keys)
     plural = "keys" if len(keys) > 1 else "key"
-    are = "are" if len(keys) > 1 else "is"
     directory = os.path.join(
         homes.emulator_root(XDG_DATA, token), _DOLPHIN_GAME_SETTINGS_DIR
     )
     built_in = Caveat(
         CAVEAT_PER_GAME_BUILD_LAYER_UNREAD,
         f"{layer.name} loads a second per-game layer from its own build — the GameSettings "
-        f"directory below the Sys tree, whose location is compiled into the binary "
-        f"({layer.sys_dir} at {layer.build}) and written nowhere on a running machine, so "
+        f"directory below the Sys tree, whose location the build decides "
+        f"({layer.sys_dir} at {layer.build}) and writes nowhere on a running machine, so "
         f"this answer never lists it and states no count for it. Nothing filters what such a "
         f"file may set ({layer.unfiltered}), so the {plural} {spelled} — {governs} — can be "
         f"answered differently there for a game this answer cannot name; the user's own "
@@ -7917,10 +8914,34 @@ def _dolphin_game_settings_caveats(
     )
     # What the USER's directory has to say comes first, where it says anything:
     # it is the layer that outranks the build's, so a reader meets the stronger
-    # statement first. The build's rides behind it unconditionally. One
-    # accumulator and one return, because the result is a homogeneous SEQUENCE
-    # of caveats and not a record whose positions mean things — the arity is the
-    # count of statements this machine earned, never a shape a caller unpacks.
+    # statement first. The build's rides behind it unconditionally.
+    return [
+        *_game_settings_listing_caveats(
+            machine, directory, token=token, layer=layer, keys=keys, governs=governs
+        ),
+        built_in,
+    ]
+
+
+def _game_settings_listing_caveats(
+    machine: Machine,
+    directory: str,
+    *,
+    token: str,
+    layer: _DolphinGameLayer,
+    keys: tuple[str, ...],
+    governs: str,
+) -> list[Caveat]:
+    """What one listable per-game directory says: files counted, a failed listing, or nothing.
+
+    One accumulator and one return, because the result is a homogeneous
+    SEQUENCE of caveats and not a record whose positions mean things — the
+    arity is the count of statements this machine earned, never a shape a
+    caller unpacks.
+    """
+    spelled = ", ".join(keys)
+    plural = "keys" if len(keys) > 1 else "key"
+    are = "are" if len(keys) > 1 else "is"
     caveats: list[Caveat] = []
     listing = machine.glob(os.path.join(directory, _ANY_INI_GLOB))
     if listing.status != GLOB_COMPLETE:
@@ -7953,13 +8974,12 @@ def _dolphin_game_settings_caveats(
                 },
             )
         )
-    caveats.append(built_in)
     return caveats
 
 
 # The section-qualified keys each Dolphin-family answer depends on. The slot
 # path keys — the memory cards', the GCI folders' and the GBA cartridges'
-# (MainSettings.cpp:92-93 at dolphin 2603a) — map through the legacy section
+# (MainSettings.cpp:92-93 at dolphin 2609) — map through the legacy section
 # table ([Core] -> {Main, "Core"});
 # the General ones only through the free-form <System>.<Section> parse, whose
 # name for System::Main is "Dolphin" — [Main.General] resolves to nothing.
@@ -7974,7 +8994,7 @@ _DOLPHIN_GC_LAYER_KEYS = (
 _DOLPHIN_WII_LAYER_KEYS = ("[Dolphin.General] NANDRootPath",)
 # One key moves both the texture tree and the graphics-mod tree: it re-points
 # D_LOAD_IDX, and the rebuild recomputes D_HIRESTEXTURES_IDX and
-# D_GRAPHICSMOD_IDX below it (FileUtil.cpp:967-972 at dolphin 2603a).
+# D_GRAPHICSMOD_IDX below it (FileUtil.cpp:967-972 at dolphin 2609).
 _DOLPHIN_LOAD_LAYER_KEYS = ("[Dolphin.General] LoadPath",)
 
 _DOLPHIN_REGIONS = ("USA", "EUR", "JAP")
@@ -7991,6 +9011,78 @@ _DOLPHIN_DEFAULT_DEVICE_NAMES = {
 }
 
 
+@dataclass(frozen=True, slots=True)
+class _DolphinTree:
+    """One Dolphin build's user tree, and how that build spells what it reads there.
+
+    The readings below are one emulator's code and serve every build that runs
+    it — the standalone Dolphin, its PrimeHack fork, and the libretro core —
+    but three things differ per build and are not the readings' to know: where
+    the user tree is (the XDG data tree of the standalone, the frontend's save
+    directory for the core), which source lines say what (``cite``), and the
+    small spellings a build changed — which region codes a configured card
+    path or folder may end in and which one a configured folder is rewritten
+    to (``*_spellings``, ``folder_regions``), and whether its ``strtoll``
+    reads a ``0b`` prefix (``binary_prefix``). ``label`` and ``provenance``
+    are what the answer says it was declared by; ``root_kind`` is the root
+    the tree hangs off. ``readable`` is false where the tree's own path still
+    carries a hole or lies where this host cannot read (the core's, below a
+    save directory the launch completes): then nothing below it is looked at —
+    no link walk, no title listing — the way the standard answer gates its
+    observations on reachability.
+    """
+
+    token: str
+    label: str
+    provenance: str
+    cite: _Cite
+    gc_root: str
+    nand_root: str
+    root_kind: RootKind = ROOT_EMULATOR_DIRECTORY
+    card_spellings: tuple[str, ...] = _DOLPHIN_REGION_SPELLINGS
+    folder_spellings: tuple[str, ...] = _DOLPHIN_REGION_SPELLINGS
+    folder_regions: tuple[str, ...] = _DOLPHIN_REGIONS
+    binary_prefix: bool = True
+    readable: bool = True
+
+
+# The region codes a build cuts from the end of a configured raw card's name
+# before it puts the running disc's there, by the card's ``build`` citation:
+# GetMemcardPath tries ".USA", ".JAP", ".EUR" and, in Dolphin 2609 and the
+# Flathub PrimeHack, ".DEV" (MainSettings.cpp:805-808 at f84df020, :807-810 at
+# shiiion/dolphin 53f53e0); the PrimeHack revision RetroDECK builds has no
+# ".DEV" (:664-666 at 81bfb96), and neither does the core
+# (_DOLPHIN_CORE_CARD_SPELLINGS). No build cuts ".JPN" from a card's name.
+_DOLPHIN_CARD_SPELLINGS: Mapping[str, tuple[str, ...]] = MappingProxyType(
+    {
+        _DOLPHIN_BUILD: ("USA", "JAP", "EUR", "DEV"),
+        _PRIMEHACK_FLATHUB_BUILD: ("USA", "JAP", "EUR", "DEV"),
+        _PRIMEHACK_BUILD: ("USA", "JAP", "EUR"),
+    }
+)
+
+
+def _standalone_dolphin_tree(card: StandaloneSaveCard, homes: _XdgHomes) -> _DolphinTree:
+    """The tree a standalone Dolphin-family launch reads: the emulator's own XDG data tree."""
+    user = homes.emulator_root(XDG_DATA, card.token)
+    cite = _cites(card, homes)
+    spellings = _DOLPHIN_CARD_SPELLINGS.get(cite("build"))
+    if spellings is None:
+        raise ValueError(
+            f"{cite('build')!r} is a build the card-name table states nothing for — which region codes "
+            "it cuts from a configured card's name is unread, and the cards and the code shipped out of step"
+        )
+    return _DolphinTree(
+        token=card.token,
+        label=f"standalone save card '{card.token}'",
+        provenance=card.provenance,
+        cite=cite,
+        gc_root=os.path.join(user, "GC"),
+        nand_root=os.path.join(user, "Wii"),
+        card_spellings=spellings,
+    )
+
+
 def _parse_sectioned_ini(text: str) -> dict[tuple[str, str], str]:
     """``key = value`` under ``[section]`` headers — Dolphin.ini, keys as written, values as ``ParseLine`` stores them.
 
@@ -7998,7 +9090,7 @@ def _parse_sectioned_ini(text: str) -> dict[tuple[str, str], str]:
     the lookup's job, and it is ASCII case-insensitive with the last
     occurrence winning, because that is how the emulator reads this file
     (#295): sections are found by ``CaseInsensitiveEquals`` and case-variant
-    headers merge (IniFile.cpp:130-146, :289 at dolphin 2603a), keys live in
+    headers merge (IniFile.cpp:130-146, :289 at dolphin 2609), keys live in
     a ``CaseInsensitiveLess`` map where a duplicate's last value wins
     (IniFile.h:64; ``insert_or_assign``, IniFile.cpp:47-49 from the parse at
     :308), and the config layer the values land in keys them by
@@ -8014,11 +9106,11 @@ def _parse_sectioned_ini(text: str) -> dict[tuple[str, str], str]:
     differ only for a value beginning or ending in another whitespace
     character), then one pair of surrounding double quotes — both ends or
     neither, and nothing inside them (``StripQuotes(StripWhitespace(...))``,
-    IniFile.cpp:34 with StringUtil.cpp:219-225 at dolphin 2603a and at
+    IniFile.cpp:34 with StringUtil.cpp:247-253 at dolphin 2609, :219-225 at
     shiiion/dolphin@53f53e0, IniFile.cpp:34 with StringUtil.cpp:228-234 at
     @81bfb96). Every ini file a value can come from is read through that
     parse — ``Dolphin.ini`` by BaseConfigLoader.cpp:156-173 and both per-game
-    layers' files by GameConfigLoader.cpp:187-196 at 2603a and @53f53e0
+    layers' files by GameConfigLoader.cpp:187-196 at 2609 and @53f53e0
     (:105-123 and :178-187 at @81bfb96) — so
     ``MemcardAPath = "/mnt/cards/a.raw"`` names the path without its quotes.
     """
@@ -8058,45 +9150,51 @@ _C_INT_MIN = -(2**31)
 _C_INT_MAX = 2**31 - 1
 
 
-def _dolphin_literal_base(text: str) -> tuple[str, int]:
+def _dolphin_literal_base(text: str, *, binary_prefix: bool = True) -> tuple[str, int]:
     """Base 0's reading of an unsigned literal: its digits, and their base.
 
     ``0x``/``0X`` before a hex digit is hexadecimal, ``0b``/``0B`` before a
-    binary digit is binary, a leading ``0`` is octal (and is itself a digit,
-    so ``0`` alone reads as zero), everything else decimal. The binary prefix
-    is C23's, read here because the deployed builds call the C23 strtoll:
-    every Dolphin-family binary this answer describes — RetroDECK's
-    ``dolphin/bin/dolphin-emu`` and ``primehack/bin/primehack``, the Flathub
-    ``org.DolphinEmu.dolphin-emu`` and ``io.github.shiiion.primehack``
-    ``bin/dolphin-emu`` — imports ``__isoc23_strtoll@GLIBC_2.38`` and no
-    plain ``strtoll``. The source alone does not say it;
-    ``tests/test_dolphin_strtoll_tripwire.py`` holds the deployed binaries to
-    it and says why the import is a fact of the build.
+    binary digit is binary where *binary_prefix* holds, a leading ``0`` is
+    octal (and is itself a digit, so ``0`` alone reads as zero), everything
+    else decimal. The binary prefix is C23's, read by the standalone builds
+    because they call the C23 strtoll: every Dolphin-family binary the
+    standalone answers describe — RetroDECK's ``dolphin/bin/dolphin-emu`` and
+    ``primehack/bin/primehack``, the Flathub ``org.DolphinEmu.dolphin-emu``
+    and ``io.github.shiiion.primehack`` ``bin/dolphin-emu`` — imports
+    ``__isoc23_strtoll@GLIBC_2.38`` and no plain ``strtoll``. The libretro
+    core RetroDECK deploys imports the plain ``strtoll`` instead, which stops
+    at the ``b``, so its tree passes *binary_prefix* false and ``0b1001`` is
+    a value that does not parse. The source alone says neither;
+    ``tests/test_dolphin_strtoll_tripwire.py`` and
+    ``tests/test_dolphin_core_build_tripwire.py`` hold the deployed binaries
+    to it and say why the import is a fact of the build.
     """
     if not text.startswith("0"):
         return text, 10
     prefix, first = text[1:2], text[2:3]
     if prefix in ("x", "X") and first and first in _C_HEX_DIGITS:
         return text[2:], 16
-    if prefix in ("b", "B") and first in ("0", "1"):
+    if binary_prefix and prefix in ("b", "B") and first in ("0", "1"):
         return text[2:], 2
     return text, 8
 
 
-def _dolphin_try_parse_int(raw: str) -> int | None:
+def _dolphin_try_parse_int(raw: str, *, binary_prefix: bool = True) -> int | None:
     """What Dolphin's ``TryParse`` makes of a slot value — ``None`` where it fails.
 
     ``GetUncached`` parses the stored string and takes the setting's default
-    where the parse fails (Config.h:82-88 at dolphin 2603a); an enum setting
+    where the parse fails (Config.h:90-96 at dolphin 2609); an enum setting
     parses its underlying ``int`` (Layer.h:36-43), through ``strtoll`` in base
-    0 (StringUtil.h:63-100): leading whitespace is skipped and a sign read, the
+    0 (StringUtil.h:65-102): leading whitespace is skipped and a sign read, the
     whole string must be consumed, and the value must fit the ``int`` — an
     out-of-range value fails like a word does, so the default governs. An
     empty value is the one spelling that parses with no digit at all:
     ``strtoll`` leaves its end at the start of the string, which is its end,
-    so ``SlotA =`` reads as 0. The same lines are the fork's at
-    shiiion/dolphin@53f53e0 and sit at Config.h:83-89, Layer.h:30-37 and
-    StringUtil.h:75-113 at @81bfb96.
+    so ``SlotA =`` reads as 0. The same code is the fork's, at Config.h:82-88,
+    Layer.h:36-43 and StringUtil.h:63-100 at shiiion/dolphin@53f53e0 and at
+    Config.h:83-89, Layer.h:30-37 and StringUtil.h:75-113 at @81bfb96, and
+    the libretro core's at Config.h:83-90, Layer.h:26-43 and StringUtil.h:62-99
+    at libretro/dolphin@fd1aca3a.
     """
     rest = raw.lstrip(_C_WHITESPACE)
     negative = rest.startswith("-")
@@ -8104,7 +9202,7 @@ def _dolphin_try_parse_int(raw: str) -> int | None:
         rest = rest[1:]
     if not rest:
         return 0 if not raw else None
-    digits, base = _dolphin_literal_base(rest)
+    digits, base = _dolphin_literal_base(rest, binary_prefix=binary_prefix)
     allowed = _C_DIGITS[:base] + _C_DIGITS[10:base].upper()
     if not all(char in allowed for char in digits):
         return None
@@ -8145,17 +9243,21 @@ class _DolphinSlot:
     device: int | None = None
 
 
-def _dolphin_region_split(value: str, *, separator: str) -> tuple[str, str]:
+def _dolphin_region_split(
+    value: str, *, separator: str, spellings: tuple[str, ...]
+) -> tuple[str, str]:
     """*value* with a trailing region code stripped — ``(base, suffix-after-region)``.
 
     The emulator's own move, made explicit: a configured card path is a
     template whose region segment the running disc replaces (GetMemcardPath
-    MainSettings.cpp:777-819, GetGCIFolderPath :844-873, at dolphin 2603a —
+    MainSettings.cpp:793-835, GetGCIFolderPath :860-889, at dolphin 2609 —
     the fork's own lines live on the card, per the note above
     ``_DOLPHIN_CITATION_SLOTS``). A value that spells no region keeps its
-    tail and the region is inserted before it.
+    tail and the region is inserted before it. *spellings* are the region
+    codes the build strips (:attr:`_DolphinTree.card_spellings`,
+    :attr:`_DolphinTree.folder_spellings`).
     """
-    for region in _DOLPHIN_REGION_SPELLINGS:
+    for region in spellings:
         marker = separator + region
         if value.endswith(marker):
             return value[: -len(marker)], ""
@@ -8166,19 +9268,19 @@ def _dolphin_raw_slot(
     letter: str,
     configured: str | None,
     sandbox: _Sandbox,
-    gc_root: str,
-    cite: "_Cite",
+    tree: _DolphinTree,
     *,
     spelled: str | None = None,
 ) -> _DolphinSlot:
     """A raw memory card in one slot: one file per region, named.
 
     An empty path defaults to ``<GC user>/MemoryCard<slot>.<region>.raw``
-    (MainSettings.cpp:767-774 at dolphin 2603a); a standard-size card
+    (MainSettings.cpp:783-790 at dolphin 2609); a standard-size card
     carries no block suffix (EXI.cpp:123-126 sizes the card at 2043 blocks
     unless MemoryCardSize overrides it, and the suffix only exists below
-    that, MainSettings.cpp:763-765).
+    that, MainSettings.cpp:779-781).
     """
+    cite = tree.cite
     if configured:
         resolved = sandbox.host(f"Memcard{letter}Path", configured)
         if resolved.path is None:
@@ -8199,10 +9301,10 @@ def _dolphin_raw_slot(
             )
         directory, filename = os.path.split(resolved.path)
         stem, ext = os.path.splitext(filename)
-        base, _ = _dolphin_region_split(stem, separator=".")
+        base, _ = _dolphin_region_split(stem, separator=".", spellings=tree.card_spellings)
         names = tuple(f"{base}.{region}{ext}" for region in _DOLPHIN_REGIONS)
     else:
-        directory = gc_root
+        directory = tree.gc_root
         names = tuple(f"MemoryCard{letter}.{region}.raw" for region in _DOLPHIN_REGIONS)
     return _DolphinSlot(
         mode="card",
@@ -8213,6 +9315,7 @@ def _dolphin_raw_slot(
                 granularity=GRANULARITY_SHARED_FILE,
                 role=ROLE_MEMORY_CARD,
                 size_fixed=True,
+                slots=(letter,),
             )
             for name in names
         ),
@@ -8226,19 +9329,22 @@ def _dolphin_folder_slot(
     letter: str,
     configured: str | None,
     sandbox: _Sandbox,
-    gc_root: str,
-    cite: "_Cite",
+    tree: _DolphinTree,
     *,
     spelled: str | None = None,
 ) -> _DolphinSlot:
     """A GCI folder in one slot: one directory per region, files unnamed.
 
     An empty path defaults to ``<GC user>/<region>/Card <slot>``
-    (MainSettings.cpp:835-841 at dolphin 2603a). The ``.gci`` names inside
-    come from the save's own directory entry — makercode, gamecode and the
-    save's internal filename (GCMemcardDirectory.cpp:56-60) — none of which
-    any read of the content path recovers, so the groups stay unnamed.
+    (MainSettings.cpp:851-857 at dolphin 2609). A ``.gci`` Dolphin writes is
+    named from the save's own directory entry — makercode, gamecode and the
+    save's internal filename (GCMemcardDirectory.cpp:53-61) — and one it finds
+    keeps whatever name it has, none of which any read of the content path
+    recovers, so the groups stay unnamed. Which of the files are one game's
+    is decided by their header, and the answer states that rule beside the
+    groups (:func:`_dolphin_folder_caveats`).
     """
+    cite, gc_root = tree.cite, tree.gc_root
     if configured:
         resolved = sandbox.host(f"GCIFolder{letter}Path", configured)
         if resolved.path is None:
@@ -8257,8 +9363,10 @@ def _dolphin_folder_slot(
                     _dolphin_reading(f"GCIFolder{letter}Path", configured, None, cite, spelled=spelled),
                 ),
             )
-        base, _ = _dolphin_region_split(resolved.path.rstrip("/"), separator="/")
-        dirs = tuple(os.path.join(base, region) for region in _DOLPHIN_REGIONS)
+        base, _ = _dolphin_region_split(
+            resolved.path.rstrip("/"), separator="/", spellings=tree.folder_spellings
+        )
+        dirs = tuple(os.path.join(base, region) for region in tree.folder_regions)
         template = os.path.join(base, TEMPLATE_REGION)
     else:
         dirs = tuple(os.path.join(gc_root, region, f"Card {letter}") for region in _DOLPHIN_REGIONS)
@@ -8272,6 +9380,7 @@ def _dolphin_folder_slot(
                 granularity=GRANULARITY_PER_GAME_FILES,
                 role=ROLE_MEMORY_CARD,
                 size_fixed=False,
+                slots=(letter,),
             )
             for d in dirs
         ),
@@ -8284,7 +9393,7 @@ def _dolphin_folder_slot(
 
 # Whether a build writes the cartridge save back when no cartridge is
 # configured. Dolphin writes it only for a non-empty stem (~CEXIAgp,
-# EXI_DeviceAGP.cpp:43-44 at dolphin 2603a, and at shiiion/dolphin 53f53e0,
+# EXI_DeviceAGP.cpp:43-44 at dolphin 2609, and at shiiion/dolphin 53f53e0,
 # whose file is Dolphin's byte for byte); the PrimeHack revision RetroDECK
 # builds writes it unconditionally (:44 at shiiion/dolphin 81bfb96), so there
 # an unset key writes ``.sav`` into the launching process's working directory,
@@ -8293,8 +9402,10 @@ def _dolphin_folder_slot(
 # table does: a default would state one build's behaviour for another's answer.
 _DOLPHIN_AGP_WRITES_UNSET_CARTRIDGE = {
     _DOLPHIN_BUILD: False,
-    "shiiion/dolphin 53f53e0": False,
-    "shiiion/dolphin 81bfb96": True,
+    _PRIMEHACK_FLATHUB_BUILD: False,
+    _PRIMEHACK_BUILD: True,
+    # The core writes it only for a non-empty stem too (EXI_DeviceAGP.cpp:44-45).
+    _DOLPHIN_CORE_BUILD: False,
 }
 
 
@@ -8461,6 +9572,8 @@ def _dolphin_agp_slot(
                 files=(name,),
                 granularity=GRANULARITY_SHARED_FILE,
                 role=ROLE_BATTERY,
+                size_fixed=True,
+                slots=(letter,),
             ),
         ),
         readings=readings,
@@ -8502,8 +9615,7 @@ def _dolphin_carded_slot(
     device: int | None,
     values: Mapping[tuple[str, str], str],
     sandbox: _Sandbox,
-    gc_root: str,
-    cite: "_Cite",
+    tree: _DolphinTree,
 ) -> _DolphinSlot | None:
     """What slot *letter* carries with *device* in it — ``None`` where that device keeps no card.
 
@@ -8518,8 +9630,7 @@ def _dolphin_carded_slot(
             letter,
             folder_value,
             sandbox,
-            gc_root,
-            cite,
+            tree,
             spelled=folder_spelled,
         )
     if device == _DOLPHIN_DEVICE_RAW:
@@ -8528,8 +9639,7 @@ def _dolphin_carded_slot(
             letter,
             card_value,
             sandbox,
-            gc_root,
-            cite,
+            tree,
             spelled=card_spelled,
         )
     return None
@@ -8540,10 +9650,8 @@ def _dolphin_slot(
     values: Mapping[tuple[str, str], str],
     machine: Machine,
     sandbox: _Sandbox,
-    gc_root: str,
-    cite: "_Cite",
+    tree: _DolphinTree,
     *,
-    token: str,
     cwd: str | None = None,
 ) -> _DolphinSlot:
     """One slot read the way the emulator reads it: device id first, then the path.
@@ -8560,13 +9668,18 @@ def _dolphin_slot(
     slot's compiled default, as it is in the emulator — so only a value that
     parses to an id atlas does not model leaves the slot uninterpreted.
     """
+    cite, token = tree.cite, tree.token
     raw_value, slot_spelled = _simpleini_value(values, "Core", f"Slot{letter}")
-    parsed = _dolphin_try_parse_int(raw_value) if raw_value is not None else None
+    parsed = (
+        _dolphin_try_parse_int(raw_value, binary_prefix=tree.binary_prefix)
+        if raw_value is not None
+        else None
+    )
     device = parsed if parsed is not None else _DOLPHIN_SLOT_DEFAULTS[letter]
     slot_reading = _dolphin_slot_reading(letter, raw_value, parsed, cite, spelled=slot_spelled)
     if device == _DOLPHIN_DEVICE_NONE:
         return _DolphinSlot(mode="none", readings=(slot_reading,))
-    slot = _dolphin_carded_slot(letter, device, values, sandbox, gc_root, cite)
+    slot = _dolphin_carded_slot(letter, device, values, sandbox, tree)
     if slot is None and device == _DOLPHIN_DEVICE_AGP:
         slot = _dolphin_agp_slot(letter, values, machine, sandbox, cite, token=token, cwd=cwd)
     if slot is not None:
@@ -8701,8 +9814,7 @@ def _dolphin_gc_answer(
     *,
     machine: Machine,
     ini_path: str | None,
-    card: StandaloneSaveCard,
-    cite: _Cite,
+    tree: _DolphinTree,
     alternatives: tuple[ModeAlternative, ...],
     extra_caveats: tuple[Caveat, ...],
 ) -> SavefilePlacement:
@@ -8713,39 +9825,29 @@ def _dolphin_gc_answer(
     so the configuration this answer was read from — which the caller holds and
     this assembly does not.
     """
-    groups = tuple(g for slot in slots for g in slot.groups)
+    cite = tree.cite
+    # Both slots can name one file — a raw card and a cartridge save on one
+    # path — and the answer states it once.
+    groups, merge_caveats = _one_entry_per_file([g for slot in slots for g in slot.groups])
     readings = tuple(
         _reading_with_file(r, ini_path) for slot in slots for r in slot.readings
     )
-    caveats = [*extra_caveats, *(c for slot in slots for c in slot.caveats)]
+    caveats = [*extra_caveats, *(c for slot in slots for c in slot.caveats), *merge_caveats]
     mode = "+".join(slot.mode for slot in slots)
     template = next((slot.template_dir for slot in slots if slot.template_dir), None)
     if groups:
         value = groups[0].granularity
         directory = template or groups[0].dir
-        needs = (HOLE_REGION,) if template else ()
+        folders = [g for g in groups if g.files is None]
+        # A GCI folder's files are one game's by the game code in their header,
+        # so the answer holding one holds that code as a hole beside the region.
+        needs = (*((HOLE_REGION,) if template else ()), *((HOLE_SAVE_ID,) if folders else ()))
         named_first = groups[0].files is not None
         files = tuple(
             name for g in groups if g.dir == groups[0].dir and g.files for name in g.files
         ) if named_first else ()
         state = FILE_SET_DECLARED
-        if any(g.files is None for g in groups):
-            caveats.extend(
-                Caveat(
-                    CAVEAT_FILE_NAMES_UNESTABLISHED,
-                    "the .gci files here are named from the save's own directory entry — "
-                    "makercode, gamecode and the save's internal filename — which follow from "
-                    "nothing atlas reads; back the directory up whole",
-                    {
-                        "token": card.token,
-                        "dir": g.dir,
-                        "role": g.role,
-                        "citation": f"{cite('gci_names')} at {cite('build')}",
-                    },
-                )
-                for g in groups
-                if g.files is None
-            )
+        caveats.extend(_dolphin_folder_caveats(folders, token=tree.token, cite=cite))
     else:
         # No slot carries a group: either no slot holds a card or a save, and
         # no save data lands anywhere until the configuration changes, or a
@@ -8764,26 +9866,28 @@ def _dolphin_gc_answer(
                 "sits in either one, and a GBA cartridge adapter keeps one only in a .sav that "
                 "has a size — so a GameCube game finds nowhere to save and nothing is kept; the "
                 "granularity block names the switches that would change that",
-                {"token": card.token, "mode": mode},
+                {"token": tree.token, "mode": mode},
             )
         )
     physical, link_caveats = (
-        _link_view(machine, directory) if TEMPLATE_REGION not in directory else (None, ())
+        _link_view(machine, directory)
+        if TEMPLATE_REGION not in directory and tree.readable
+        else (None, ())
     )
     caveats.extend(link_caveats)
     return SavefilePlacement(
         dir=directory,
-        root_kind=ROOT_EMULATOR_DIRECTORY,
+        root_kind=tree.root_kind,
         needs=needs,
         fallback_dir=None,
         file_set=FileSet(
             state,
             files,
-            f"declared by standalone save card '{card.token}'",
+            f"declared by {tree.label}",
             complete=False,
             groups=groups,
         ),
-        sources=_card_sources(card, groups, f"{cite('card_size')} at {cite('build')}"),
+        sources=_labelled_sources(tree.label, tree.provenance, _dolphin_size_evidence(slots, cite)),
         caveats=tuple(caveats),
         physical_dir=physical,
         granularity=Granularity(
@@ -8792,11 +9896,97 @@ def _dolphin_gc_answer(
             readings=readings,
             alternatives=alternatives,
             provenance=(
-                f"standalone save card '{card.token}': mode {mode!r} from Dolphin.ini's slot "
+                f"{tree.label}: mode {mode!r} from Dolphin.ini's slot "
                 f"devices ({cite('slot_devices')} at {cite('build')})"
             ),
         ),
     )
+
+
+def _dolphin_folder_caveats(
+    folders: Sequence[FileGroup], *, token: str, cite: _Cite
+) -> list[Caveat]:
+    """What a GCI folder's unnamed groups say about their files: no names, and a member rule.
+
+    Every ``file-names-unestablished`` first, then every
+    ``file-membership-by-header``, each in the groups' order. The names follow
+    from nothing atlas reads — Dolphin names a ``.gci`` it writes from the
+    save's directory entry and keeps the name of one it finds — while which
+    files are the running game's follows from four bytes of their header: the
+    folder's ``*.gci`` are listed, not recursively and with the extension in
+    any case, and a game is given those whose game code equals the first four
+    characters of its disc's game id. Dolphin compares the game code alone,
+    not the maker code beside it, and outside netplay it loads the other
+    games' files from the folder too, so the hole covers the disc's own code
+    and no other (#615 D2).
+    """
+    names = [
+        Caveat(
+            CAVEAT_FILE_NAMES_UNESTABLISHED,
+            "Dolphin names a .gci it writes here from the save's own directory entry — "
+            "makercode, gamecode and the save's internal filename — and keeps the name of one "
+            "it finds; neither follows from anything atlas reads, so no name is stated, and "
+            "file-membership-by-header states which files are one game's",
+            {
+                "token": token,
+                "dir": g.dir,
+                "role": g.role,
+                "citation": f"{cite('gci_names')} at {cite('build')}",
+            },
+        )
+        for g in folders
+    ]
+    members = [
+        Caveat(
+            CAVEAT_FILE_MEMBERSHIP_BY_HEADER,
+            "Dolphin gives a running game the .gci files here whose header begins with its "
+            "disc's game code, whatever their names: list *.gci (not recursively, the extension "
+            "in any case) and keep the files whose first four bytes equal the save_id. The hole "
+            "covers the files carrying the disc's own game code only. Two limits ride in limits: "
+            "Dolphin compares the game code alone, not the maker code, and outside netplay it "
+            "loads the other games' files from this folder as well, so the folder is not one "
+            "game's alone",
+            {
+                "token": token,
+                "dir": g.dir,
+                "pattern": "*.gci",
+                "offset": "0",
+                "length": "4",
+                "save_id": (
+                    "the disc's game code: the first four characters of its game id, as the "
+                    "disc header states it"
+                ),
+                "save_id_spelling": SAVE_ID_SPELLING_GAME_CODE,
+                "limits": (
+                    MEMBERSHIP_LIMIT_OTHER_GAMES_LOADED,
+                    MEMBERSHIP_LIMIT_MAKER_CODE_NOT_COMPARED,
+                ),
+                "citation": f"{cite('gci_members')} at {cite('build')}",
+            },
+        )
+        for g in folders
+    ]
+    return [*names, *members]
+
+
+def _dolphin_size_evidence(
+    slots: tuple[_DolphinSlot, _DolphinSlot], cite: _Cite
+) -> tuple[tuple[Sequence[FileGroup], str], ...]:
+    """Each slot's groups with why their file keeps its size, for :func:`_card_sources`.
+
+    A raw card is written back at the size it was created at (``card_size``);
+    a GBA cartridge adapter's ``.sav`` is as large as the file was when the
+    game started and exactly that many bytes are written back (``agp_save``).
+    A folder card's files keep no size, so it brings no sentence.
+    """
+    sentences = {
+        "card": _card_image_size(f"{cite('card_size')} at {cite('build')}"),
+        "agp": (
+            "a GBA cartridge's .sav keeps the size it had when the game started — "
+            f"{cite('agp_save')} at {cite('build')}"
+        ),
+    }
+    return tuple((slot.groups, sentences[slot.mode]) for slot in slots if slot.mode in sentences)
 
 
 def _reading_with_file(reading: OptionReading, options_file: str | None) -> OptionReading:
@@ -8821,8 +10011,7 @@ def _dolphin_alternatives(
     slots: tuple[_DolphinSlot, _DolphinSlot],
     values: Mapping[tuple[str, str], str],
     sandbox: _Sandbox,
-    gc_root: str,
-    cite: "_Cite",
+    tree: _DolphinTree,
 ) -> tuple[ModeAlternative, ...]:
     """The other card scheme for slot A — every other mode is a caveat, not a mode.
 
@@ -8856,7 +10045,7 @@ def _dolphin_alternatives(
     flip = _DOLPHIN_SLOT_A_FLIPS.get(a.mode)
     if flip is not None:
         other, device = flip
-        flipped = _dolphin_carded_slot("A", device, values, sandbox, gc_root, cite)
+        flipped = _dolphin_carded_slot("A", device, values, sandbox, tree)
         assert flipped is not None  # every device a flip writes keeps a card
         reached = (flipped, b)
         groups = tuple(g for slot in reached for g in slot.groups)
@@ -8940,15 +10129,47 @@ def _per_title_placement(
     the unit is ``per-game-directory``. *extra_groups* are directories stated
     beside it (Azahar's extdata).
     """
+    return _labelled_per_title_placement(
+        f"standalone save card '{card.token}'",
+        card.provenance,
+        directory=directory,
+        physical=physical,
+        caveats=caveats,
+        mode=mode,
+        readings=readings,
+        provenance=provenance,
+        extra_groups=extra_groups,
+    )
+
+
+def _labelled_per_title_placement(
+    label: str,
+    source: str,
+    *,
+    directory: str,
+    physical: str | None,
+    caveats: Sequence[Caveat],
+    mode: str,
+    readings: tuple[OptionReading, ...],
+    provenance: str,
+    extra_groups: tuple[FileGroup, ...] = (),
+    root_kind: RootKind = ROOT_EMULATOR_DIRECTORY,
+) -> SavefilePlacement:
+    """:func:`_per_title_placement` declared by *label*, with *source* as its evidence.
+
+    The Wii answer is the libretro Dolphin core's too, which is declared by
+    its rule card and hangs off the frontend's save directory rather than an
+    emulator directory of its own.
+    """
     return SavefilePlacement(
         dir=directory,
-        root_kind=ROOT_EMULATOR_DIRECTORY,
+        root_kind=root_kind,
         needs=(HOLE_SAVE_ID,),
         fallback_dir=None,
         file_set=FileSet(
             FILE_SET_DECLARED,
             (),
-            f"declared by standalone save card '{card.token}'",
+            f"declared by {label}",
             complete=False,
             groups=(
                 FileGroup(
@@ -8961,7 +10182,7 @@ def _per_title_placement(
                 *extra_groups,
             ),
         ),
-        sources=(f"standalone save card '{card.token}': {card.provenance}",),
+        sources=(f"{label}: {source}",),
         caveats=tuple(caveats),
         physical_dir=physical,
         granularity=Granularity(
@@ -8979,18 +10200,17 @@ def _dolphin_wii_answer(
     *,
     machine: Machine,
     sandbox: _Sandbox,
-    homes: _XdgHomes,
+    tree: _DolphinTree,
     ini_path: str | None,
-    card: StandaloneSaveCard,
     extra_caveats: tuple[Caveat, ...],
 ) -> SavefilePlacement:
     """The Wii answer: one title's save directory in the NAND, keyed by its title id.
 
     ``NANDRootPath`` governs where the NAND lives (the default is the ``Wii``
-    tree below the user directory, CommonPaths.h:49 at 2603a); a title's save
+    tree below the user directory, CommonPaths.h:49 at 2609); a title's save
     inside it is ``title/<hi:08x>/<lo:08x>/data`` (NandPaths.cpp:63-71 at
-    2603a), the title id the one the disc's game partition ticket states
-    (VolumeWii.cpp:269-275). No read of the content path recovers it, so it
+    2609), the title id the one the disc's game partition ticket states
+    (VolumeWii.cpp:270-276). No read of the content path recovers it, so it
     stays the ``save_id`` hole, high word included — the high word is the
     title's category and not one fixed value. Beside the hole the answer lists
     the titles the NAND already holds, spelled the way the hole is filled
@@ -8998,7 +10218,7 @@ def _dolphin_wii_answer(
     matches it — ASCII case-insensitively (the chain is on
     :func:`_parse_sectioned_ini`, #295).
     """
-    cite = _cites(card, homes)
+    cite = tree.cite
     configured, spelled = _simpleini_value(values, "General", "NANDRootPath")
     caveats = [*extra_caveats]
     if configured:
@@ -9014,9 +10234,9 @@ def _dolphin_wii_answer(
                     {"key": "NANDRootPath", "path": configured},
                 )
             )
-            nand_root = os.path.join(homes.emulator_root(XDG_DATA, card.token), "Wii")
+            nand_root = tree.nand_root
     else:
-        nand_root = os.path.join(homes.emulator_root(XDG_DATA, card.token), "Wii")
+        nand_root = tree.nand_root
         reading = _dolphin_reading(
             "NANDRootPath",
             None,
@@ -9028,7 +10248,7 @@ def _dolphin_wii_answer(
     # The link walk stops at the NAND root: the ``title`` tree below it is
     # created at the first Wii disc boot, so its absence is no dead link — the
     # root's own resolution is the boundary the arrangement reroutes.
-    resolved_root, link_caveats = _link_view(machine, nand_root)
+    resolved_root, link_caveats = _link_view(machine, nand_root) if tree.readable else (None, ())
     physical = (
         os.path.join(resolved_root, "title", TEMPLATE_SAVE_ID, "data") if resolved_root else None
     )
@@ -9041,7 +10261,7 @@ def _dolphin_wii_answer(
             "word then low word, each 8 lowercase hex digits, as two path segments. The high "
             "word is the title's category and part of the id, not a fixed prefix",
             {
-                "token": card.token,
+                "token": tree.token,
                 "dir": directory,
                 "role": ROLE_BATTERY,
                 "save_id": "the Wii title id: <high 8 hex>/<low 8 hex>, lowercase",
@@ -9050,45 +10270,71 @@ def _dolphin_wii_answer(
             },
         )
     )
-    listing = _wii_title_listing(machine, title_tree, token=card.token, cite=cite)
+    listing = _wii_title_listing(machine, title_tree, token=tree.token, cite=cite) if tree.readable else None
     if listing is not None:
         caveats.append(listing)
-    return _per_title_placement(
-        card,
+    return _labelled_per_title_placement(
+        tree.label,
+        tree.provenance,
+        root_kind=tree.root_kind,
         directory=directory,
         physical=physical,
         caveats=caveats,
         mode="nand",
         readings=(_reading_with_file(reading, ini_path),),
         provenance=(
-            f"standalone save card '{card.token}': a title's save directory in the Wii NAND "
+            f"{tree.label}: a title's save directory in the Wii NAND "
             f"({cite('nand_tree')} at {cite('build')})"
         ),
     )
 
 
-# The shape Dolphin gives each word of a title directory's name: eight
-# lowercase hex digits (``{:08x}``, NandPaths.cpp:63-67 at 2603a). A name of
-# any other shape is no directory the emulator created for a title.
-_WII_TITLE_WORD_PATTERN = "[0-9a-f]" * 8
+# The shape Dolphin and Cemu give each word of a title directory's name:
+# eight lowercase hex digits (``{:08x}``, NandPaths.cpp:63-67 at Dolphin 2609;
+# ``%08x``, nn_save.cpp:331-333 at Cemu 2.6). A name of any other shape is no
+# directory the emulator created for a title.
+_TITLE_WORD_PATTERN = "[0-9a-f]" * 8
 
 
 def _wii_title_listing(
     machine: Machine, title_tree: str, *, token: str, cite: _Cite
 ) -> Caveat | None:
-    """Every title directory below the NAND's ``title`` tree, spelled like the hole it fills.
+    """Every title directory below the NAND's ``title`` tree (:func:`_title_directory_listing`).
 
-    A caller whose source names a Wii disc by its low word alone finds that
-    word here and reads the high word off the entry, rather than assuming
-    one. Dolphin creates ``title/<hi>/<lo>/data`` every time it boots a disc
-    (the ES DIVerify the emulated boot ends with), so a game started once is
-    listed whether or not it has saved. An absent or empty tree states
-    nothing; a tree that could not be listed in full states what it could
-    read beside where the listing stopped.
+    Dolphin creates ``title/<hi>/<lo>/data`` every time it boots a disc (the
+    ES DIVerify the emulated boot ends with), so a game started once is
+    listed whether or not it has saved.
     """
-    pattern = os.path.join(
-        _glob_escape(title_tree), _WII_TITLE_WORD_PATTERN, _WII_TITLE_WORD_PATTERN, ""
+    return _title_directory_listing(
+        machine,
+        title_tree,
+        token=token,
+        created="when it boots the disc",
+        none_means="no disc of that word was started here",
+        citation=f"{cite('title_created')} at {cite('build')}",
     )
+
+
+def _title_directory_listing(
+    machine: Machine,
+    title_tree: str,
+    *,
+    token: str,
+    created: str,
+    none_means: str,
+    citation: str,
+) -> Caveat | None:
+    """Every ``<hi>/<lo>`` title directory below *title_tree*, spelled like the hole it fills.
+
+    A caller whose source names a title by its low word alone finds that word
+    here and reads the high word off the entry, rather than assuming one.
+    *created* says when the emulator creates a title's directory and
+    *none_means* what a low word matching no entry then tells; *citation* is
+    the source for both. An absent or empty tree states nothing; a tree that
+    could not be listed in full states what it could read beside where the
+    listing stopped.
+    """
+    pattern = os.path.join(_glob_escape(title_tree), _TITLE_WORD_PATTERN, _TITLE_WORD_PATTERN, "")
     listing = machine.glob(pattern)
     if not listing.matches and not listing.unreadable:
         return None
@@ -9103,18 +10349,19 @@ def _wii_title_listing(
     return Caveat(
         CAVEAT_SAVE_ID_CANDIDATES,
         f"{title_tree} {found}, each spelled as the <save_id> it fills{stopped}. The emulator "
-        "creates a title's directory when it boots the disc, so a low word that matches one "
-        "entry names the whole id, two entries leave it ambiguous, and none means no disc of "
-        "that word was started here",
+        f"creates a title's directory {created}, so a low word that matches one entry names "
+        f"the whole id, two entries leave it ambiguous, and none means {none_means}",
         {
             "token": token,
             "dir": title_tree,
             "titles": titles,
             # Where the walk stopped, and empty where it read everything: a
             # listing that holds nothing because nothing could be read is never
-            # mistaken for a tree no disc was started in.
+            # mistaken for a tree no title ever made its directory in — no
+            # disc booted in Dolphin's NAND, no title that set up its save in
+            # Cemu's MLC.
             "unreadable": listing.unreadable,
-            "citation": f"{cite('title_created')} at {cite('build')}",
+            "citation": citation,
         },
     )
 
@@ -9138,7 +10385,7 @@ def _dolphin_savefile_placement(
     about its source comes from the card being read, in the build this launch
     runs (:func:`_cites`).
     """
-    cite = _cites(card, homes)
+    tree = _standalone_dolphin_tree(card, homes)
     ini_path = _standalone_settings_path(card, homes)
     result = machine.read_text(ini_path)
     if result.status not in (READ_OK, READ_MISSING):
@@ -9154,7 +10401,7 @@ def _dolphin_savefile_placement(
     # edited key — the base layer loader ignores a failed open
     # (BaseConfigLoader.cpp:157 with IniFile.cpp:249-250) and sets only the
     # keys the file states (:160-174), so every other setting keeps its
-    # registered default (2603a).
+    # registered default (2609).
     stated_ini = ini_path
     missing = (
         (
@@ -9165,65 +10412,448 @@ def _dolphin_savefile_placement(
         if result.status == READ_MISSING
         else ()
     )
-    if system == "wii":
+    wii = system == "wii"
+    return _dolphin_tree_answer(
+        machine,
+        values,
+        sandbox=sandbox,
+        tree=tree,
+        ini_path=stated_ini,
+        wii=wii,
+        cwd=cwd,
+        before=(*extra_caveats, *missing),
+        after=tuple(
+            _dolphin_game_settings_caveats(
+                machine,
+                token=card.token,
+                homes=homes,
+                keys=_DOLPHIN_WII_LAYER_KEYS if wii else _DOLPHIN_GC_LAYER_KEYS,
+                governs="where the Wii NAND lives" if wii else "which file or folder each slot reads",
+            )
+        ),
+    )
+
+
+def _dolphin_tree_answer(
+    machine: Machine,
+    values: Mapping[tuple[str, str], str],
+    *,
+    sandbox: _Sandbox,
+    tree: _DolphinTree,
+    ini_path: str,
+    wii: bool,
+    cwd: str | None,
+    before: tuple[Caveat, ...],
+    after: tuple[Caveat, ...],
+) -> SavefilePlacement | Unresolved:
+    """One Dolphin tree's save answer from its parsed Dolphin.ini: the Wii NAND, or the card slots.
+
+    What every build shares, from the point its ini is read: the standalone
+    emulator and the libretro core reach here with their own tree. *before*
+    and *after* are the caveats the caller states around the readings' own —
+    the GameCube answer puts the per-session overrides between them.
+    """
+    cite = tree.cite
+    if wii:
         return _dolphin_wii_answer(
             values,
             machine=machine,
             sandbox=sandbox,
-            homes=homes,
-            ini_path=stated_ini,
-            card=card,
-            extra_caveats=(
-                *extra_caveats,
-                *missing,
-                *_dolphin_game_settings_caveats(
-                    machine,
-                    token=card.token,
-                    homes=homes,
-                    keys=_DOLPHIN_WII_LAYER_KEYS,
-                    governs="where the Wii NAND lives",
-                ),
-            ),
+            tree=tree,
+            ini_path=ini_path,
+            extra_caveats=(*before, *after),
         )
-    gc_root = os.path.join(homes.emulator_root(XDG_DATA, card.token), "GC")
     override_caveats = tuple(
         Caveat(
             CAVEAT_CORE_MODE_UNESTABLISHED,
             f"Dolphin.ini carries {key}, a per-session override a movie or netplay session "
             f"sets ({cite('session_overrides')}) — while one runs, the cards live at its "
             "path, not at the answer's",
-            {"token": card.token, "reason": REASON_SESSION_OVERRIDE_SET, "key": key},
+            {"token": tree.token, "reason": REASON_SESSION_OVERRIDE_SET, "key": key},
         )
         for key in ("GCIFolderAPathOverride", "GCIFolderBPathOverride")
         if _simpleini_value(values, "Core", key)[0]
     )
     slots = (
-        _dolphin_slot("A", values, machine, sandbox, gc_root, cite, token=card.token, cwd=cwd),
-        _dolphin_slot("B", values, machine, sandbox, gc_root, cite, token=card.token, cwd=cwd),
+        _dolphin_slot("A", values, machine, sandbox, tree, cwd=cwd),
+        _dolphin_slot("B", values, machine, sandbox, tree, cwd=cwd),
     )
-    refusal = _dolphin_uninterpreted_refusal(slots, token=card.token, config=ini_path)
+    refusal = _dolphin_uninterpreted_refusal(slots, token=tree.token, config=ini_path)
     if refusal is not None:
         return refusal
     return _dolphin_gc_answer(
         slots,
         machine=machine,
-        ini_path=stated_ini,
-        card=card,
-        cite=cite,
-        alternatives=_dolphin_alternatives(slots, values, sandbox, gc_root, cite),
-        extra_caveats=(
-            *extra_caveats,
-            *missing,
-            *override_caveats,
-            *_dolphin_game_settings_caveats(
-                machine,
-                token=card.token,
-                homes=homes,
-                keys=_DOLPHIN_GC_LAYER_KEYS,
-                governs="which file or folder each slot reads",
-            ),
+        ini_path=ini_path,
+        tree=tree,
+        alternatives=_dolphin_alternatives(slots, values, sandbox, tree),
+        extra_caveats=(*before, *override_caveats, *after),
+    )
+
+
+# ---------------------------------------------------------------------------
+# The libretro Dolphin core — the same emulator inside RetroArch, keeping its
+# whole user tree below the directory RetroArch hands it as the save
+# directory: ``<save dir>/User`` (Boot.cpp:61-69 at libretro/dolphin
+# fd1aca3a; the system directory stands in only where the save directory is
+# empty, which RetroArch never hands a core). That directory is the standard
+# rule's redirected one — sorting and the content-directory flag applied
+# before the core asks (runloop.c:2001, :8977) — so the tree is anchored
+# exactly where the standard answer points, one segment deeper. Inside it the
+# standalone layout holds unchanged: Dolphin.ini at User/Config governs the
+# slots and the NAND (the core's own option handling sets no such key,
+# Boot.cpp:115-345; the ini is the base layer, UICommon.cpp:142), GameCube
+# cards under User/GC, the Wii NAND under User/Wii. The readings above serve
+# it through a tree of its own (:func:`_dolphin_core_tree`); what the core
+# changed is the line numbers, three region spellings and the strtoll it
+# links. RetroArch writes no ``.srm`` beside it: the core answers system RAM
+# alone through ``retro_get_memory_*``.
+# ---------------------------------------------------------------------------
+
+# The core's evidence, slot for slot the standalone card's
+# ``citations`` (:data:`_DOLPHIN_CITATION_SLOTS`), read at fd1aca3a.
+_DOLPHIN_CORE_LINES: Mapping[str, str] = MappingProxyType(
+    {
+        "build": _DOLPHIN_CORE_BUILD,
+        "slot_devices": "EXI_Device.h:25-45",
+        "slot_defaults": "MainSettings.cpp:122-125",
+        "slot_parse": "Config.h:83-90, Layer.h:26-43, StringUtil.h:62-99",
+        "session_overrides": "MainSettings.cpp:105-108",
+        "gci_names": "GCMemcardDirectory.cpp:43-62",
+        "gci_members": (
+            "GCMemcardDirectory.cpp:193, FileSearch.h:13-15, FileSearch.cpp:32-63, :86-91, "
+            "GCMemcardDirectory.cpp:210, GCMemcard.h:245-246, EXI_DeviceMemoryCard.cpp:177-183"
+        ),
+        "nand_tree": "NandPaths.cpp:63-72",
+        "title_id": "VolumeWii.cpp:270-276",
+        "title_created": "ES.cpp:823-860, Boot_BS2Emu.cpp:616",
+        "wii_dir": "FileUtil.cpp:865 with CommonPaths.h:48",
+        "agp_paths": "MainSettings.cpp:81-82",
+        "agp_save": "EXI_DeviceAGP.cpp:35-46, :74-86, :108-167",
+        "split_path": "StringUtil.cpp:296-329",
+        "card_size": "GCMemcardRaw.cpp:38-60, :120-154",
+    }
+)
+
+# The two per-game layers, installed for the running disc at
+# ConfigManager.cpp:270-271 like the standalone's — but the build's own one
+# lies below ``<system dir>/dolphin-emu/Sys`` (Boot.cpp:71-72), a directory
+# the machine spells, so both are listings here and neither is unread by
+# construction.
+_DOLPHIN_CORE_LAYER = _DolphinGameLayer(
+    name="the Dolphin core",
+    build=_DOLPHIN_CORE_BUILD,
+    loader="GameConfigLoader.cpp:187-199",
+    unfiltered="GameConfigLoader.cpp:263-279, the IsSettingSaveable filter being Save's own at :296",
+    order="Enums.h:11-21",
+    sys_dir="<system dir>/dolphin-emu/Sys, Boot.cpp:71-72",
+)
+_DOLPHIN_CORE_USER = "User"
+_DOLPHIN_CORE_SYS = ("dolphin-emu", "Sys")
+# What GetDirectoryForRegion spells: a raw card name and a default folder in
+# the Legacy style, a configured folder rewritten in the Modern one, and the
+# codes each configured value is stripped of (MainSettings.cpp:626-651,
+# :697-715, :756-781).
+_DOLPHIN_CORE_CARD_SPELLINGS = ("USA", "JAP", "EUR")
+_DOLPHIN_CORE_FOLDER_SPELLINGS = ("USA", "JPN", "EUR")
+_DOLPHIN_CORE_FOLDER_REGIONS = ("USA", "EUR", "JPN")
+# The card rule's mode name for the part of the tree a Wii game saves into.
+_DOLPHIN_CORE_WII = "wii"
+
+
+def _dolphin_core_cite(slot: str) -> str:
+    return _DOLPHIN_CORE_LINES[slot]
+
+
+def _dolphin_core_tree(
+    card: CoreCard, user_dir: str, root_kind: RootKind, *, readable: bool
+) -> _DolphinTree:
+    """The core's tree: the user directory below the save directory, at fd1aca3a's spellings."""
+    return _DolphinTree(
+        token=card.key,
+        label=f"rule card '{card.key}'",
+        provenance=card.provenance,
+        cite=_dolphin_core_cite,
+        gc_root=os.path.join(user_dir, "GC"),
+        nand_root=os.path.join(user_dir, "Wii"),
+        root_kind=root_kind,
+        card_spellings=_DOLPHIN_CORE_CARD_SPELLINGS,
+        folder_spellings=_DOLPHIN_CORE_FOLDER_SPELLINGS,
+        folder_regions=_DOLPHIN_CORE_FOLDER_REGIONS,
+        binary_prefix=False,
+        readable=readable,
+    )
+
+
+def _as_core_statement(caveat: Caveat, core: str) -> Caveat:
+    """*caveat* naming the core under ``core`` where the shared readings wrote ``token``.
+
+    The readings are the standalone emulator's, and they name what runs the
+    way a standalone answer does; a libretro core is named by its short name
+    under ``core`` instead (``tests/test_caveat_data_names_no_emulator_tripwire.py``),
+    so the core's answer carries each of their statements with that one key
+    respelled and every other value as it was.
+    """
+    if "token" not in caveat.data:
+        return caveat
+    rest = {key: value for key, value in caveat.data.items() if key != "token"}
+    return Caveat(caveat.code, caveat.message, {"core": core, **rest})
+
+
+def _dolphin_core_unresolved(refusal: Unresolved, core: str) -> Unresolved:
+    """The one refusal the shared readings return, naming the core under ``core``.
+
+    Only :func:`_dolphin_uninterpreted_refusal` refuses past the ini read, so
+    its data is respelled key for key rather than through a generic rewrite.
+    """
+    if refusal.code != UNRESOLVED_SLOT_DEVICE_UNINTERPRETED:
+        raise ValueError(
+            f"the Dolphin readings refused with {refusal.code!r}, which the core's answer does "
+            "not respell — the readings and the core route shipped out of step"
+        )
+    data = refusal.data
+    return Unresolved(
+        refusal.code,
+        refusal.message,
+        {"core": core, "slot": data["slot"], "value": data["value"], "config": data["config"]},
+    )
+
+
+def _dolphin_core_layer_caveats(
+    machine: Machine,
+    *,
+    user_dir: str,
+    system_root: _SystemRoot,
+    listable: bool,
+    core: str,
+    keys: tuple[str, ...],
+    governs: str,
+) -> list[Caveat]:
+    """Both per-game layers the core loads, one statement per layer where one is earned.
+
+    The user's ``GameSettings`` below the core's user tree, then the build's
+    below ``<system dir>/dolphin-emu/Sys`` — both listings, counted the way
+    the standalone counts its user layer (:func:`_game_settings_listing_caveats`).
+    A directory whose path is still a template, or lies where this host cannot
+    read, is a listing that did not happen, and says so.
+    """
+    layers = (
+        (os.path.join(user_dir, _DOLPHIN_GAME_SETTINGS_DIR), listable),
+        (
+            os.path.join(system_root.base, *_DOLPHIN_CORE_SYS, _DOLPHIN_GAME_SETTINGS_DIR),
+            not system_root.needs and system_root.reachable,
         ),
     )
+    caveats: list[Caveat] = []
+    for directory, readable in layers:
+        if readable:
+            caveats.extend(
+                _game_settings_listing_caveats(
+                    machine, directory, token=core, layer=_DOLPHIN_CORE_LAYER, keys=keys, governs=governs
+                )
+            )
+            continue
+        caveats.append(
+            Caveat(
+                CAVEAT_PER_GAME_LAYER_UNREAD,
+                f"{directory} could not be listed — its path is completed by what the launch "
+                "loads, or lies where this host cannot read — so whether any game carries a "
+                f"per-game settings file there is unknown; {_DOLPHIN_CORE_LAYER.name} layers such "
+                f"a file over the whole configuration while that game runs, above every value "
+                f"Dolphin.ini states ({_DOLPHIN_CORE_LAYER.loader}, {_DOLPHIN_CORE_LAYER.order} "
+                f"at {_DOLPHIN_CORE_BUILD}), and {', '.join(keys)} — {governs} — would be read "
+                "through it",
+                {"core": core, "dir": directory, "key": keys},
+            )
+        )
+    return caveats
+
+
+def _dolphin_core_ini(
+    machine: Machine, *, ini_path: str, readable: bool, core: str
+) -> tuple[Mapping[tuple[str, str], str], tuple[Caveat, ...]] | Unresolved:
+    """The core's Dolphin.ini as the emulator reads it, or why nothing could be read.
+
+    A missing file is the compiled defaults, said as such; a file that exists
+    and does not read is a refusal, as it is for the standalone; and an ini
+    whose directory is a template or out of reach is never opened — the
+    defaults are stated and the caveat says the file was not read.
+    """
+    if not readable:
+        return {}, (
+            Caveat(
+                CAVEAT_EMULATOR_CONFIG_UNREAD,
+                f"the Dolphin core's configuration ({ini_path}) lies below the save directory "
+                "the launch completes, or where this host cannot read, so it was not read — the "
+                "answer states the compiled defaults for the card slots and the NAND",
+                {"core": core, "config": ini_path},
+            ),
+        )
+    result = machine.read_text(ini_path)
+    if result.status not in (READ_OK, READ_MISSING):
+        return Unresolved(
+            UNRESOLVED_EMULATOR_CONFIG_UNREADABLE,
+            f"the Dolphin core's configuration ({ini_path}) exists and could not be read — which "
+            "devices sit in the card slots and where the NAND lives is unknowable here",
+            {"core": core, "config": ini_path},
+        )
+    if result.status == READ_MISSING:
+        return {}, (
+            _settings_missing(
+                core,
+                ini_path,
+                emulator="the Dolphin core",
+                governs="where the cards and the NAND live",
+            ),
+        )
+    return (_parse_sectioned_ini(result.text) if result.text else {}), ()
+
+
+@dataclass(frozen=True, slots=True)
+class _HandedSaveDir:
+    """The save directory RetroArch hands a core, resolved the way the standard answer resolves it.
+
+    ``standard`` is the standard rule's path math (root kind, holes,
+    sources); ``directory`` is that directory once the filesystem has had its
+    say — a sorted directory still to be created stays the answer and
+    ``fallback`` is where RetroArch reverts if it cannot create it, a sorted
+    directory a file blocks is the root itself. ``listable`` is false where
+    the directory still carries a hole or lies where this host cannot read,
+    and then nothing below it is read. ``caveats`` are the save root's rider
+    and the sorted directory's statements.
+    """
+
+    standard: SavefilePlacement
+    directory: str
+    fallback: str | None
+    listable: bool
+    caveats: tuple[Caveat, ...]
+
+
+def _handed_save_dir(machine: Machine, chain: _Chain, *, sources: Sequence[str]) -> _HandedSaveDir:
+    """``RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY`` as the core receives it: the redirected directory.
+
+    The redirect — sorting, the content-directory flag, mkdir-or-revert — runs
+    before the core asks (runloop.c:2001, :8977), so this is the standard
+    answer's own directory, resolved by the same steps
+    (:func:`_standard_placement`, :func:`_against_the_filesystem`).
+    """
+    content = chain.content
+    standard = build_savefile_placement(
+        layout=chain.layout,
+        platform_default_dir=chain.platform_default_dir,
+        content_dir_path=content.dir_path,
+        content_dir_name=content.dir_name,
+        library_name=chain.core.library_name,
+        extra_sources=tuple(sources),
+    )
+    caveats = list(_rooted_rider(chain.save_root_rider, standard.root_kind))
+    directory, fallback = standard.dir, None
+    listable = not standard.needs and chain.reachable
+    if listable:
+        effective_root = (
+            content.dir_path
+            if standard.root_kind == ROOT_CONTENT_DIRECTORY
+            else chain.layout.directory or chain.platform_default_dir
+        )
+        directory, fallback, sorted_caveats = _sorted_dir_fallback(
+            machine, intended_dir=directory, effective_root=effective_root
+        )
+        caveats.extend(sorted_caveats)
+    return _HandedSaveDir(standard, directory, fallback, listable, tuple(caveats))
+
+
+def _dolphin_core_placement(
+    machine: Machine,
+    query: _SaveQuery,
+    *,
+    chain: _Chain,
+    card: CoreCard,
+    mode_name: str,
+    sources: tuple[str, ...],
+    caveats: tuple[Caveat, ...],
+) -> SavefilePlacement | Unresolved:
+    """The Dolphin core's save answer: its user tree below the redirected save directory.
+
+    The directory the core is handed is the standard rule's, resolved the way
+    the standard answer resolves it — path math, then a sorted directory that
+    may still have to be created and its fallback — and the answer is the
+    standalone Dolphin's, read in ``User`` below it (:func:`_dolphin_core_tree`).
+    The root kind is the standard rule's, ``fallback_dir`` the same subtree
+    below the directory RetroArch falls back to, and the holes the save
+    directory still carries ride beside the tree's own.
+    """
+    content = chain.content
+    handed = _handed_save_dir(machine, chain, sources=sources)
+    standard, save_dir, fallback, listable = (
+        handed.standard,
+        handed.directory,
+        handed.fallback,
+        handed.listable,
+    )
+    notes = [*caveats, *handed.caveats]
+    user_dir = os.path.join(save_dir, _DOLPHIN_CORE_USER)
+    tree = _dolphin_core_tree(card, user_dir, standard.root_kind, readable=listable)
+    ini_path = os.path.join(user_dir, "Config", "Dolphin.ini")
+    read = _dolphin_core_ini(machine, ini_path=ini_path, readable=listable, core=card.key)
+    if isinstance(read, Unresolved):
+        return read
+    values, ini_caveats = read
+    system_root = _core_system_root(
+        sandbox=query.sandbox,
+        cfg_label=query.cfg_label,
+        layers=chain.layers,
+        content=content,
+        retroarch_config_dir=chain.retroarch_config_dir,
+    )
+    wii = mode_name == _DOLPHIN_CORE_WII
+    layer_caveats = _dolphin_core_layer_caveats(
+        machine,
+        user_dir=user_dir,
+        system_root=system_root,
+        listable=listable,
+        core=card.key,
+        keys=_DOLPHIN_WII_LAYER_KEYS if wii else _DOLPHIN_GC_LAYER_KEYS,
+        governs="where the Wii NAND lives" if wii else "which file or folder each slot reads",
+    )
+    placement = _dolphin_tree_answer(
+        machine,
+        values,
+        sandbox=query.sandbox,
+        tree=tree,
+        ini_path=ini_path,
+        wii=wii,
+        cwd=query.cwd,
+        before=ini_caveats,
+        after=tuple(layer_caveats),
+    )
+    if isinstance(placement, Unresolved):
+        return _dolphin_core_unresolved(placement, card.key)
+    return cast(
+        SavefilePlacement,
+        _dc_replace(
+            placement,
+            needs=(*standard.needs, *placement.needs),
+            fallback_dir=_below(placement.dir, save_dir, fallback),
+            sources=(*standard.sources, *placement.sources),
+            caveats=(*notes, *(_as_core_statement(c, card.key) for c in placement.caveats)),
+        ),
+    )
+
+
+def _below(directory: str, root: str, other: str | None) -> str | None:
+    """*directory* moved from below *root* to below *other* — ``None`` where it is not below *root*."""
+    if other is None or not (directory == root or directory.startswith(root.rstrip("/") + "/")):
+        return None
+    return os.path.join(other, os.path.relpath(directory, root))
+
+
+# Rule cards whose answer is built in code past the mode their rule selects,
+# keyed by the card: the card states the root and the modes, and the function
+# states the tree below them, which the card format cannot carry.
+_CODE_ANSWERED_CARDS: Mapping[str, "Callable[..., SavefilePlacement | Unresolved]"] = MappingProxyType(
+    {"dolphin": _dolphin_core_placement}
+)
 
 
 # ---------------------------------------------------------------------------
@@ -9317,7 +10947,7 @@ def _settings_missing(token: str, config: str, *, emulator: str, governs: str) -
 
 
 # ---------------------------------------------------------------------------
-# xemu v0.8.135 — every game's save lives on the emulated Xbox hard disk,
+# xemu v0.8.136 — every game's save lives on the emulated Xbox hard disk,
 # a qcow2 image xemu.toml names ([sys.files] hdd_path, config_spec.yml:
 # 359-363), beside the EEPROM file (eeprom_path) that holds the console's
 # settings. Per-title structure exists inside the image's FATX filesystem —
@@ -9333,11 +10963,11 @@ def _xemu_launch_dependent_caveat(token: str, key: str, value: str) -> Caveat:
     """The relative-value rider: xemu opens the value from the launch's own cwd.
 
     A relative ``[sys.files]`` value is composed verbatim into the QEMU machine
-    options (system/vl.c:2983-3095 at v0.8.135) and opened with plain POSIX
+    options (system/vl.c:2983-3095 at v0.8.136) and opened with plain POSIX
     calls — ``xemu_check_file`` is ``qemu_fopen`` (vl.c:2527-2535), the EEPROM
     probe ``qemu_access`` (vl.c:2918), and both are ``fopen``/``access``
     outside Windows (include/qemu/osdep.h:645-653) — while no step of the
-    launch changes the process's directory (``main``, ui/xemu.c:1278-1379).
+    launch changes the process's directory (``main``, ui/xemu.c:1275-1376).
     So the anchor is the launching process's working directory: a property of
     the launch, not of the machine, exactly the melonDS relative-path fact.
     """
@@ -9346,7 +10976,7 @@ def _xemu_launch_dependent_caveat(token: str, key: str, value: str) -> Caveat:
         f"{key} is the relative value {value!r}, which xemu opens relative to the "
         "working directory of the launching process (the configured string is passed "
         "verbatim into the QEMU options, system/vl.c:2983-3095, and opened with plain "
-        "fopen/access, vl.c:2527-2535 and :2918 with osdep.h:645-653, at v0.8.135) — "
+        "fopen/access, vl.c:2527-2535 and :2918 with osdep.h:645-653, at v0.8.136) — "
         "a property of the launch, not of the machine; fill 'cwd' with the launcher's "
         "working directory to complete the path",
         {"token": token, "key": key, "path": value},
@@ -9361,19 +10991,27 @@ def _xemu_group(
     role: str,
     token: str,
     cwd: str | None = None,
+    size_fixed: bool | None = None,
 ) -> tuple[FileGroup | None, tuple[Caveat, ...]]:
     """One ``[sys.files]`` value as a group: below the host path, *cwd*, or the ``<cwd>`` template.
 
     A relative value opens from the launch's working directory, so the caller's
     *cwd* — a host path, never translated — fills it; without one it stays the
-    template and the launch-dependence caveat says why.
+    template and the launch-dependence caveat says why. *size_fixed* is the
+    file's own claim: the EEPROM's is true, the disk image's not established.
     """
     if not os.path.isabs(value):
         head, name = os.path.split(value)
         anchor = cwd if cwd is not None else TEMPLATE_CWD
         directory = os.path.join(anchor, head) if head else anchor
         return (
-            FileGroup(dir=directory, files=(name,), granularity=GRANULARITY_SHARED_FILE, role=role),
+            FileGroup(
+                dir=directory,
+                files=(name,),
+                granularity=GRANULARITY_SHARED_FILE,
+                role=role,
+                size_fixed=size_fixed,
+            ),
             () if cwd is not None else (_xemu_launch_dependent_caveat(token, key, value),),
         )
     resolved = sandbox.host(key, value)
@@ -9387,7 +11025,16 @@ def _xemu_group(
             ),
         )
     directory, name = os.path.split(resolved.path)
-    return FileGroup(dir=directory, files=(name,), granularity=GRANULARITY_SHARED_FILE, role=role), ()
+    return (
+        FileGroup(
+            dir=directory,
+            files=(name,),
+            granularity=GRANULARITY_SHARED_FILE,
+            role=role,
+            size_fixed=size_fixed,
+        ),
+        (),
+    )
 
 
 def _xemu_document(
@@ -9408,7 +11055,7 @@ def _xemu_document(
     if result.status == READ_MISSING:
         # The compiled defaults name no file: [sys.files] declares hdd_path
         # and eeprom_path as strings with no default (config_spec.yml:362-363
-        # at v0.8.135), so without the file there is nothing either question
+        # at v0.8.136), so without the file there is nothing either question
         # could anchor at — the refusal of the missing file, not of an
         # unreadable one (#611).
         return Unresolved(
@@ -9532,12 +11179,24 @@ def _xemu_savefile_placement(
     readings = _xemu_readings(hdd, eeprom, stated_toml)
     disk_groups, disk_caveats = _xemu_disk_pieces(sandbox, card, hdd, cwd)
     eeprom_group, eeprom_caveats = (
-        _xemu_group(sandbox, "eeprom_path", eeprom, role=ROLE_SETTINGS, token=card.token, cwd=cwd)
+        _xemu_group(
+            sandbox,
+            "eeprom_path",
+            eeprom,
+            role=ROLE_SETTINGS,
+            token=card.token,
+            cwd=cwd,
+            size_fixed=True,
+        )
         if eeprom
         else (None, ())
     )
-    groups = [*disk_groups, *([eeprom_group] if eeprom_group is not None else [])]
-    caveats = [*extra_caveats, *disk_caveats, *eeprom_caveats]
+    # The image and the EEPROM can be configured onto one path, and the
+    # answer states that file once.
+    groups, merge_caveats = _one_entry_per_file(
+        [*disk_groups, *([eeprom_group] if eeprom_group is not None else [])]
+    )
+    caveats = [*extra_caveats, *disk_caveats, *eeprom_caveats, *merge_caveats]
     if not groups:
         # Two different empties: the config named files and none has a spelling
         # on this host (the untranslatable-path refusal, first stated path
@@ -9600,7 +11259,9 @@ def _xemu_savefile_placement(
             complete=False,
             groups=tuple(groups),
         ),
-        sources=(f"standalone save card '{card.token}': {card.provenance}",),
+        sources=_card_sources(
+            card, ((groups, f"the EEPROM keeps its 256 bytes — {_XEMU_EEPROM_SIZE}"),)
+        ),
         caveats=tuple(caveats),
         physical_dir=physical,
         granularity=Granularity(
@@ -9610,7 +11271,7 @@ def _xemu_savefile_placement(
             alternatives=(),
             provenance=(
                 f"standalone save card '{card.token}': the image and the EEPROM from "
-                "xemu.toml ([sys.files], config_spec.yml:359-363 at v0.8.135)"
+                "xemu.toml ([sys.files], config_spec.yml:359-363 at v0.8.136)"
             ),
         ),
     )
@@ -9620,9 +11281,11 @@ def _xemu_savefile_placement(
 # Cemu 2.6 — the Wii U's internal storage (MLC) holds every save, and where
 # the MLC lives is: a --mlc launch flag, else settings.xml's mlc_path, else
 # <user data>/mlc01 (ActiveSettings.cpp:242-268). The save tree inside it is
-# usr/save/<title id hi>/<title id lo>/user/ — the shipped binary carries
-# that scheme as the whole literal 'usr/save/{:08X}/{:08X}/user/' — one
-# subtree per title, the id the game's own.
+# usr/save/<title id hi>/<title id lo>/user/, one subtree per title, the id
+# the game's own. The shipped binary carries the scheme as the whole literal
+# 'usr/save/{:08X}/{:08X}/user/', but that one is the log line naming a
+# title's save path (CafeSystem.cpp:202); the directories are created and
+# written in lowercase (SaveInfo.cpp:16, nn_save.cpp:331-333).
 # ---------------------------------------------------------------------------
 
 
@@ -9745,6 +11408,23 @@ def _cemu_savefile_placement(
             },
         )
     )
+    # Beside the hole, the titles the tree already holds. A title's
+    # usr/save/<hi>/<lo>/ (and meta/ below it) is created when the title
+    # initialises its save library, before its first save read or write
+    # (SAVEInit, nn_save.cpp:305-336), under the id of the base title — an
+    # update's or a DLC's id resolves to it before the boot
+    # (TitleList.cpp:614-627) — and Cemu creates Mii Maker's three when it
+    # sets up the MLC (CemuApp.cpp:471-482).
+    listing = _title_directory_listing(
+        machine,
+        tree,
+        token=card.token,
+        created="when the title initialises its save library, before its first save",
+        none_means="no title of that word has set up its save here",
+        citation="nn_save.cpp:305-336, TitleList.cpp:614-627, CemuApp.cpp:471-482 at Cemu 2.6",
+    )
+    if listing is not None:
+        caveats.append(listing)
     stated_xml = xml_path if result.status == READ_OK else None
     return _per_title_placement(
         card,
@@ -9762,7 +11442,7 @@ def _cemu_savefile_placement(
 
 # The 3DS console-identity levels of the emulated SD tree — compile-time
 # all-zero strings in the emulator (ID0 the system identifier hash, ID1 the
-# scrambled SD CID; archive.h:22-24 at Azahar 2125.1.1), so the container
+# scrambled SD CID; archive.h:22-24 at Azahar 2126.1.1), so the container
 # below any SD root is one fixed spelling.
 _AZAHAR_ZERO_ID = "00000000000000000000000000000000"
 _AZAHAR_CONTAINER = os.path.join("Nintendo 3DS", _AZAHAR_ZERO_ID, _AZAHAR_ZERO_ID)
@@ -9774,7 +11454,7 @@ def _azahar_setting(
     """One setting read the way the emulator reads it → (value, configured).
 
     ``<key>\\default=true`` makes the compiled default win over any stored
-    value (ReadSetting, config.cpp:1442-1450 at 2125.1.1); an absent key is
+    value (ReadSetting, config.cpp:1464-1472 at 2126.1.1); an absent key is
     the default too. ``configured`` says whether the stored value governed.
     """
     if values.get((section, f"{key}\\default"), "").casefold() == "true":
@@ -9828,7 +11508,7 @@ def _azahar_sdmc_root(
                     f'qt-config.ini: [Data Storage] use_custom_storage = "{custom}"'
                     if custom_configured
                     else "use_custom_storage is unset or marked default — the compiled default "
-                    "false governs (settings.h:485 at 2125.1.1)"
+                    "false governs (settings.h:497 at 2126.1.1)"
                 ),
                 None,
             ),
@@ -9942,7 +11622,7 @@ def _azahar_savefile_placement(
                 "role": ROLE_BATTERY,
                 "save_id": "the 3DS title id: <high 8 hex>/<low 8 hex>, lowercase",
                 "save_id_spelling": SAVE_ID_SPELLING_TITLE_ID_WORDS,
-                "citation": "archive_source_sd_savedata.cpp:21-29 at Azahar 2125.1.1 — "
+                "citation": "archive_source_sd_savedata.cpp:21-29 at Azahar 2126.1.1 — "
                 "'{}Nintendo 3DS/{}/{}/title/' + '{:08x}/{:08x}/data/00000001/'; "
                 "ID0/ID1 are all-zero (archive.h:22-24)",
             },
@@ -9958,7 +11638,7 @@ def _azahar_savefile_placement(
                 "token": card.token,
                 "dir": extdata,
                 "role": ROLE_BATTERY,
-                "citation": "archive_extsavedata.cpp at Azahar 2125.1.1 — "
+                "citation": "archive_extsavedata.cpp at Azahar 2126.1.1 — "
                 "'{}Nintendo 3DS/{}/{}/extdata/'",
             },
         )
@@ -9972,7 +11652,7 @@ def _azahar_savefile_placement(
         readings=tuple(readings),
         provenance=(
             f"standalone save card '{card.token}': the emulated SD from qt-config.ini "
-            "(config.cpp:480-498 at 2125.1.1)"
+            "(config.cpp:492-511 at 2126.1.1)"
         ),
         extra_groups=(
             FileGroup(
@@ -10161,6 +11841,7 @@ def _duckstation_shared_slot(
             granularity=GRANULARITY_SHARED_CARD,
             role=ROLE_MEMORY_CARD,
             size_fixed=True,
+            slots=(str(slot + 1),),
         ),
         readings=(type_reading, path_reading),
     )
@@ -10259,6 +11940,7 @@ def _duckstation_per_game_slot(
             granularity=GRANULARITY_PER_GAME_FILE,
             role=ROLE_MEMORY_CARD,
             size_fixed=True,
+            slots=(str(slot + 1),),
         ),
         readings=tuple(readings),
         caveats=(caveat,),
@@ -10528,11 +12210,15 @@ def _duckstation_savefile_placement(
         _duckstation_slot(slot, values, memcards_dir, sandbox, card, content_path)
         for slot in (0, 1)
     )
-    groups = tuple(slot.group for slot in slots if slot.group is not None)
+    # Two shared slots can name one card file, and the answer states it once.
+    groups, merge_caveats = _one_entry_per_file(
+        [slot.group for slot in slots if slot.group is not None]
+    )
     readings = [dir_reading]
     for slot in slots:
         readings.extend(slot.readings)
     caveats.extend(c for slot in slots for c in slot.caveats)
+    caveats.extend(merge_caveats)
     mode = "+".join(slot.mode for slot in slots)
     if groups:
         value = groups[0].granularity
@@ -10577,7 +12263,7 @@ def _duckstation_savefile_placement(
             complete=False,
             groups=groups,
         ),
-        sources=_card_sources(card, groups, _DUCKSTATION_CARD_SIZE),
+        sources=_card_sources(card, ((groups, _card_image_size(_DUCKSTATION_CARD_SIZE)),)),
         caveats=tuple(caveats),
         physical_dir=physical,
         granularity=Granularity(
@@ -10594,7 +12280,7 @@ def _duckstation_savefile_placement(
 
 
 # PCSX2's eight slot spellings, in the emulator's own order: the two console
-# ports, then the six multitap slots (Pcsx2Config.cpp:2035-2047 at v2.6.3).
+# ports, then the six multitap slots (Pcsx2Config.cpp:2057-2069 at v2.8.2).
 # Each entry is (enable key, filename key, default filename, enabled default,
 # multitap port) — the multitap slots default off, and `port` is the [Pad]
 # switch they ALSO depend on (#315), None for the two console slots, which
@@ -10620,17 +12306,17 @@ _PCSX2_SLOTS = tuple(
 # The multitap's own switch, which is NOT in [MemoryCards] and is not spelled
 # the way the C++ member is (#315). `SettingsWrapSection("Pad")` then
 # `SettingsWrapBitBoolEx(MultitapPort0_Enabled, "MultitapPort1")` and
-# `(MultitapPort1_Enabled, "MultitapPort2")` (Pcsx2Config.cpp:1815-1817 at
-# v2.6.3): the ini key is one-based where the member is zero-based, so the
+# `(MultitapPort1_Enabled, "MultitapPort2")` (Pcsx2Config.cpp:1848-1850 at
+# v2.8.2): the ini key is one-based where the member is zero-based, so the
 # key that pairs with the `Multitap1_Slot*` card spellings is `MultitapPort1`.
 # Both spellings being one-based, the pairing is by number.
 #
 # The compiled default is off, and reachably so: the default handed to
 # GetBoolValue is the member's CURRENT value (SettingsWrapper.h:133,
 # SettingsWrapper.cpp:96-99), which would be a stale-value trap were it not
-# for VMManager::ApplySettings doing `EmuConfig = Pcsx2Config()` at :726
-# immediately before LoadSettings() at :728 — and PadOptions' constructor ends
-# in `bitset = 0` (Pcsx2Config.cpp:1779-1788). Pad::SetDefaultControllerConfig
+# for VMManager::ApplySettings doing `EmuConfig = Pcsx2Config()` at :764
+# immediately before LoadSettings() at :766 — and PadOptions' constructor ends
+# in `bitset = 0` (Pcsx2Config.cpp:1812-1821). Pad::SetDefaultControllerConfig
 # writes the same false into a fresh ini (SIO/Pad/Pad.cpp:172-173).
 _PCSX2_MULTITAP_SECTION = "Pad"
 _PCSX2_MULTITAP_PORT_KEYS = {1: "MultitapPort1", 2: "MultitapPort2"}
@@ -10643,7 +12329,7 @@ _PCSX2_MULTITAP_PORT_KEYS = {1: "MultitapPort1", 2: "MultitapPort2"}
 # console-port keys would understate the layer's reach. The two [Pad] keys join
 # them because the slot listing now depends on them too (#315) and they come
 # through the same layered read — `Pcsx2Config::LoadSave` is `LoadSaveCore`
-# AND `Pad.LoadSave` (Pcsx2Config.cpp:2028-2033) — so listing only sixteen
+# AND `Pad.LoadSave` (Pcsx2Config.cpp:2050-2055) — so listing only sixteen
 # would understate that reach in the other direction.
 _PCSX2_MEMCARD_LAYER_KEYS = tuple(
     f"[MemoryCards] {key}" for slot in _PCSX2_SLOTS for key in (slot[0], slot[1])
@@ -10652,31 +12338,31 @@ _PCSX2_MEMCARD_LAYER_KEYS = tuple(
 )
 
 _PCSX2_MEMCARD_READ_THROUGH = (
-    "Pcsx2Config::LoadSaveMemcards, Pcsx2Config.cpp:2035-2054, and "
-    "Pcsx2Config::PadOptions::LoadSave, :1790-1818 — both reached from "
-    f"{_PCSX2_LOAD_CORE} through Pcsx2Config::LoadSave (:2028-2033)"
+    "Pcsx2Config::LoadSaveMemcards, Pcsx2Config.cpp:2057-2076, and "
+    "Pcsx2Config::PadOptions::LoadSave, :1823-1851 — both reached from "
+    f"{_PCSX2_LOAD_CORE} through Pcsx2Config::LoadSave (:2050-2055)"
 )
 
 # The precision this answer needs. PCSX2's layer moves a card's FILE NAME inside
 # a directory it cannot move, and an absolute name does not escape either: the
 # name is joined onto the memory-card directory by Path::Combine, which appends
 # one separator and then swallows the leading separator of what follows
-# (PathAppendString, FileSystem.cpp:98-139, entered with last_separator true).
+# (PathAppendString, FileSystem.cpp:99-140, entered with last_separator true).
 # Where PCSX2 wants an absolute value to win it tests for one — LoadPathFromSettings
-# does exactly that at Pcsx2Config.cpp:2275 — and FullpathToMcd does not.
+# does exactly that at Pcsx2Config.cpp:2304 — and FullpathToMcd does not.
 _PCSX2_SAVE_GOVERNS = (
     "A per-game file can name a different card file for a slot, and can hold a card in a slot "
     "this machine keeps empty. It cannot move the directory those names are read in: "
-    "FullpathToMcd joins the name onto the memory-card directory (Pcsx2Config.cpp:2065-2068) "
+    "FullpathToMcd joins the name onto the memory-card directory (Pcsx2Config.cpp:2087-2090) "
     "and Path::Combine concatenates rather than letting the name replace it — even an "
     "absolute name lands below that directory, because the separator it opens with is "
-    "swallowed (FileSystem.cpp:847-862, PathAppendString :98-139) — while [Folders] "
+    "swallowed (FileSystem.cpp:848-863, PathAppendString :99-140) — while [Folders] "
     f"MemoryCards is a folder setting, and {_PCSX2_FOLDERS_ARE_BASE_ONLY}. What such a name "
     "does decide beside the file is the card's kind: the type is read off whatever sits at "
     "the composed path, so a per-game name can make a slot a folder card where this answer "
     "states a file card (FileMcd_SetType, MemoryCardFile.cpp:584-604). A multitap slot takes "
     "one more switch than its own enable — [Pad] MultitapPort1/MultitapPort2, read through the "
-    "same layered call (Pcsx2Config.cpp:2028-2033, :1815-1817) — so such a file can also turn a "
+    "same layered call (Pcsx2Config.cpp:2050-2055, :1848-1850) — so such a file can also turn a "
     "whole multitap on or off under an unchanged [MemoryCards] section."
 )
 
@@ -10696,7 +12382,7 @@ def _pcsx2_multitap_ports(
     A memory-card slot behind a multitap needs this switch as well as its own
     ``[MemoryCards]`` enable, and the two are read through the same layered
     call — ``Pcsx2Config::LoadSave`` is ``LoadSaveCore`` *and* ``Pad.LoadSave``
-    (Pcsx2Config.cpp:2028-2033). The value is parsed with the emulator's own
+    (Pcsx2Config.cpp:2050-2055). The value is parsed with the emulator's own
     ``FromChars<bool>``, so a value that is neither true nor false leaves the
     compiled default standing exactly as it does for the slot enables
     (INISettingsInterface.cpp:198-210).
@@ -10711,19 +12397,32 @@ def _pcsx2_multitap_ports(
             provenance = (
                 f'PCSX2.ini sets {spelled} to "{raw}", which FromChars<bool> reads as neither '
                 "true nor false — the default false governs "
-                "(INISettingsInterface.cpp:198-210 at v2.6.3)"
+                "(INISettingsInterface.cpp:198-210 at v2.8.2)"
             )
         else:
             provenance = (
                 f"{key} is unset — the default false governs (PadOptions' constructor ends in "
-                "bitset = 0, Pcsx2Config.cpp:1779-1788, and ApplySettings resets the config "
-                "before every load, VMManager.cpp:726-728)"
+                "bitset = 0, Pcsx2Config.cpp:1812-1821, and ApplySettings resets the config "
+                "before every load, VMManager.cpp:764-766)"
             )
         ports[port] = _Pcsx2Tap(
             enabled=parsed if parsed is not None else False,
             reading=OptionReading(key, raw, provenance, None),
         )
     return ports
+
+
+def _pcsx2_slot_word(filename_key: str) -> str:
+    """The slot a ``[MemoryCards]`` filename key belongs to, in PCSX2's own words.
+
+    ``Slot1_Filename`` and ``Slot2_Filename`` are the console's ports ``1`` and
+    ``2``; a multitap's ``Multitap<port>_Slot<n>_Filename`` is the port's slot
+    ``B`` to ``D`` (``1B`` … ``2D``), slot ``A`` being the port's own card.
+    """
+    if filename_key.startswith("Multitap"):
+        port, slot = filename_key.removeprefix("Multitap").removesuffix("_Filename").split("_Slot")
+        return f"{port}{chr(ord('A') + int(slot) - 1)}"
+    return filename_key.removeprefix("Slot").removesuffix("_Filename")
 
 
 def _pcsx2_slot_group(
@@ -10756,6 +12455,7 @@ def _pcsx2_slot_group(
     for the second.
     """
     enable_key, filename_key, default_name, enabled_default, _port = slot
+    slot_word = _pcsx2_slot_word(filename_key)
     raw_enable, enable_spelled = _simpleini_value(values, "MemoryCards", enable_key)
     parsed_enable = qt_ini.from_chars_bool(raw_enable)
     enabled = parsed_enable if parsed_enable is not None else enabled_default
@@ -10766,7 +12466,7 @@ def _pcsx2_slot_group(
         enable_provenance = (
             f'PCSX2.ini sets {enable_spelled} to "{raw_enable}", which FromChars<bool> reads as '
             f"neither true nor false — the default {default_word} governs "
-            "(INISettingsInterface.cpp:198-210 at v2.6.3)"
+            "(INISettingsInterface.cpp:198-210 at v2.8.2)"
         )
     else:
         enable_provenance = f"{enable_key} is unset — the default {default_word} governs"
@@ -10778,7 +12478,7 @@ def _pcsx2_slot_group(
         # game: with the tap off, MultitapProtocol::Select refuses to move
         # currentMemcardSlot off 0 and SupportCheck answers "absent"
         # (MultitapProtocol.cpp:17-38, :41-60), so Sio2::Memcard only ever
-        # reaches slot 0 of each port (Sio2.cpp:247). FileMemoryCard::Open
+        # reaches slot 0 of each port (Sio2.cpp:252). FileMemoryCard::Open
         # skips the slot outright (MemoryCardFile.cpp:271-277); a FOLDER card
         # there is still opened and its directory even created
         # (FolderMemoryCardAggregator::Open, MemoryCardFolder.cpp:2291-2297,
@@ -10820,9 +12520,10 @@ def _pcsx2_slot_group(
                 "token": card.token,
                 "dir": full,
                 "role": "memory-card",
-                "citation": "FileMcd_SetType, MemoryCardFile.cpp:584-604 at v2.6.3 — a "
+                "citation": "FileMcd_SetType, MemoryCardFile.cpp:584-604 at v2.8.2 — a "
                 "directory at the card's full path is MemoryCardType::Folder "
-                "(McdFolderAutoManage default true, Pcsx2Config.cpp:1922)",
+                "(its filtering always on: SetFiltering(true), MemoryCardFile.cpp:614, "
+                "and FileMcd_ReIndex passing true, :826)",
             },
         )
         group = FileGroup(
@@ -10831,6 +12532,7 @@ def _pcsx2_slot_group(
             granularity=GRANULARITY_PER_GAME_FILES,
             role=ROLE_MEMORY_CARD,
             size_fixed=False,
+            slots=(slot_word,),
         )
         return "folder", group, tuple(readings), (caveat,)
     group = FileGroup(
@@ -10839,6 +12541,7 @@ def _pcsx2_slot_group(
         granularity=GRANULARITY_SHARED_CARD,
         role=ROLE_MEMORY_CARD,
         size_fixed=True,
+        slots=(slot_word,),
     )
     return "file", group, tuple(readings), ()
 
@@ -10857,7 +12560,7 @@ def _pcsx2_memcards_dir(
         raw_dir,
         key="MemoryCards",
         default="memcards",
-        default_citation="Pcsx2Config.cpp:2259",
+        default_citation="Pcsx2Config.cpp:2288",
         data_root=data_root,
         spelled=dir_spelled,
     )
@@ -10939,7 +12642,9 @@ def _pcsx2_slot_listing(
         if word == "tap-off":
             continue  # suppressed — the readings above are all it contributes
         modes.append(word)
-        caveats.extend(slot_caveats)
+        # Two slots on one folder card are one entry of the answer
+        # (_one_entry_per_file), and the card's caveat is stated once with it.
+        caveats.extend(c for c in slot_caveats if c not in caveats)
         if group is not None:
             groups.append(group)
     readings.extend(tap_readings[tap_port] for tap_port in sorted(tap_readings))
@@ -10966,7 +12671,7 @@ def _pcsx2_savefile_placement(
     """PCSX2's save answer: up to eight card slots, each file or folder.
 
     One DataRoot spelling on Linux — the config side whether or not
-    ``XDG_CONFIG_HOME`` is set (Pcsx2Config.cpp:2197-2217) — with
+    ``XDG_CONFIG_HOME`` is set (Pcsx2Config.cpp:2223-2243) — with
     ``inis/PCSX2.ini`` inside. The type of every enabled card is read off the
     disk the way ``FileMcd_SetType`` reads it, so a folder card answers as
     the per-game tree it is and a file card as the shared image it is.
@@ -11007,7 +12712,9 @@ def _pcsx2_savefile_placement(
     )
     caveats.extend(listing.caveats)
     mode = listing.mode
-    groups = listing.groups
+    # Two slots can name one card file, and the answer states it once.
+    groups, merge_caveats = _one_entry_per_file(listing.groups)
+    caveats.extend(merge_caveats)
     readings = (dir_reading, *listing.readings)
     if groups:
         directory = groups[0].dir
@@ -11030,7 +12737,7 @@ def _pcsx2_savefile_placement(
     # and that is the emulator's rule rather than a convenience of this code
     # (#312): every card's full path is
     # ``Path::Combine(EmuFolders::MemoryCards, Filename)`` (``FullpathToMcd``,
-    # Pcsx2Config.cpp:2065-2068), a combine with no ``IsAbsolute`` test, so an
+    # Pcsx2Config.cpp:2087-2090), a combine with no ``IsAbsolute`` test, so an
     # absolute name lands BELOW that directory — see
     # :func:`atlas.qt_ini.path_combine`. What CAN move `dir` is a name carrying a
     # sub-path (``sub/card.ps2`` puts the group one level down), which is the
@@ -11061,7 +12768,7 @@ def _pcsx2_savefile_placement(
             complete=False,
             groups=groups,
         ),
-        sources=_card_sources(card, groups, _PCSX2_CARD_SIZE),
+        sources=_card_sources(card, ((groups, _card_image_size(_PCSX2_CARD_SIZE)),)),
         caveats=tuple(caveats),
         physical_dir=physical,
         granularity=Granularity(
@@ -11071,7 +12778,7 @@ def _pcsx2_savefile_placement(
             alternatives=(),
             provenance=(
                 f"standalone save card '{card.token}': the slot pair from PCSX2.ini "
-                "(Pcsx2Config.cpp:2035-2047 at v2.6.3), each card's type read off the disk "
+                "(Pcsx2Config.cpp:2057-2069 at v2.8.2), each card's type read off the disk "
                 "(FileMcd_SetType)"
             ),
         ),
@@ -11450,10 +13157,14 @@ def _melonds_savefile_placement(
                     files=files,
                     granularity=GRANULARITY_PER_GAME_FILE,
                     role=ROLE_BATTERY,
+                    size_fixed=True,
                 ),
             ),
         ),
-        sources=(f"standalone save card '{card.token}': {card.provenance}",),
+        sources=(
+            f"standalone save card '{card.token}': {card.provenance}",
+            f"a game's .sav keeps the size its save type gives it — {_MELONDS_SAVE_SIZE}",
+        ),
         caveats=tuple(caveats),
         physical_dir=physical,
         granularity=Granularity(
@@ -11471,7 +13182,7 @@ def _melonds_savefile_placement(
 
 
 # ---------------------------------------------------------------------------
-# RPCS3 build 7c6b3dcd — the save tree hangs off the emulated PS3's internal
+# RPCS3 build d5213de6 (20184) — the save tree hangs off the emulated PS3's internal
 # drive, whose host directory vfs.yml states (/dev_hdd0/, defaulting to
 # $(EmulatorDir)dev_hdd0/, vfs_config.h:13). Below it, one directory per title
 # id under home/<user>/savedata; the user is a runtime selection nothing on
@@ -11487,14 +13198,14 @@ _RPCS3_EMULATOR_DIR_KEY = "$(EmulatorDir)"
 _RPCS3_HDD0_KEY = "/dev_hdd0/"
 _RPCS3_HDD0_DEFAULT = "$(EmulatorDir)dev_hdd0/"
 # The route the drive is mounted by, which is where $(EmulatorDir) is settled:
-# Emulator::Init asks get_emu_dir() for it (System.cpp:395) and hands the answer,
+# Emulator::Init asks get_emu_dir() for it (System.cpp:450) and hands the answer,
 # never empty, to cfg_vfs::get — so that function's own fallback for an empty
-# argument (vfs_config.cpp:32-48) is never taken for this drive.
+# argument (vfs_config.cpp:32-50) is never taken for this drive.
 _RPCS3_EMULATOR_DIR_ROUTE = (
-    "get_emu_dir, system_utils.cpp:146-150, called at System.cpp:395 and passed at "
-    ":483 into vfs_config.cpp:50 at build 7c6b3dcd"
+    "get_emu_dir, system_utils.cpp:148-152, called at System.cpp:450 and passed at "
+    ":537 into vfs_config.cpp:52 at build d5213de6"
 )
-# The user home the emulator starts with (Emulator::m_usr, System.h:164), used
+# The user home the emulator starts with (Emulator::m_usr, System.h:108), used
 # where no home directory can be listed — never as a claim that it is the one
 # in force, which the caveat states.
 _RPCS3_FIRST_USER = "00000001"
@@ -11505,17 +13216,17 @@ _RPCS3_VMC_SUBDIR = os.path.join("savedata", "vmc")
 # When that tree comes into being, which is not when a game first saves:
 # ``Emulator::Init`` makes the whole home — ``home/<user>/`` with ``exdata/``,
 # ``savedata/`` and ``trophy/`` under it, and a ``localusername`` file beside
-# them — every time the emulator initialises (System.cpp:606-623 at build
-# 7c6b3dcd, the write at :617). Two guards stand above it, both satisfied on an
-# ordinary run: the VFS switch ``Initialize Directories`` (:583), whose
-# compiled default is on (system_config.h:105), and the creation of the drive
-# itself (``make_path_verbose(dev_hdd0, true)`` at :606), which the home tree
+# them — every time the emulator initialises (System.cpp:660-677 at build
+# d5213de6, the write at :671). Two guards stand above it, both satisfied on an
+# ordinary run: the VFS switch ``Initialize Directories`` (:637), whose
+# compiled default is on (system_config.h:104), and the creation of the drive
+# itself (``make_path_verbose(dev_hdd0, true)`` at :660), which the home tree
 # hangs inside. So the tree is the emulator's own startup work and the answer
 # no longer says a save has to happen first (#370).
 _RPCS3_HOME_CREATION = (
     "which it creates at startup rather than on the first save (Emulator::Init, "
-    "System.cpp:583-623 at build 7c6b3dcd, under the VFS 'Initialize Directories' "
-    "switch that defaults on, system_config.h:105)"
+    "System.cpp:637-677 at build d5213de6, under the VFS 'Initialize Directories' "
+    "switch that defaults on, system_config.h:104)"
 )
 
 
@@ -11696,8 +13407,8 @@ def _per_user_listing(machine: Machine, user_root: str) -> _PerUserListing:
     shape, on the same observation the placement then states.
 
     Two globs, ``*`` and ``.*``, because both emulators iterate the directory
-    — RPCS3's ``fs::dir`` is a readdir walk (File.cpp:2091-2108 at build
-    7c6b3dcd), Vita3K's is ``fs::directory_iterator`` (get_users_list,
+    — RPCS3's ``fs::dir`` is a readdir walk (File.cpp:2391-2408 at build
+    d5213de6), Vita3K's is ``fs::directory_iterator`` (get_users_list,
     user_management.cpp:87 at cb1f592c) — and a wildcard never matches a
     leading period, on the running machine and in a fixture alike. A name
     that starts with a period is one the emulators reach and decide by their
@@ -11967,7 +13678,7 @@ def _per_user_no_user_reason(survey: _PerUserSurvey) -> str:
 
 
 # What GetUserAccounts makes of one directory below home/ (user_account.cpp:35-66
-# at build 7c6b3dcd): kept when its name passes check_user and a localusername
+# at build d5213de6): kept when its name passes check_user and a localusername
 # file is there, passed over otherwise — and one fate that is atlas's alone, a
 # localusername whose stat failed here, where the emulator's own stat is not
 # known to fail the same way.
@@ -11981,28 +13692,28 @@ _RPCS3_USER_UNESTABLISHED = "unestablished"
 _RPCS3_USER_STAT_FAILED = "stat-failed"
 _RPCS3_LOCALUSERNAME = "localusername"
 _RPCS3_SELECTION_CITATION = (
-    "GetUserAccounts, user_account.cpp:35-66; check_user, system_utils.cpp:59-69 at build 7c6b3dcd"
+    "GetUserAccounts, user_account.cpp:35-66; check_user, system_utils.cpp:61-71 at build d5213de6"
 )
 # The two halves of that citation, narrowed to the one call each skip reason
 # actually turns on — used in the aside instead of the pair above, so a
 # sentence that already carries the pair in full does not carry it twice.
-_RPCS3_NAME_CITATION = "check_user, system_utils.cpp:59-69 at build 7c6b3dcd"
-_RPCS3_LOCALUSERNAME_CITATION = "GetUserAccounts, user_account.cpp:57-60 at build 7c6b3dcd"
+_RPCS3_NAME_CITATION = "check_user, system_utils.cpp:61-71 at build d5213de6"
+_RPCS3_LOCALUSERNAME_CITATION = "GetUserAccounts, user_account.cpp:57-60 at build d5213de6"
 # The walk itself, for a directory whose stat failed here. GetUserAccounts
 # iterates fs::dir (user_account.cpp:41), whose readdir walk stats every entry
 # and skips the ones whose fstatat fails — "//failed metadata (broken
-# symlink?), ignore and skip to next file", File.cpp:2101-2104. So the
+# symlink?), ignore and skip to next file", File.cpp:2401-2404. So the
 # emulator's verdict on such a directory rests on its own stat succeeding or
 # failing, which is exactly what atlas did not learn.
-_RPCS3_WALK_CITATION = "unix_dir::read, File.cpp:2091-2105 at build 7c6b3dcd"
+_RPCS3_WALK_CITATION = "unix_dir::read, File.cpp:2391-2405 at build d5213de6"
 
 
 def _rpcs3_check_user(name: str) -> int:
     """``rpcs3::utils::check_user``, mirrored from its code rather than its comment.
 
-    The code (system_utils.cpp:59-69 at build 7c6b3dcd) is ``id = 0; if
-    (user.size() == 8) std::from_chars(&user.front(), &user.back() + 1, id);
-    return id;`` — ``from_chars`` reads the leading run of decimal digits,
+    The code (system_utils.cpp:61-71 at build d5213de6) is ``id = 0; if
+    (user.size() == 8) std::from_chars(user.data(), user.data() + user.size(),
+    id); return id;`` — ``from_chars`` reads the leading run of decimal digits,
     stops at the first character that is not one, and its result code is never
     looked at. So a name passes when it is exactly eight bytes long (``size()``
     counts the bytes of the directory name, not its characters) and the digits
@@ -12034,10 +13745,10 @@ class _Rpcs3UserHome:
 def _rpcs3_user_home(machine: Machine, user_root: str, user: str) -> _Rpcs3UserHome:
     """One directory's fate — the two tests GetUserAccounts applies, in its order.
 
-    The name first (check_user, user_account.cpp:49-54 at build 7c6b3dcd),
+    The name first (check_user, user_account.cpp:49-54 at build d5213de6),
     then ``fs::is_file`` on ``<home>/localusername`` (:57-60): a ``stat`` that
-    succeeds on something other than a directory (File.cpp:1064-1079,
-    ``fs::get_stat`` being ``::stat`` at :1036-1043), which is what
+    succeeds on something other than a directory (File.cpp:1167-1182,
+    ``fs::get_stat`` being ``::stat`` at :1139-1146), which is what
     ``path_kind`` answers ``file`` for. A missing localusername and one that
     is a directory are the emulator's own skip; one whose stat failed here is
     neither — the emulator's stat is not known to fail the same way — so the
@@ -12056,7 +13767,7 @@ def _rpcs3_user_home(machine: Machine, user_root: str, user: str) -> _Rpcs3UserH
 def _rpcs3_unstatable_home(name: str) -> _Rpcs3UserHome:
     """An entry below home/ whose own ``stat`` failed — the one test that still decides it.
 
-    ``check_user`` reads nothing but the name (system_utils.cpp:59-69, applied
+    ``check_user`` reads nothing but the name (system_utils.cpp:61-71, applied
     at user_account.cpp:49-54), so a name it rejects is passed over whichever
     way the emulator's own walk went — its ``fstatat`` failing too, or
     succeeding on something that is no directory (dropped at
@@ -12112,9 +13823,9 @@ def _rpcs3_users(
             names=tuple(h.directory for h in homes if h.fate == _RPCS3_USER_UNESTABLISHED),
             unread=(
                 "its localusername could not be looked at, and the emulator's own look "
-                "(fs::is_file, File.cpp:1064-1079) is not known to fail the same way",
+                "(fs::is_file, File.cpp:1167-1182) is not known to fail the same way",
                 "their localusername could not be looked at, and the emulator's own look "
-                "(fs::is_file, File.cpp:1064-1079) is not known to fail the same way",
+                "(fs::is_file, File.cpp:1167-1182) is not known to fail the same way",
             ),
         ),
         _Undecided(
@@ -12166,7 +13877,7 @@ def _rpcs3_listing_claim(survey: _PerUserSurvey) -> str:
     these entries through ``fs::dir``, a ``readdir`` walk that stats every one
     and, where the ``fstatat`` fails, reads on into the next entry rather than
     ending ("ignore and skip to next file", ``unix_dir::read``,
-    File.cpp:2091-2105 at build 7c6b3dcd). So an undecided entry costs the
+    File.cpp:2391-2405 at build d5213de6). So an undecided entry costs the
     emulator's list that entry at most, never whatever came after it.
 
     The claim carries no aside: the sentence that takes it appends
@@ -12205,8 +13916,8 @@ def _rpcs3_default_drive(read: YamlScalars, config_dir: str) -> tuple[str, str, 
     The replacement is the one the mount makes: ``get_emu_dir()`` answers the
     value vfs.yml states, as written — no separator is added to it, so a value
     without a trailing ``/`` runs straight into ``dev_hdd0/`` — or the config
-    directory, which carries its own (fs::get_config_dir, Utilities/File.cpp:2284-2292
-    at build 7c6b3dcd), where the node holds nothing. It holds nothing where
+    directory, which carries its own (fs::get_config_dir, Utilities/File.cpp:2585-2593
+    at build d5213de6), where the node holds nothing. It holds nothing where
     ``$(EmulatorDir)`` is unset, empty or a null node, which no cfg::string
     takes a value from — the citations ride the null-node sentence
     :func:`_rpcs3_drive` emits. The caller has refused a ``$(EmulatorDir)`` the
@@ -12267,14 +13978,14 @@ def _rpcs3_drive(read: YamlScalars, config_dir: str) -> _Rpcs3Drive:
         provenance = (
             f"{_RPCS3_HDD0_KEY} is stated as a null node, which RPCS3's reader passes over "
             "— a cfg::string takes a value only where convert<std::string>::decode accepts "
-            "it (Utilities/Config.cpp:645-655 at build 7c6b3dcd) and a null node is no "
+            "it (Utilities/Config.cpp:648-658 at build d5213de6) and a null node is no "
             "scalar for it to accept (convert.h:73-75 at the yaml-cpp fork 51a5d623, the "
             f"submodule that build pins) — so {governs}"
         )
     elif stated is not None:
         provenance = (
             f"{_RPCS3_HDD0_KEY} is stated empty, and cfg_vfs::get falls to the default "
-            f"for an empty path (vfs_config.cpp:18-28 at build 7c6b3dcd) — so {governs}"
+            f"for an empty path (vfs_config.cpp:18-28 at build d5213de6) — so {governs}"
         )
     else:
         provenance = f"{_RPCS3_HDD0_KEY} is unset — {governs}"
@@ -12290,7 +14001,7 @@ def _rpcs3_repeated_drive_key(read: YamlScalars) -> str | None:
     the scalar reader holds the first, the way a yaml-cpp lookup answers. Both
     keys reach the drive: ``/dev_hdd0/`` states it, and ``$(EmulatorDir)`` is the
     variable a stated drive — or the compiled default an unstated one falls to —
-    is composed off (``fmt::replace_all``, vfs_config.cpp:50 at build 7c6b3dcd;
+    is composed off (``fmt::replace_all``, vfs_config.cpp:52 at build d5213de6;
     the default vfs_config.h:13).
 
     A repeated ``$(EmulatorDir)`` refuses whatever the drive's own statement
@@ -12343,7 +14054,7 @@ def _rpcs3_vfs_refusal(
             UNRESOLVED_EMULATOR_CONFIG_UNREADABLE,
             f"RPCS3's VFS configuration ({vfs_path}) states {repeated} more than once; the "
             "emulator applies every statement in turn and keeps the last it reads as a "
-            "scalar (cfg::decode, Utilities/Config.cpp:477-505 at build 7c6b3dcd), which "
+            "scalar (cfg::decode, Utilities/Config.cpp:480-508 at build d5213de6), which "
             "this reader does not follow — which drive its saves live on is unknowable here",
             {
                 "token": card.token,
@@ -12386,6 +14097,95 @@ def _rpcs3_vfs_refusal(
     return None
 
 
+@dataclass(frozen=True, slots=True)
+class _Rpcs3Vfs:
+    """RPCS3's ``vfs.yml`` as read once: where it is, the config directory beside it, how the read went, and its
+    scalars — empty where the file could not be read.
+    """
+
+    path: str
+    config_dir: str
+    status: ReadStatus
+    read: YamlScalars
+
+
+def _rpcs3_vfs(machine: Machine, card: StandaloneSaveCard, homes: _XdgHomes) -> _Rpcs3Vfs:
+    """The one read of ``vfs.yml`` both the save answer and the boot reading take their drive from."""
+    settings = _standalone_settings(card)
+    config_dir = homes.emulator_root(settings.bases[0], card.token)
+    vfs_path = settings.only(
+        config_home=homes.base("config"), data_home=homes.base("data"), flatpak=homes.flatpak
+    )
+    result = machine.read_text(vfs_path)
+    text = result.text or "" if result.status == READ_OK else ""
+    read = read_scalars(text, fallbacks={_RPCS3_EMULATOR_DIR_KEY: f"{config_dir}/"})
+    return _Rpcs3Vfs(vfs_path, config_dir, result.status, read)
+
+
+_RPCS3_TOKEN = "RPCS3"
+
+
+def _rpcs3_boot_dirs(machine: Machine, homes: _XdgHomes | None) -> rpcs3_boot.Dirs:
+    """RPCS3's internal drive and its key folder in its own spelling, as the save answer reads its trees.
+
+    The boot reading asks them two things: whether a boot file lies inside
+    the drive's ``game`` folder, which RPCS3 boots another way, and whether
+    a disc key stands in ``<config>/data/redump/``, and the disc directory
+    ``vfs.yml`` names, which RPCS3 mounts in place of the one above a boot
+    file where it holds a ``PS3_DISC.SFB``. The paths stay the
+    emulator's own, the spelling RPCS3 opens them in. Neither is known
+    where the emulator's trees are not established; the drive is not known
+    either where ``vfs.yml`` cannot be read or names it in a way the save
+    answer refuses.
+    """
+    card = lookup_standalone_save_card(_RPCS3_TOKEN)
+    if homes is None or card is None:
+        return rpcs3_boot.Dirs(None, None)
+    vfs = _rpcs3_vfs(machine, card, homes)
+    redump = f"{vfs.config_dir}/data/redump"
+    refused = _rpcs3_vfs_refusal(vfs.read, card=card, vfs_path=vfs.path)
+    if vfs.status not in (READ_OK, READ_MISSING) or refused is not None:
+        return rpcs3_boot.Dirs(None, vfs.path, redump)
+    drive = _rpcs3_drive(vfs.read, vfs.config_dir).raw
+    return rpcs3_boot.Dirs(drive, vfs.path, redump, _rpcs3_disc_dir(vfs.read, vfs.config_dir))
+
+
+_RPCS3_BDVD_KEY = "/dev_bdvd/"
+_RPCS3_BDVD_DEFAULT = "$(EmulatorDir)dev_bdvd/"
+
+
+def _rpcs3_disc_dir(read: YamlScalars, config_dir: str) -> str | None:
+    """The disc directory vfs.yml names, or the compiled default composed the way the drive's is (vfs_config.h:18) —
+    ``None`` where that is not established.
+
+    The stated value is the scalar reader's, ``$(EmulatorDir)`` already
+    substituted; an unset, empty or null one falls to the default with
+    ``$(EmulatorDir)`` the value vfs.yml states or the config directory, as
+    :func:`_rpcs3_default_drive` composes the drive's. The discipline is the
+    drive's (:func:`_rpcs3_vfs_refusal`): a ``/dev_bdvd/`` stated as a
+    construct the reader passed over is unread, not absent; one stated more
+    than once is read by RPCS3 from its last statement and by the reader from
+    its first; and a default composed off a ``$(EmulatorDir)`` the reader
+    passed over is the same gap one step later. A repeated
+    ``$(EmulatorDir)`` has refused the drive already, so this is not asked.
+
+    A ``/dev_bdvd/`` stated with the ``$(EmulatorDir)`` token beside a
+    skipped one is the gap :func:`_rpcs3_vfs_refusal` names for the drive:
+    the reader has already substituted its config-directory fallback into
+    the value, so the token is gone by the time this could look for it. That
+    case is open (#511).
+    """
+    if _RPCS3_BDVD_KEY in read.skipped or _RPCS3_BDVD_KEY in read.repeated:
+        return None
+    stated = read.get(_RPCS3_BDVD_KEY)
+    if stated:
+        return stated
+    if _RPCS3_EMULATOR_DIR_KEY in read.skipped:
+        return None
+    emulator_dir = read.get(_RPCS3_EMULATOR_DIR_KEY) or f"{config_dir}/"
+    return _RPCS3_BDVD_DEFAULT.replace(_RPCS3_EMULATOR_DIR_KEY, emulator_dir)
+
+
 def _rpcs3_savefile_placement(
     machine: Machine,
     *,
@@ -12403,14 +14203,14 @@ def _rpcs3_savefile_placement(
     Two steps, both the emulator's own. ``cfg_vfs::get`` takes the configured
     ``/dev_hdd0/`` or its compiled default, replaces ``$(EmulatorDir)``
     everywhere and ends the resulting path with a separator where it has none
-    (vfs_config.cpp:14-62). What it replaces the token with is
+    (vfs_config.cpp:14-64). What it replaces the token with is
     ``get_emu_dir()``'s answer — the stated value as written, or the config
-    directory where it is empty (system_utils.cpp:146-150, called at
-    System.cpp:395 and passed at :483). Below the drive the tree is
+    directory where it is empty (system_utils.cpp:148-152, called at
+    System.cpp:450 and passed at :537). Below the drive the tree is
     ``home/<user>/savedata``, one directory per title id.
 
     The user is where this answer stops short of certainty: it is a runtime
-    selection (``m_usr``, System.h:164) and no file records which one is in
+    selection (``m_usr``, System.h:108) and no file records which one is in
     force, so every user account the emulator's own listing keeps and this
     reading decided — the directories ``GetUserAccounts`` takes, read here the
     way it runs — becomes a group and the caveat says the running emulator
@@ -12420,21 +14220,15 @@ def _rpcs3_savefile_placement(
     established here rather than the emulator's whole list (see
     :func:`_rpcs3_listing_claim`).
     """
-    settings = _standalone_settings(card)
-    config_dir = homes.emulator_root(settings.bases[0], card.token)
-    vfs_path = settings.only(
-        config_home=homes.base("config"), data_home=homes.base("data"), flatpak=homes.flatpak
-    )
-    result = machine.read_text(vfs_path)
-    if result.status not in (READ_OK, READ_MISSING):
+    vfs = _rpcs3_vfs(machine, card, homes)
+    vfs_path, config_dir, read = vfs.path, vfs.config_dir, vfs.read
+    if vfs.status not in (READ_OK, READ_MISSING):
         return Unresolved(
             UNRESOLVED_EMULATOR_CONFIG_UNREADABLE,
             f"RPCS3's VFS configuration ({vfs_path}) exists and could not be read — which "
             "drive its saves live on is unknowable here",
             {"token": card.token, "config": vfs_path},
         )
-    text = result.text or "" if result.status == READ_OK else ""
-    read = read_scalars(text, fallbacks={_RPCS3_EMULATOR_DIR_KEY: f"{config_dir}/"})
     refused = _rpcs3_vfs_refusal(read, card=card, vfs_path=vfs_path)
     if refused is not None:
         return refused
@@ -12463,7 +14257,7 @@ def _rpcs3_savefile_placement(
         no_user_sentence = (
             f"whether any user account RPCS3 would list exists below {user_root} is not "
             f"established{survey.aside}, and the tree named is user {_RPCS3_FIRST_USER} "
-            f"(Emulator::m_usr, System.h:164), {_RPCS3_HOME_CREATION} — "
+            f"(Emulator::m_usr, System.h:108), {_RPCS3_HOME_CREATION} — "
             "stated as that rather than as a user found here"
         )
     elif survey.skipped:
@@ -12472,7 +14266,7 @@ def _rpcs3_savefile_placement(
         # the empty-tree ending below would otherwise claim of them too.
         no_user_sentence = (
             f"no user account RPCS3 would list exists below {user_root}{survey.aside}, and "
-            f"the tree named is user {_RPCS3_FIRST_USER} (Emulator::m_usr, System.h:164), "
+            f"the tree named is user {_RPCS3_FIRST_USER} (Emulator::m_usr, System.h:108), "
             f"{_RPCS3_HOME_CREATION} — stated as that rather than as a user "
             "found here"
         )
@@ -12483,7 +14277,7 @@ def _rpcs3_savefile_placement(
         no_user_sentence = (
             f"no user home exists below {user_root} — nothing has created one here yet. The tree "
             f"named is the one the emulator starts with, user {_RPCS3_FIRST_USER} "
-            f"(Emulator::m_usr, System.h:164), {_RPCS3_HOME_CREATION}; it is "
+            f"(Emulator::m_usr, System.h:108), {_RPCS3_HOME_CREATION}; it is "
             "not a home found on this machine"
         )
     return _per_user_savedata_placement(
@@ -12496,11 +14290,11 @@ def _rpcs3_savefile_placement(
             first_user=_RPCS3_FIRST_USER,
             names_citation=(
                 "'/dev_hdd0/home/%08u/savedata/' as a whole string in the shipped binary "
-                "(build 7c6b3dcd)"
+                "(build d5213de6)"
             ),
             user_sentence=(
                 "which user account the emulator runs as is a runtime selection — it starts "
-                f"at {_RPCS3_FIRST_USER} (Emulator::m_usr, System.h:164) and the user manager "
+                f"at {_RPCS3_FIRST_USER} (Emulator::m_usr, System.h:108) and the user manager "
                 f"changes it — and no file records the current one, so {claim}: a directory "
                 "below home named by eight bytes opening with a non-zero number and holding "
                 f"a localusername file ({_RPCS3_SELECTION_CITATION}), read here the same "
@@ -12513,10 +14307,10 @@ def _rpcs3_savefile_placement(
             unestablished=survey.unestablished,
             mode="hdd0",
             readings=(OptionReading(_RPCS3_HDD0_KEY, stated, drive.provenance, None),),
-            reading_file=vfs_path if result.status == READ_OK else None,
+            reading_file=vfs_path if vfs.status == READ_OK else None,
             provenance=(
                 f"standalone save card '{card.token}': the drive from vfs.yml "
-                "(cfg_vfs::get, vfs_config.cpp:14-62 at build 7c6b3dcd)"
+                "(cfg_vfs::get, vfs_config.cpp:14-64 at build d5213de6)"
             ),
         ),
         extra_caveats=(
@@ -12530,7 +14324,7 @@ def _rpcs3_savefile_placement(
                         governs="which drive its saves live on",
                     ),
                 )
-                if result.status == READ_MISSING
+                if vfs.status == READ_MISSING
                 else ()
             ),
         ),
@@ -12546,6 +14340,10 @@ def _rpcs3_savefile_placement(
                 files=None,
                 granularity=GRANULARITY_PER_GAME_FILE,
                 role=ROLE_MEMORY_CARD,
+                # A classic's card is put in a slot by a per-game setting
+                # atlas does not read, so which slot reads it is not
+                # established (#577 D24).
+                slots=None,
             ),
         ),
         trailing_caveats=(
@@ -14418,36 +16216,68 @@ STANDALONE_SAVE_CITATION_SLOTS = {
     "PRIMEHACK": _DOLPHIN_CITATION_SLOTS,
 }
 
-# Why a card image keeps its size, in the build each resolver below reads. In
-# code beside those resolvers' other citations rather than on their cards: the
-# card citation slots are the Dolphin family's, whose one reading serves two
-# source trees, and neither of these emulators shares its reading.
+# Why a card image — or melonDS's .sav, or xemu's EEPROM — keeps its size, in
+# the build its resolver reads. In code beside those resolvers' other
+# citations rather than on their cards: the card citation slots are the
+# Dolphin family's, whose one reading serves two source trees, and none of
+# these emulators shares its reading.
 _DUCKSTATION_CARD_SIZE = (
     "src/core/memory_card_image.h:17, src/core/memory_card_image.cpp:99-111 and :124-136 at "
     "RetroDECK/Duckstation 1f6de046b: a card is DATA_SIZE, 128 KiB; a file of any other size is "
     "refused when loaded, and a save writes the whole card"
 )
 _PCSX2_CARD_SIZE = (
-    "pcsx2/SIO/Memcard/MemoryCardFile.cpp:289, :308-326 and :484-524 at PCSX2 v2.6.3: a file card "
+    "pcsx2/SIO/Memcard/MemoryCardFile.cpp:289, :308-326 and :484-524 at PCSX2 v2.8.2: a file card "
     "is created at its size, opened r+b and written in place at the addressed offset, so its length "
     "never changes"
 )
+_MELONDS_SAVE_SIZE = (
+    "src/NDSCart.cpp:402-428 and :1633-1645, src/frontend/qt_sdl/SaveManager.cpp:97-122 and "
+    ":166-193 at melonDS 1.1: a game's save is as long as its save type — the ROM list's, or a "
+    "fixed default — a shorter file is padded with 0xFF once when loaded, and every flush writes "
+    "the whole save; only an import from the menu writes the imported length until the next load "
+    "pads it again (NDSCart.cpp:490-497)"
+)
+_XEMU_EEPROM_SIZE = (
+    "hw/xbox/eeprom_generation.c:132-137, system/vl.c:2938-2945 and "
+    "hw/xbox/smbus_storage.c:90-128, :157 at xemu v0.8.136: the EEPROM is generated as 256 bytes, "
+    "a file of any other size is refused, and the device writes its 256 bytes back whole"
+)
+
+
+def _card_image_size(citation: str) -> str:
+    """The sources sentence for a memory-card image, with the line ranges behind it."""
+    return f"a memory-card image keeps the size it was created at — {citation}"
 
 
 def _card_sources(
-    card: StandaloneSaveCard, groups: Sequence[FileGroup], citation: str
+    card: StandaloneSaveCard, evidence: Sequence[tuple[Sequence[FileGroup], str]]
 ) -> tuple[str, ...]:
-    """A card answer's sources: the card's provenance, and the evidence behind a fixed size.
+    """A card answer's sources: the card's provenance, and the evidence behind each fixed size.
 
-    A card image is written whole or in place at the size it was created at,
-    never cut short, so its group says ``size_fixed`` true; the line ranges
-    that say so ride the answer's sources, once, beside the card's provenance —
-    and only where a group states one.
+    *evidence* pairs groups with the sentence and line ranges that say why
+    their files keep their size — a card image written whole or in place at
+    the size it was created at, a cartridge save written back at the size it
+    was loaded at. Each sentence rides the answer's sources once, beside the
+    card's provenance, and only where one of its groups states ``size_fixed``
+    true.
     """
-    sources = [f"standalone save card '{card.token}': {card.provenance}"]
-    if any(group.size_fixed for group in groups):
-        sources.append(f"a memory-card image keeps the size it was created at — {citation}")
-    return tuple(sources)
+    return _labelled_sources(f"standalone save card '{card.token}'", card.provenance, evidence)
+
+
+def _labelled_sources(
+    label: str, provenance: str, evidence: Sequence[tuple[Sequence[FileGroup], str]]
+) -> tuple[str, ...]:
+    """:func:`_card_sources` for a declaration whose label is not a standalone card's.
+
+    The Dolphin readings answer for the libretro core too, whose answer is
+    declared by its rule card, so the label travels with the tree instead.
+    """
+    sources = [f"{label}: {provenance}"]
+    sources.extend(
+        sentence for groups, sentence in evidence if any(group.size_fixed for group in groups)
+    )
+    return tuple(dict.fromkeys(sources))
 
 
 def _standalone_savefile_placement(
@@ -14471,7 +16301,8 @@ def _standalone_savefile_placement(
     names the card after the content's own stem — and the caller's working
     folder for the one it cannot: a relative path the emulator opens from the
     launch's own directory (xemu's disk image, melonDS's save directory,
-    Dolphin's GBA cartridge save).
+    Dolphin's GBA cartridge save). Every placement leaves here carrying the
+    card's redirect routes, the one field no resolver reads anything for.
     """
     resolver = _STANDALONE_SAVE_RESOLVERS.get(card.token)
     if resolver is None:
@@ -14479,7 +16310,7 @@ def _standalone_savefile_placement(
             f"standalone save card {card.token!r} has no resolver registered — the card and "
             "the code shipped out of step"
         )
-    return resolver(
+    outcome = resolver(
         machine,
         card=card,
         homes=homes,
@@ -14490,6 +16321,92 @@ def _standalone_savefile_placement(
         content_path=content_path,
         cwd=cwd,
     )
+    if isinstance(outcome, Unresolved):
+        return outcome
+    # The routes are the card's, whichever resolver read the tree: what can
+    # move the saves for one launch is a fact about the emulator, stated once.
+    # What holds on this machine is the configuration the resolver read, and
+    # that is compared here, from the readings it already made.
+    return cast(
+        SavefilePlacement,
+        _dc_replace(
+            outcome,
+            redirects=card.redirects,
+            caveats=(*outcome.caveats, *_redirects_outranked(card, outcome)),
+        ),
+    )
+
+
+# The slot device a Dolphin-family ``-C`` card-slot key needs to apply, as the
+# mode word the slot's reading resolves to: a GCI-folder key moves the saves of
+# a slot holding the GCI folder (device 8), a raw-card key those of a slot
+# holding a memory card (device 1) (EXI_DeviceMemoryCard.cpp:149-170 and
+# :218-234 at dolphin 2609). A route naming a slot setting and missing here is
+# a card and code out of step, and raises.
+_DOLPHIN_SLOT_ROUTE_MODES = {
+    f"Dolphin.Core.{key}{letter}{suffix}": mode
+    for letter in ("A", "B")
+    for key, suffix, mode in (
+        ("GCIFolder", "PathOverride=<dir>", "folder"),
+        ("Memcard", "Path=<file>", "card"),
+    )
+}
+_DOLPHIN_SLOT_KEYS = ("SlotA", "SlotB")
+
+
+def _redirect_setting_outranks(
+    route: SaveRedirect, setting: RedirectSetting, placement: SavefilePlacement
+) -> bool:
+    """Whether the configuration this answer read outranks *route* through *setting*.
+
+    Read off the answer's own readings, so nothing is read the answer did not
+    already read: a setting with no reading is one this answer never
+    consulted, and outranks nothing it could state. A Dolphin slot setting
+    makes a card-slot route not apply where the slot resolved to a device
+    other than the one the route moves; every other setting outranks where its
+    reading carries a configured value, because a configured path is the one
+    the emulator uses in place of the route's.
+    """
+    granularity = placement.granularity
+    if granularity is None:
+        return False
+    bare = setting.key.split("] ", 1)[-1]
+    reading = next((r for r in granularity.readings if r.key == bare), None)
+    if reading is None:
+        return False
+    if bare not in _DOLPHIN_SLOT_KEYS:
+        return reading.value is not None
+    needed = _DOLPHIN_SLOT_ROUTE_MODES.get(route.argument)
+    if needed is None:
+        raise ValueError(
+            f"route {route.argument!r} names {setting.key!r} and no slot device it needs — "
+            "the card and the code shipped out of step"
+        )
+    modes = dict(zip(_DOLPHIN_SLOT_KEYS, (granularity.mode or "").split("+")))
+    return bare in modes and modes[bare] != needed
+
+
+def _redirects_outranked(card: StandaloneSaveCard, placement: SavefilePlacement) -> tuple[Caveat, ...]:
+    """One ``redirect-outranked`` per stated route and setting this answer's configuration outranks."""
+    return tuple(
+        Caveat(
+            CAVEAT_REDIRECT_OUTRANKED,
+            f"the configuration this answer read decides {setting.key} in {setting.file}, which "
+            f"outranks the {route.via} route {route.argument} or makes it not apply — on this "
+            "machine the route moves less than its scope, or nothing",
+            {
+                "token": card.token,
+                "via": route.via,
+                "name": route.name or "",
+                "argument": route.argument,
+                "file": setting.file,
+                "key": setting.key,
+            },
+        )
+        for route in card.redirects or ()
+        for setting in route.outranked_by
+        if _redirect_setting_outranks(route, setting, placement)
+    )
 
 
 def _standalone_savefile_unresolved(spec: EmulatorSpec) -> Unresolved:
@@ -14499,7 +16416,7 @@ def _standalone_savefile_unresolved(spec: EmulatorSpec) -> Unresolved:
         f"standalone emulator {spec.label!r} ({spec.system}) is not resolvable yet — its save "
         "tree is shaped by a configuration of its own, and only emulators with a packaged "
         "standalone save card are read (issue #3 tracks the rest)",
-        {"label": spec.label, "system": spec.system},
+        {"label": spec.label, "source": spec.catalogue_source, "key": spec.system},
     )
 
 
@@ -16197,7 +18114,7 @@ def _standalone_savestate_unresolved(spec: EmulatorSpec) -> Unresolved:
         f"standalone emulator {spec.label!r} ({spec.system}) is not resolvable yet — where "
         "its states land is the emulator's own affair, and only emulators with a packaged "
         "standalone savestate card are read (#225 landed the family)",
-        {"label": spec.label, "system": spec.system},
+        {"label": spec.label, "source": spec.catalogue_source, "key": spec.system},
     )
 
 
@@ -16305,7 +18222,7 @@ def _emudeck_variant_unresolved(spec: EmulatorSpec, token: str, variant: str, wh
     return Unresolved(
         UNRESOLVED_STANDALONE_VARIANT_UNESTABLISHED,
         f"this entry launches {token} as EmuDeck's {variant!r} variant — {why}",
-        {"label": spec.label, "system": spec.system, "variant": variant},
+        {"label": spec.label, "source": spec.catalogue_source, "key": spec.system, "variant": variant},
     )
 
 
@@ -16512,7 +18429,7 @@ def _retroarch_mod_location(machine: Machine, query: _SaveQuery) -> ModPlacement
             {"core_so": so_basename} if so_basename is not None else {},
         )
 
-    root = _card_root(root=card.root, chain=chain, query=query)
+    root = _card_root(machine, root=card.root, chain=chain, query=query, core=card.key)
     trees, tree_sources, tree_caveats = _mod_trees(machine, card=card, root=root)
     enabled, enabled_sources, enabled_caveats = _mod_enabled(
         machine,
@@ -16849,7 +18766,7 @@ def _standalone_mod_unresolved(spec: EmulatorSpec) -> Unresolved:
         f"where standalone emulator {spec.label!r} ({spec.system}) reads mods is not resolvable yet "
         "— its mod directory is named in a configuration of its own, and reading those is the "
         "standalone roadmap block (ROADMAP.md)",
-        {"label": spec.label, "system": spec.system},
+        {"label": spec.label, "source": spec.catalogue_source, "key": spec.system},
     )
 
 
@@ -17121,6 +19038,7 @@ def _retroarch_firmware_context(
     standalone_sandbox: _Sandbox | None = None,
     distribution: str | None = None,
     distribution_sandbox: SandboxTranslation | None = None,
+    naming: SystemNaming | None = None,
 ) -> FirmwareContext:
     """One live read of everything a firmware answer needs, for any arrangement.
 
@@ -17152,7 +19070,12 @@ def _retroarch_firmware_context(
     distribution's bundled paths read from this host. Only an arrangement that
     ships files into the firmware root passes them — a bare RetroArch ships
     none, so nothing is asked there.
+
+    *naming* is the installation's (:meth:`_CatalogueQueries._naming`): the
+    systems it names each core and each declared file by are its own to say
+    (#784 D43, D47). Without one, ES-DE's names.
     """
+    naming = naming if naming is not None else system_naming((ESDE_SOURCE,))
     # The dropped lines are read here, not only the values: once an absent key
     # resolves silently to the platform default, a line the parser refused
     # looks exactly like a key nobody wrote — and the user did write it. The
@@ -17172,14 +19095,17 @@ def _retroarch_firmware_context(
     caveats.extend(root_caveats)
     sources.extend(root_sources)
     cores, cores_read, core_caveats, core_sources, core_dir = _firmware_core_declarations(
-        sandbox, parsed
+        sandbox, parsed, naming
     )
     caveats.extend(core_caveats)
     sources.extend(core_sources)
+    cache_directory, cache_directory_read = _cache_directory_in(sandbox, parsed)
 
     return FirmwareContext(
         root=root,
         cores=cores,
+        cache_directory=cache_directory,
+        cache_directory_read=cache_directory_read,
         hashes=load_hashes(),
         core_options=_firmware_core_options(
             sandbox,
@@ -17199,6 +19125,7 @@ def _retroarch_firmware_context(
         standalone_xdg_pinned=standalone_homes is not None and standalone_homes.xdg_pinned,
         distribution=distribution,
         distribution_sandbox=distribution_sandbox,
+        naming=naming,
     )
 
 
@@ -17314,7 +19241,7 @@ def _firmware_core_options(
 
 
 def _firmware_core_declarations(
-    sandbox: _Sandbox, parsed: Mapping[str, str]
+    sandbox: _Sandbox, parsed: Mapping[str, str], naming: SystemNaming
 ) -> tuple[tuple[CoreDeclarations, ...], bool, list[Caveat], list[str], str | None]:
     """What the installed cores declare they want, and whether that could be read.
 
@@ -17354,7 +19281,12 @@ def _firmware_core_declarations(
             )
         else:
             sources.append(f"declarations limited to cores installed in {core_dir}")
-        enumeration = read_core_declarations(machine, info_dir, core_dir=core_dir)
+        # Once per question: telling whether a cited system is held reads the
+        # same cores the answer does (#784 D53), and both see one revision.
+        enumeration = once(
+            ("core-declarations", id(machine), info_dir, core_dir, id(naming)),
+            lambda: read_core_declarations(machine, info_dir, core_dir=core_dir, naming=naming),
+        )
         cores = enumeration.cores
         cores_listed = enumeration.listed
         caveats.extend(
@@ -17462,25 +19394,15 @@ class _FirmwareQueries:
             content_path=content_path,
         )
 
-    @one_question
-    def firmware_for_system(
+    def _firmware_for_system(
         self,
-        system: str,
+        system: SystemPair,
         *,
         verify: bool = False,
         cwd: str | None = None,
         content_path: str | None = None,
     ) -> FirmwareAnswer:
-        """Which emulators can run *system*, and what does each of them want?
-
-        ``cwd`` is the working folder the launch will use, an absolute host
-        path: it completes a standalone emulator's relative configured path
-        (xemu's), is ignored where no answer depends on it, and a value that
-        is not absolute raises ``ValueError``. ``content_path`` names the game
-        the launch is for, as :meth:`firmware_for_core` takes it.
-        """
-        checked_cwd(cwd)
-        checked_content_path(content_path)
+        """The firmware answer for the one system :meth:`firmware_for_system` resolved — no catalogue by default."""
         return _resolve_for_system(
             self._machine,
             self._firmware_context(cwd=cwd),
@@ -17683,6 +19605,7 @@ class _CatalogueHost(Protocol):
     """
 
     kind: str
+    catalogue_columns: tuple[str, ...]
 
     def entry_savefile_location(
         self,
@@ -17692,6 +19615,7 @@ class _CatalogueHost(Protocol):
         content_path: str | None = None,
         cwd: str | None = None,
         appendconfig: tuple[str, ...] = (),
+        asked: tuple[AskedPair, ...] | None = None,
     ) -> SavefilePlacement | Unresolved: ...
 
     def entry_savestate_location(
@@ -17764,6 +19688,20 @@ class _CatalogueHost(Protocol):
         ...
 
 
+def _check_entries_name_systems(
+    owner: str, entries: Iterable["EmulatorEntry | None"], resolution: SystemResolution | None
+) -> None:
+    """An entry names no system exactly in an answer several named systems give alike (#784 D65 e).
+
+    The shared answer's entries stand for one entry of each candidate, so they
+    name none; every other answer's entries name the system they launch.
+    """
+    shared = resolution is not None and resolution.status == RESOLUTION_UNANIMOUS
+    for entry in entries:
+        if entry is not None and (entry.system is None) != shared:
+            raise ValueError(f"{owner}: an entry names no system exactly where the resolution is unanimous")
+
+
 @dataclass(frozen=True, slots=True)
 class CatalogueAnswer:
     """Which emulators a frontend catalogue declares for one system.
@@ -17785,192 +19723,278 @@ class CatalogueAnswer:
     """Every degradation of this answer, and on an empty one the statement of which of
     the three empties it is.
     """
+    resolution: SystemResolution | None = None
+    """How the system this question named was resolved here (#784 D44, D52): how it ended, the system it
+    answered for, the relation, and the table's translation of the asked pairs — or the candidates where
+    several answer.
+    """
+
+    def __post_init__(self) -> None:
+        _check_entries_name_systems("CatalogueAnswer", self.entries, self.resolution)
 
 
 @dataclass(frozen=True, slots=True)
 class SystemsAnswer:
-    """Every system a frontend catalogue declares, and what was read to say so.
+    """Every system an installation lists, from its frontend catalogue or its installed cores, and what was read to say so.
 
     The same empty-is-ambiguous problem as :class:`CatalogueAnswer`, one level
     up: a catalogue that could not be read lists no systems, and so does one
     that genuinely declares none.
     """
 
-    systems: tuple[str, ...] = ()
-    """Every system this frontend catalogue declares, in the catalogue's own spelling."""
+    systems: tuple[SystemPair, ...] = ()
+    """Every system this installation lists, sorted, each as the (source, key) pair it is named by
+    (#784 D47). On RetroDECK that is what its frontend catalogue declares, and on EmuDeck what
+    its readable catalogue layers declare — joined, while the bundled layer is sealed, by the
+    systems the installed cores' own declarations name. A bare RetroArch ships no catalogue, so
+    there the cores' systems are the whole list, named by the libretro database names they
+    declare. A catalogue's system is named in the catalogue's own source, a core's by its
+    declaration, and an answer listing one taken from the cores carries ``emulator-list-derived``.
+    """
     sources: tuple[str, ...] = ()
     caveats: tuple[Caveat, ...] = ()
-    """Every degradation of this answer, and on an empty one the statement of whether
-    the catalogue declares no systems or could not be read.
+    """Every degradation of this answer, and on an empty one the statement of which
+    empty it is: a catalogue that could not be read, one that declares no systems, or
+    none to read — an EmuDeck without ES-DE says ``emulator-catalogue-unestablished``,
+    and a bare RetroArch says ``emulator-catalogue-unavailable`` when its installed
+    cores could not be read either, and ``emulator-list-derived`` when they were read
+    and name no system.
     """
 
 
-# The three statuses a platform question states about a system (issue #68).
-# "declared" — this installation's own systems answer lists it. "disabled" —
-# the catalogue's text carries it only inside an XML comment: present and
-# deliberately off, which is a different fact than never shipped. "absent" —
-# the vocabulary knows the system and this installation does not have it.
-# They never collapse, because the consumer's next step differs for each:
-# place content, ask the user to enable, or don't place it here at all.
-PLATFORM_STATUS_DECLARED = "declared"
-PLATFORM_STATUS_DISABLED = "disabled"
-PLATFORM_STATUS_ABSENT = "absent"
+PlatformTagsSource = Literal["catalogue", "vocabulary"]
 
-# Where a statement's platform tags came from. "catalogue" is a read of this
-# machine — the system's own <platform> text (a commented block included).
-# "vocabulary" is the snapshot column of the stated build (atlas.systems):
-# what backs an absent system, and a declared one whose catalogue is sealed —
-# world knowledge, marked as such per the boundary rule.
-PLATFORM_TAGS_CATALOGUE = "catalogue"
-PLATFORM_TAGS_VOCABULARY = "vocabulary"
+PLATFORM_TAGS_CATALOGUE: PlatformTagsSource = "catalogue"
+"""A read of this machine: the system's own ``<platform>`` text, a commented block included."""
+PLATFORM_TAGS_VOCABULARY: PlatformTagsSource = "vocabulary"
+"""The stated build's snapshot column (:mod:`atlas.systems`) — what backs an absent system, a declared one whose
+catalogue is sealed, and a name nobody knows: world knowledge, marked as such per the boundary rule."""
+
+PLATFORM_TAGS_SOURCES = (PLATFORM_TAGS_CATALOGUE, PLATFORM_TAGS_VOCABULARY)
 
 
 @dataclass(frozen=True, slots=True)
 class PlatformSystemMatch:
-    """One system answering to a public platform id, and how firmly it is here.
+    """One system an asked ``(source, key)`` pair names, and how firmly it is here.
 
     ``platforms`` is the system's whole tag list (not just the matching tag) —
     a consumer deciding between two matches wants to see that ``naomi`` is an
     ``arcade`` system while ``dreamcast`` is the family's own platform.
     """
 
-    system: str
-    """The system that answers to the queried platform id."""
-    status: str
+    system: SystemPair
+    """The system the pairs name, as the (source, key) pair this installation names it by."""
+    status: PlatformSystemStatus
     """How firmly this system is here — ``declared``, ``disabled`` in the catalogue's own
-    text, or ``absent`` and known to the vocabulary alone.
+    text, or ``absent`` and known to the vocabulary alone (on a bare RetroArch, libretro's
+    column of the table); one of :data:`PLATFORM_SYSTEM_STATUSES`.
     """
     platforms: tuple[str, ...]
     """The system's whole platform tag list, not just the matching tag — a consumer
     deciding between two matches reads it.
     """
-    tags_source: str
+    tags_source: PlatformTagsSource
     """Where those tags came from — ``catalogue`` for a read of this machine,
-    ``vocabulary`` for the stated build's snapshot column.
+    ``vocabulary`` for the stated build's snapshot column; one of :data:`PLATFORM_TAGS_SOURCES`.
     """
+
+    def __post_init__(self) -> None:
+        check_system_pair("PlatformSystemMatch", self.system)
+        if self.status not in PLATFORM_SYSTEM_STATUSES:
+            raise ValueError(f"PlatformSystemMatch: status {self.status!r} is not one of {PLATFORM_SYSTEM_STATUSES}")
+        if self.tags_source not in PLATFORM_TAGS_SOURCES:
+            raise ValueError(
+                f"PlatformSystemMatch: tags_source {self.tags_source!r} is not one of {PLATFORM_TAGS_SOURCES}"
+            )
 
 
 @dataclass(frozen=True, slots=True)
 class PlatformSystemsAnswer:
-    """Which of this installation's systems answer to a public platform id.
+    """Which of this installation's systems answer to one ``(source, key)`` pair or several together.
 
-    The id resolves one of two ways, never both: ``systems`` holds the one
-    system the per-system table says it stands for (ScreenScraper ``6`` is
-    ``cps1``, whose ``arcade`` tag every arcade system shares), and
-    ``platforms`` what the crosswalk resolved it to otherwise. Both are empty
-    exactly when the ``platform-unmapped`` caveat states why. ``matches`` is
-    ordered: declared systems first, then disabled, then absent, each
-    alphabetical. An empty match list under resolved platforms is a statement
-    about this machine — the platform is real and nothing here answers to it.
+    ``translation`` is the platform table's answer for the asked pairs (world
+    knowledge, pinned and cited), and ``translation.pairs`` names them, in the
+    order asked; ``matches`` is this installation's half —
+    every system the translation names in this installation's catalogue
+    columns — ES-DE's system names, and RetroDECK's own on a RetroDECK, and
+    on a bare RetroArch libretro's column together with the cited pairs atlas
+    packages for its cores — plus a declared
+    system whose live ``<platform>`` tag is an exact ES-DE platform key of the
+    translation. ``matches`` is ordered: declared systems first, then
+    disabled, then absent, each alphabetical. An empty match list under agreed
+    pairs is a statement about this machine — the system is real and nothing
+    here answers to it; every unknown pair states the translation's own
+    ``platform-unmapped``, ``platform-excluded`` or ``platform-source-unknown``,
+    and pairs that share a system only through different parts or overlaps of it
+    state ``platform-parts-unestablished``.
     """
 
-    vocabulary: str
-    """The platform vocabulary the question was asked in, one of
-    :data:`~atlas.platforms.KNOWN_PLATFORM_VOCABULARIES`.
-    """
-    value: str
-    """The platform id the question was asked with, verbatim — a numeric id passes as its
-    decimal string.
-    """
-    platforms: tuple[str, ...] = ()
-    """What the crosswalk resolved the id to — empty when the per-system table resolved
-    it instead, and when the ``platform-unmapped`` caveat states that nothing did.
-    """
-    systems: tuple[str, ...] = ()
-    """The one system the per-system table says the id stands for alone — listed there,
-    it wins over the crosswalk; empty when the table does not list the id.
+    translation: PlatformTranslation
+    """The platform table's answer for the asked pairs: each pair as asked, every source's
+    keys with relation and citation per pair and for their intersection, the table version
+    and the pinned version of every project each source's column is read from.
     """
     matches: tuple[PlatformSystemMatch, ...] = ()
-    """Every system answering to those platforms, or the system the id stands for, each
+    """Every system the translation names in this installation's catalogue columns, and
+    every declared system whose live tag is an exact ES-DE platform key of it, each
     qualified by how firmly it is here — declared first, then disabled, then absent,
     each group alphabetical.
     """
     sources: tuple[str, ...] = ()
     caveats: tuple[Caveat, ...] = ()
-    """Every degradation of this answer, including the statement that no platform
-    corresponds to the id.
+    """Every degradation of this answer, including why each unknown pair is unknown and
+    that pairs share a system only through different parts or overlaps of it.
     """
 
 
 @dataclass(frozen=True, slots=True)
 class SystemPlatformsAnswer:
-    """One system's platform tags and their public identities, status-qualified.
+    """One system's platform tags and what the platform table says it is, status-qualified.
 
-    ``identities`` carries one entry per tag the crosswalk knows; a tag it
-    does not know states ``platform-unknown`` instead, and the ``ignore``
-    sentinel states ``platform-scraping-ignored`` — so the identity list, the
-    tag list and the caveats always add up. An empty ``platforms`` under
-    ``status: declared`` is the catalogue's own statement: the system block
-    carries no ``<platform>`` tag (ES-DE warns about exactly that state).
+    ``translation`` is the table's answer for the system's name in this
+    installation's first catalogue column that holds it (ES-DE's, then
+    RetroDECK's own on a RetroDECK; libretro's on a bare RetroArch); for a
+    declared system the table knows by
+    no name, it is the answer for its live tags that each name one system,
+    and where neither reaches the table the answer is ``unknown`` and
+    states ``platform-unmapped``. A tag the table's ES-DE platform column does
+    not hold states ``platform-unknown``, and the ``ignore`` sentinel states
+    ``platform-scraping-ignored``. An empty ``platforms``
+    under ``status: declared`` is the catalogue's own statement: the system
+    block carries no ``<platform>`` tag (ES-DE warns about exactly that state).
     """
 
-    system: str
-    """The system the question was asked about, echoed back as the caller spelled it."""
-    status: str
+    system: SystemPair | None
+    """The system the question answered for, as the (source, key) pair this installation names it
+    by — ``None`` where the asked pairs named no single system (``resolution`` says why).
+    """
+    status: PlatformSystemStatus | None
     """How firmly that system is here — ``declared``, ``disabled`` in the catalogue's own
-    text, or ``absent``, which this installation does not have.
+    text, or ``absent``, which this installation does not have; one of
+    :data:`PLATFORM_SYSTEM_STATUSES`, ``None`` exactly where ``system`` is.
     """
-    tags_source: str
+    tags_source: PlatformTagsSource | None
     """Where the tags came from — ``catalogue`` for a read of this machine,
-    ``vocabulary`` for the stated build's snapshot column and for a name nobody knows.
+    ``vocabulary`` for the stated build's snapshot column and for a name nobody knows;
+    one of :data:`PLATFORM_TAGS_SOURCES`, ``None`` exactly where ``system`` is.
+    """
+    translation: PlatformTranslation
+    """The platform table's answer for the system — by its catalogue name, or by its exact
+    platform tags where the table knows no name — every source's keys with relation and
+    citation, or ``unknown`` where the table holds neither. Where the asked pairs named no
+    single system, it is the table's answer for the pairs that went through the table, or —
+    where every pair was read live — for those pairs without the version stated with one,
+    which a pair read live never meets (#784 D51).
     """
     platforms: tuple[str, ...] = ()
     """The system's platform tags; empty under ``declared`` is the catalogue's own
     statement that the system block carries none.
     """
-    identities: tuple[PlatformIdentities, ...] = ()
-    """One entry per tag the crosswalk knows — a tag it does not know is stated as a
-    caveat instead, so the two lists and the caveats always add up.
-    """
     sources: tuple[str, ...] = ()
     caveats: tuple[Caveat, ...] = ()
-    """Every degradation of this answer, and the statement for every tag no identity is
-    listed for.
+    """Every degradation of this answer: the statement for every tag the table does not
+    hold, and ``platform-unmapped`` where the table knows neither the name nor a tag.
+    """
+    resolution: SystemResolution | None = None
+    """How the system this question named was resolved here (#784 D44, D52): how it ended, the system it
+    answered for, the relation, and the table's translation of the asked pairs — or the candidates where
+    several answer.
     """
 
+    def __post_init__(self) -> None:
+        if (self.status is None) != (self.system is None) or (self.tags_source is None) != (self.system is None):
+            raise ValueError("SystemPlatformsAnswer: system, status and tags_source are None exactly together")
+        if self.system is not None:
+            check_system_pair("SystemPlatformsAnswer", self.system)
+        if self.status is not None and self.status not in PLATFORM_SYSTEM_STATUSES:
+            raise ValueError(f"SystemPlatformsAnswer: status {self.status!r} is not one of {PLATFORM_SYSTEM_STATUSES}")
+        if self.tags_source is not None and self.tags_source not in PLATFORM_TAGS_SOURCES:
+            raise ValueError(
+                f"SystemPlatformsAnswer: tags_source {self.tags_source!r} is not one of {PLATFORM_TAGS_SOURCES}"
+            )
+        if self.system is None and self.platforms:
+            raise ValueError("SystemPlatformsAnswer: platform tags are stated only for a system")
+        if self.resolution is not None and self.resolution.system != self.system:
+            raise ValueError(
+                f"SystemPlatformsAnswer: answers for {self.system!r} while its resolution names "
+                f"{self.resolution.system!r}"
+            )
 
-# The launchability verdicts (issue #36) — five claims that never collapse.
-# "not-accepted" is a read of the machine: the frontend's accept-list for the
-# system does not carry this file's extension, so ES-DE never scans it and
-# nothing here will launch it. "needs-installation" is that same 'no' with its
-# reason from world knowledge: the format is real content for the platform,
-# and an installation step has to run before anything can launch (a PSN .pkg).
-# "unknown" is a statement about the look, never about the file: the system is
-# not one this catalogue declares, or the catalogue could not be read — a
-# client that treated it as either of the other two would be told something
-# nobody checked. Each constant spells its code.
+
+# Why a system question named no single system (#784 D44, D49), beside the
+# existing ``system-unknown`` for a pair that names none. "ambiguous": the
+# asked pairs name several systems of this installation in their first tier,
+# and atlas picks none (D8, D9) — data names them as two lists of one length,
+# ``sources`` and ``keys``, and the answer's ``resolution.candidates`` states
+# each with its catalogue status. "pairs-conflict": the asked pairs share no
+# system — a table conflict, two own-source names, or an own-source name the
+# other pairs do not reach — and data names the asked pairs the same way.
+# "unanimous": the asked pairs name several systems alike and every one of them
+# gives the question the same answer, which the answer then is (#784 D62, D65)
+# — data names them as "ambiguous" does, and atlas still picks none.
+CAVEAT_SYSTEM_AMBIGUOUS = "system-ambiguous"
+CAVEAT_SYSTEM_UNANIMOUS = "system-unanimous"
+# The same word as a refusal, the two-route sharing core-not-installed has: an
+# entry of a shared answer whose candidates' entries answer one of its own
+# questions differently refuses it, naming the candidates as the caveat does
+# (#784 D66, D67 a).
+UNRESOLVED_SYSTEM_AMBIGUOUS = CAVEAT_SYSTEM_AMBIGUOUS
+CAVEAT_SYSTEM_PAIRS_CONFLICT = "system-pairs-conflict"
+
+
+# The launchability verdicts (issues #36, #776) — five claims that never
+# collapse, and none of them about what the frontend's scan lists (#776 D1):
+# three are about the emulator that would run, one about the platform's
+# format, one about the look. "launchable" is an entry reading
+# that took the file: the entry's emulator, read through its loader card, its
+# own boot or open of the file, or — for a libretro entry — the core's claims,
+# which RetroArch hands the file past without checking. "entry-not-accepted" is
+# that entry's established refusal: a standalone whose recorded loader does not
+# read the format or starts no directory, RetroArch refusing a directory as
+# content, a block-extract core handed an archive it does not claim, and a row
+# whose command hands RetroArch a core file this host cannot load, which reads
+# nothing at all (#446). The last is established from the command rather than
+# from a loader, and it is the one where nothing about the FORMAT was weighed —
+# its own caveat (``core-file-foreign``) says so. Its remedies are to unpack the
+# container or to select an entry that takes it — ``alternatives`` names the
+# ones established to. "unestablished" is an entry reading that ended without
+# a take or a refusal (#776 D3, D9): an emulator whose loader atlas has not read
+# (a standalone without a card), a card whose builds disagree, a boot or an open
+# that stops short, a directory a core opens through its own loader, a file the
+# libretro core does not claim (D10) — never an archive, whose contents alone are
+# unread (D11).
+# "needs-installation" is a 'no' with its reason from world knowledge: the
+# format is real content for the platform, and an installation step has to run
+# before anything can launch (a PSN .pkg). It is the one verdict that names the
+# emulators that install the file (issue #717), because it is the one whose
+# remedy is an emulator's. "unknown" is a statement about the look, never about
+# the file: the system is not one this catalogue declares or runs, or the
+# catalogue could not be read — a client that treated it as any of the others
+# would be told something nobody checked. Each constant spells its code.
 VERDICT_LAUNCHABLE = "launchable"
-VERDICT_NOT_ACCEPTED = "not-accepted"
-# The accept-list is declared per system — the union over every entry — and
-# the command per emulator, so the list can say yes while the entry that
-# actually runs loads nothing (issue #66). This verdict is that split, stated
-# only where the running entry's refusal is ESTABLISHED: a standalone whose
-# recorded loader does not read the format, a block-extract core handed an
-# archive it does not claim, and a row whose command hands RetroArch a core
-# file this host cannot load, which reads nothing at all (#446). The third is
-# established from the command rather than from a loader, and it is the one
-# where nothing about the FORMAT was weighed — its own caveat
-# (``core-file-foreign``) says so, where the other two put their reason in
-# ``sources``. The remedies differ from not-accepted's, which is why the two
-# never collapse: unpack the container, or select an entry that takes it —
-# ``alternatives`` names the ones established to.
 VERDICT_ENTRY_NOT_ACCEPTED = "entry-not-accepted"
+VERDICT_UNESTABLISHED = "unestablished"
 VERDICT_NEEDS_INSTALLATION = "needs-installation"
 VERDICT_UNKNOWN = "unknown"
 
 LAUNCH_VERDICTS = (
     VERDICT_LAUNCHABLE,
-    VERDICT_NOT_ACCEPTED,
     VERDICT_ENTRY_NOT_ACCEPTED,
+    VERDICT_UNESTABLISHED,
     VERDICT_NEEDS_INSTALLATION,
     VERDICT_UNKNOWN,
 )
+# The three verdicts that name the entry that would run, and the two that may
+# state what its reading established it boots.
+_ENTRY_VERDICTS = (VERDICT_LAUNCHABLE, VERDICT_ENTRY_NOT_ACCEPTED, VERDICT_UNESTABLISHED)
+_BOOT_VERDICTS = (VERDICT_LAUNCHABLE, VERDICT_UNESTABLISHED)
 
 # The per-entry half of a launchability answer, three statements apart. For a
 # libretro entry the extension list is a CLAIM, not a gate: RetroArch checks
 # nothing on a direct load and hands the file to the core, so a file outside
-# the claims is attempted, never refused — stated, because a client deciding
-# what to bake should know the claim is absent. Archives are the exception
+# the claims is attempted, never refused — and whether the core reads it is
+# something nobody established, so it answers unestablished with the claim's
+# absence stated (#776 D10). Archives are the exception
 # that runs through RetroArch's own hands: a container the core does not
 # claim is opened and searched for a file matching the claims
 # (task_content.c:1325-1358 @ a79435a) — what is inside is something atlas
@@ -17984,6 +20008,18 @@ LAUNCH_VERDICTS = (
 CAVEAT_ENTRY_FORMAT_UNCLAIMED = "entry-format-unclaimed"
 CAVEAT_ARCHIVE_CONTENTS_UNREAD = "archive-contents-unread"
 CAVEAT_ENTRY_FORMAT_UNESTABLISHED = "entry-format-unestablished"
+# Two more statements a standalone card makes (issue #618). A loader that
+# takes the extension and then reads the file's content — a disc's magic, a
+# WAD's header, a playlist's entries — has passed the file only as far as the
+# card reads it, so the launchable verdict says the content was not read. And
+# an extension the builds a card serves disagree on is taken on one machine and
+# refused on the next, which is neither a refusal nor a take: unestablished,
+# under a code of its own that names the reason.
+# A standalone loader that opens archives itself (issue #744) loads what it
+# finds inside a taken one, so that take states archive-contents-unread, as
+# RetroArch's archive hands do, rather than the content statement.
+CAVEAT_ENTRY_FORMAT_CONTENT_UNREAD = "entry-format-content-unread"
+CAVEAT_ENTRY_FORMAT_BUILD_DEPENDENT = "entry-format-build-dependent"
 
 _ENTRY_ACCEPTS = "accepts"
 _ENTRY_REFUSES = "refuses"
@@ -17991,44 +20027,174 @@ _ENTRY_UNESTABLISHED = "unestablished"
 
 
 @dataclass(frozen=True, slots=True)
-class LaunchabilityAnswer:
-    """Whether one file launches as one system's content here — and why not, when not.
+class Installer:
+    """One emulator that installs a file the ``needs-installation`` verdict was given for (issue #717).
 
-    ``extension`` is the token ES-DE would derive from the file
-    (:func:`atlas.esde.esde_extension` — from the last dot, case preserved),
-    stated on every verdict so a 'no' shows the exact string that missed.
-    ``accepted`` is the system's declared list verbatim, empty where nothing
-    was read. ``entry`` is the launch entry that would run — the frontend's
-    own selection hierarchy applied, per-game override first — stated on the
-    two verdicts where one exists: ``launchable``, and ``entry-not-accepted``,
-    where the entry *is* the finding. ``alternatives`` travels with the
-    latter alone: the labels of the declared entries established to take the
-    file, which is one of the two remedies that verdict leaves open.
+    The emulator is named by the install-first record, which is world
+    knowledge; the entry is read off this machine's catalogue, so a client
+    can say "install it in RPCS3 first" and check that RPCS3 is there in one
+    step.
+    """
+
+    emulator: str
+    """The installing emulator, by the token ES-DE's own commands spell it with (the ``X`` of ``%EMULATOR_X%``) — the
+    spelling a standalone catalogue entry's ``emulator`` carries, so the two join on it.
+    """
+    entry: EmulatorEntry | None = None
+    """The system's declared entry that runs this emulator, with its availability — the one the frontend's own
+    selection hierarchy puts first where several do — and ``None`` where the system declares none.
+    """
+
+
+@dataclass(frozen=True, slots=True)
+class Boot:
+    """What the judged entry boots from the file, read the way its emulator boots it (issue #618).
+
+    Stated only where atlas reads the emulator's own boot for that entry —
+    RPCS3's, for the entries that hand it the file's path — so a client can
+    place or bake exactly what the emulator starts.
+    """
+
+    file: str
+    """The path the emulator's loader is handed, in the emulator's own spelling: for RPCS3 the boot file it picks
+    inside a directory, made absolute as RPCS3 makes it and with no link resolved, or the file itself.
+    """
+    disc_root: str | None = None
+    """What the emulator mounts as the disc: for RPCS3 the directory holding ``PS3_DISC.SFB``, or the image itself
+    for an ISO — ``None`` for a game that boots without a disc.
+    """
+
+
+@dataclass(frozen=True, slots=True)
+class LaunchabilityAnswer:
+    """Whether the emulator that would run starts one path as one system's content here — and why not, when not.
+
+    The question is the emulator's, never whether ES-DE's scan lists the path
+    (#776 D1): the entry that would run — the frontend's own selection
+    hierarchy applied, per-game override first — is judged on what it is
+    handed. ``entry`` is that entry, stated on the three verdicts about it:
+    ``launchable``, ``entry-not-accepted``, where the entry *is* the finding,
+    and ``unestablished``, where its reading ended without either.
+    ``alternatives`` travels with ``entry-not-accepted`` alone: the labels of
+    the declared entries established to take the path, which is one of the
+    two remedies that verdict leaves open. ``installers`` travels with
+    ``needs-installation`` alone, whose remedy it is, and is ``None`` on every
+    other verdict. ``boots`` travels with ``launchable`` and ``unestablished``,
+    and only where atlas read the judged entry's own boot of the path.
+    ``opens`` travels with the three verdicts that name an entry, and only
+    where atlas read what that entry's emulator opens through the file (issue
+    #716) — on ``entry-not-accepted`` it lists what the emulator got to before
+    it stopped, and the file it stopped at.
+
+    ``extension`` and ``accepted`` are stated on every verdict: the token
+    ES-DE derives from the path and the system's accept-list. The list is the
+    frontend's side and is never weighed in the verdict; where ES-DE's scan
+    would not list the path under its name, ``frontend-name-unscanned`` among
+    the caveats names every token that would make it (D2, D4).
     """
 
     verdict: str
-    """Whether this file launches as this system's content here, and why not when not —
+    """Whether the emulator that would run starts this path as this system's content here, and why not when not —
     one of :data:`LAUNCH_VERDICTS`, which never collapse into one another.
     """
     extension: str
-    """The token ES-DE would derive from the file, from the last dot with case preserved
-    — stated on every verdict, so a no shows the exact string that missed.
+    """The token ES-DE derives from the path, from the last dot with case preserved — the name ES-DE's scan
+    compares against ``accepted``, stated on every verdict.
     """
     accepted: tuple[str, ...] = ()
-    """The system's declared accept-list verbatim, and empty where nothing was read."""
+    """The system's declared accept-list verbatim — what ES-DE's scan lists, never what decides the verdict — and
+    empty where nothing was read."""
     entry: EmulatorEntry | None = None
-    """The launch entry that would run, the frontend's own selection hierarchy applied —
-    stated on the two verdicts where one exists, and ``None`` on the others.
+    """The launch entry that would run, the frontend's own selection hierarchy applied — stated on the three verdicts
+    about it, and ``None`` on the others.
     """
     alternatives: tuple[str, ...] = ()
-    """The labels of the declared entries established to take this file — one of the two
+    """The labels of the declared entries established to take this path — one of the two
     remedies the entry-not-accepted verdict leaves open, and empty on every other.
+    """
+    installers: tuple[Installer, ...] | None = None
+    """The emulators that install this file, in the order the install-first record names them — on the
+    needs-installation verdict alone, where an empty tuple says that no emulator RetroDECK or EmuDeck sets up
+    installs it, and ``None`` on every other.
+    """
+    boots: Boot | None = None
+    """What the judged entry boots from this path — on a launchable or an unestablished verdict whose entry atlas read
+    the emulator's own boot for, and ``None`` everywhere else, including every entry whose emulator's boot atlas does
+    not read.
+    """
+    opens: tuple[Opened, ...] | None = None
+    """The files the judged entry's emulator opens through this file, in the order it opens them — on the three
+    verdicts that name an entry, where atlas reads that emulator's open of the file, and ``None`` everywhere else,
+    including every entry whose emulator's open atlas does not read and a file atlas could not read.
     """
     sources: tuple[str, ...] = ()
     caveats: tuple[Caveat, ...] = ()
     """Every degradation of this answer, stated structurally so a client branches on the
     code rather than on prose.
     """
+    resolution: SystemResolution | None = None
+    """How the system this question named was resolved here (#784 D44, D52): how it ended, the system it
+    answered for, the relation, and the table's translation of the asked pairs — or the candidates where
+    several answer.
+    """
+
+    def __post_init__(self) -> None:
+        # None and the empty tuple are two statements: "not this verdict's
+        # question" and "nothing here installs it". Only needs-installation
+        # asks the question, so every other verdict carries None.
+        if (self.installers is not None) != (self.verdict == VERDICT_NEEDS_INSTALLATION):
+            raise ValueError(
+                "LaunchabilityAnswer: installers stand exactly where the verdict is needs-installation"
+            )
+        # What an entry boots is a statement about a launch that may happen: a
+        # refusal launches nothing, and a verdict naming no entry has nothing to
+        # boot; an unestablished reading keeps what it did establish (#776 D9).
+        if self.boots is not None and (self.verdict not in _BOOT_VERDICTS or self.entry is None):
+            raise ValueError(
+                "LaunchabilityAnswer: boots stand only on a launchable or unestablished verdict about an entry"
+            )
+        # What an emulator opens is a statement about an entry: every verdict
+        # that names one may carry it, a refusal included, and no other.
+        if self.opens is not None and (self.verdict not in _ENTRY_VERDICTS or self.entry is None):
+            raise ValueError("LaunchabilityAnswer: opens stand only on a verdict about an entry")
+        installed = (installer.entry for installer in self.installers or ())
+        _check_entries_name_systems("LaunchabilityAnswer", (self.entry, *installed), self.resolution)
+
+
+@dataclass(frozen=True, slots=True)
+class SavePortabilityAnswer:
+    """Whether the target entry reads what the source entry wrote, part by part (#577).
+
+    ``verdict`` is the most severe verdict of the parts (D9) — never milder than
+    ``unestablished`` where the answer has no part to judge or a caveat says a
+    part could not be told apart. ``source`` and ``target`` are the two entries
+    the labels named, ``None`` where a label names none. How the parts are found
+    and judged is :mod:`atlas.save_portability`'s.
+    """
+
+    verdict: str
+    """The pair's summary, one of :data:`~atlas.save_portability.PORTABILITY_VERDICTS`: the most severe of the parts."""
+    source: EmulatorEntry | None = None
+    """The entry that wrote the save, and ``None`` where its label is not in the catalogue."""
+    target: EmulatorEntry | None = None
+    """The entry that would read it, and ``None`` where its label is not in the catalogue."""
+    parts: tuple[SavePart, ...] = ()
+    """One entry per part of the source's save, in the order its save answer states them."""
+    sources: tuple[str, ...] = ()
+    caveats: tuple[Caveat, ...] = ()
+    """Every degradation of this answer, stated structurally so a client branches on the code rather than on prose."""
+    resolution: SystemResolution | None = None
+    """How the system this question named was resolved here (#784 D44, D52): how it ended, the system it
+    answered for, the relation, and the table's translation of the asked pairs — or the candidates where
+    several answer.
+    """
+
+    def __post_init__(self) -> None:
+        if self.verdict not in PORTABILITY_VERDICTS:
+            raise ValueError(
+                f"SavePortabilityAnswer: verdict must be one of {PORTABILITY_VERDICTS}, got {self.verdict!r}"
+            )
+        _check_entries_name_systems("SavePortabilityAnswer", (self.source, self.target), self.resolution)
 
 
 @dataclass(frozen=True, slots=True)
@@ -18053,6 +20219,14 @@ class LaunchCommandAnswer:
     """Every degradation of this answer, its refusal among them, stated structurally so a client branches on the
     code rather than on prose.
     """
+    resolution: SystemResolution | None = None
+    """How the system this question named was resolved here (#784 D44, D52): how it ended, the system it
+    answered for, the relation, and the table's translation of the asked pairs — or the candidates where
+    several answer.
+    """
+
+    def __post_init__(self) -> None:
+        _check_entries_name_systems("LaunchCommandAnswer", (self.entry,), self.resolution)
 
 
 # Flatpak's per-app overrides are GKeyFile INI, and only the environment they
@@ -18234,7 +20408,7 @@ def _flatpak_environment(
     """
     files = _flatpak_override_files(machine, home, app_id)
     return _flatpak_environment_from(
-        tuple((path, machine.read_text(path).text) for path in files)
+        tuple((path, _read_text_once(machine, path).text) for path in files)
     )
 
 
@@ -18590,14 +20764,14 @@ def _flatpak_query_context(machine: Machine, home: str, app_id: str) -> _Flatpak
     """
     deploy = _running_deploy(machine, home, app_id)
     files = _flatpak_override_files_for(deploy, home, app_id)
-    texts = tuple((path, machine.read_text(path).text) for path in files)
+    texts = tuple((path, _read_text_once(machine, path).text) for path in files)
     sandbox, sources = _sandbox_from_environment(
         machine, home, app_id, _flatpak_environment_from(texts)
     )
     metadata: tuple[tuple[str, str | None], ...] = ()
     if deploy is not None:
         metadata_path = os.path.join(os.path.dirname(deploy.files), "metadata")
-        metadata = ((metadata_path, machine.read_text(metadata_path).text),)
+        metadata = ((metadata_path, _read_text_once(machine, metadata_path).text),)
     base_table, effective_table = _merge_filesystems(metadata, texts)
     return _FlatpakQueryContext(
         sandbox=sandbox,
@@ -18678,6 +20852,17 @@ def _embedded_catalogue_layer_once(machine: Machine, appimage_path: str, entry: 
     return once(("es_systems_embedded", id(machine), appimage_path, entry), read_and_parse)
 
 
+def _read_text_once(machine: Machine, path: str) -> ReadResult:
+    """*path*'s read, once per question — every route that needs the file reads the same revision.
+
+    The arrangement marker, the companion cfg, the backend checkout's HEAD and
+    the Flatpak override files are each read by more than one route a single
+    question takes (the answer and the catalogue reading behind
+    ``system-unknown``, #784 D53); one read keeps them one revision.
+    """
+    return once(("read_text", id(machine), path), lambda: machine.read_text(path))
+
+
 def _esde_settings_once(machine: Machine, path: str) -> tuple[ReadResult, Mapping[str, str] | None]:
     """ES-DE's ``es_settings.xml`` → ``(read, settings)``, read and parsed once per question.
 
@@ -18699,7 +20884,7 @@ def _esde_settings_once(machine: Machine, path: str) -> tuple[ReadResult, Mappin
     return once(("es_settings", id(machine), path), read_and_parse)
 
 
-def _catalogue_unread_caveat(system: str | None = None) -> tuple[Caveat, ...]:
+def _catalogue_unread_caveat(system: SystemPair | None = None) -> tuple[Caveat, ...]:
     """The caveat for a catalogue that could not be read — the same fact as the firmware route's.
 
     One fact, one code: ``firmware_for_system`` already states this exact
@@ -18715,12 +20900,12 @@ def _catalogue_unread_caveat(system: str | None = None) -> tuple[Caveat, ...]:
             "the frontend's emulator catalogue could not be read, so which emulators this "
             "installation knows is unknown — this answer is empty because atlas could not look, "
             "not because nothing is there",
-            {"system": system} if system is not None else {},
+            {"source": system[0], "key": system[1]} if system is not None else {},
         ),
     )
 
 
-def _catalogue_exclusive_caveat(path: str, system: str | None = None) -> tuple[Caveat, ...]:
+def _catalogue_exclusive_caveat(path: str, system: SystemPair | None = None) -> tuple[Caveat, ...]:
     """The custom catalogue declared itself exclusive — a statement, not a degradation.
 
     ES-DE honors a document-level ``<loadExclusive/>`` only in the custom
@@ -18738,9 +20923,18 @@ def _catalogue_exclusive_caveat(path: str, system: str | None = None) -> tuple[C
             f"the custom es_systems.xml at {path} carries a document-level <loadExclusive/>, so "
             "the frontend loads it alone and the bundled catalogue is not loaded — this "
             "enumeration is the custom layer only, and it is the complete catalogue in force",
-            {"system": system} if system is not None else {},
+            {"source": system[0], "key": system[1]} if system is not None else {},
         ),
     )
+
+
+# The statements an ES-DE frontend's answers make about the state of its
+# catalogue as a whole, whichever system was asked.
+_CATALOGUE_STATUS_CODES = (
+    CAVEAT_EMULATOR_CATALOGUE_EXCLUSIVE,
+    CAVEAT_EMULATOR_CATALOGUE_UNREADABLE,
+    HEALTH_ISSUE_CATALOGUE_INVALID,
+)
 
 
 # What an exclusive answer rests on: the one layer that was read. Module-level
@@ -18751,7 +20945,7 @@ _CATALOGUE_SOURCE_EXCLUSIVE = (
 
 
 def _rom_path_undeclared_caveat(
-    system: str, declaration: SystemDeclaration | None
+    system: SystemPair, declaration: SystemDeclaration | None
 ) -> tuple[Caveat, ...]:
     """A read catalogue that names no directory for this system.
 
@@ -18761,9 +20955,9 @@ def _rom_path_undeclared_caveat(
     that this catalogue states no directory.
     """
     subject = (
-        f"declares no system {system!r}"
+        f"declares no system {spelled(system)}"
         if declaration is None
-        else f"declares {system!r} without a <path>"
+        else f"declares {spelled(system)} without a <path>"
     )
     return (
         Caveat(
@@ -18771,12 +20965,12 @@ def _rom_path_undeclared_caveat(
             f"the frontend's catalogue was read and {subject}, so where its ROMs live is not "
             "something this machine states — the answer is empty because the declaration is, "
             "not because atlas could not look",
-            {"system": system},
+            {"source": system[0], "key": system[1]},
         ),
     )
 
 
-def _rom_path_unresolved_caveat(system: str, declared: str, rom_directory: str) -> tuple[Caveat, ...]:
+def _rom_path_unresolved_caveat(system: SystemPair, declared: str, rom_directory: str) -> tuple[Caveat, ...]:
     """A configured ROM directory that is not a path a ``%ROMPATH%`` can be resolved against.
 
     One fact and one code, now that the other reasons have theirs: the
@@ -18796,16 +20990,16 @@ def _rom_path_unresolved_caveat(system: str, declared: str, rom_directory: str) 
     return (
         Caveat(
             CAVEAT_ROM_PATH_UNRESOLVED,
-            f"the catalogue declares {system!r} at {declared!r}, and ES-DE's ROMDirectory is "
+            f"the catalogue declares {spelled(system)} at {declared!r}, and ES-DE's ROMDirectory is "
             f"{rom_directory!r}, which is not an absolute path — atlas states no directory rather "
             "than guessing one, because a ROM directory guessed wrong is a real directory the "
             "caller would go looking in",
-            {"system": system, "declared": declared, "configured": rom_directory},
+            {"source": system[0], "key": system[1], "declared": declared, "configured": rom_directory},
         ),
     )
 
 
-def _settings_unreadable_caveat(system: str, path: str, status: str) -> tuple[Caveat, ...]:
+def _settings_unreadable_caveat(system: SystemPair, path: str, status: str) -> tuple[Caveat, ...]:
     """The frontend's settings are there and atlas could not read them.
 
     A statement about atlas, not about the machine, and the reason it is
@@ -18817,9 +21011,9 @@ def _settings_unreadable_caveat(system: str, path: str, status: str) -> tuple[Ca
         Caveat(
             CAVEAT_FRONTEND_SETTINGS_UNREADABLE,
             f"the frontend's settings at {path} exist and could not be read ({status}), so what "
-            f"they say about {system!r}'s ROM directory is unknown — atlas states none rather "
+            f"they say about {spelled(system)}'s ROM directory is unknown — atlas states none rather "
             "than the default, which only applies to a file that sets nothing",
-            {"system": system, "path": path, "status": status},
+            {"source": system[0], "key": system[1], "path": path, "status": status},
         ),
     )
 
@@ -18862,6 +21056,11 @@ def _per_game_alternative_emulator_caveat(per_game: Mapping[str, str]) -> Caveat
     )
 
 
+def _spec_system(spec: EmulatorSpec) -> SystemPair:
+    """The system a catalogue entry belongs to, as the pair the installation names it by."""
+    return (spec.catalogue_source, spec.system)
+
+
 def _foreign_core_of(kind: str, command: str) -> str | None:
     """The core file this launch hands RetroArch, or ``None`` where it is not such an entry.
 
@@ -18876,7 +21075,7 @@ def _foreign_core_of(kind: str, command: str) -> str | None:
     return foreign_core_file(command)
 
 
-def _foreign_core_caveat(label: str, system: str, core_file: str) -> Caveat:
+def _foreign_core_caveat(label: str, system: SystemPair, core_file: str) -> Caveat:
     """What a ``retroarch-foreign-core`` entry states about itself, wherever it is enumerated.
 
     Rides the entry rather than the answer wherever a list of entries is the
@@ -18898,7 +21097,7 @@ def _foreign_core_caveat(label: str, system: str, core_file: str) -> Caveat:
         f"{label} hands RetroArch {core_file}, a core file this host cannot load — its name "
         "carries another platform's suffix, so this entry launches neither a core nor an "
         "emulator of its own",
-        {"core_file": core_file, "label": label, "system": system},
+        {"core_file": core_file, "label": label, "source": system[0], "key": system[1]},
     )
 
 
@@ -18928,7 +21127,7 @@ def _foreign_core_unresolved(spec: EmulatorSpec, core_file: str, reads: str) -> 
         f"has: the entry hands RetroArch {core_file}, a core file this host cannot load — its "
         "name carries another platform's suffix — so no emulator of its own is launched here "
         "to read any",
-        {"core_file": core_file, "label": spec.label, "system": spec.system},
+        {"core_file": core_file, "label": spec.label, "source": spec.catalogue_source, "key": spec.system},
     )
 
 
@@ -19098,6 +21297,31 @@ class _RulesFile(NamedTuple):
     text: str | None
 
 
+class _BlobHashes:
+    """The git blob hashes one handle keeps between questions, each under the stat identity of the file it came from.
+
+    The same keeping rule as :class:`_FindRulesFiles`: every ask stats the
+    file, a changed or replaced one is hashed again, and a machine that cannot
+    stamp hashes every time.
+    """
+
+    def __init__(self, machine: Machine) -> None:
+        self._machine = machine
+        self._held: dict[str, tuple[FileStamp, str | None]] = {}
+
+    def hash(self, path: str) -> str | None:
+        """The git blob hash of the file at *path*, links followed — ``None`` where it cannot be read."""
+        machine = self._machine
+        stamp = machine.file_stamp(path) if isinstance(machine, StampingMachine) else None
+        held = self._held.get(path)
+        if stamp is not None and held is not None and held[0] == stamp:
+            return held[1]
+        digest = machine.file_digest(path, DIGEST_GIT_BLOB)
+        if stamp is not None:
+            self._held[path] = (stamp, digest)
+        return digest
+
+
 class _FindRulesFiles:
     """The find-rules parses one handle keeps between questions, and the layers ES-DE composes out of them.
 
@@ -19209,14 +21433,14 @@ def _own_caveats(spec: EmulatorSpec) -> tuple[Caveat, ...]:
     core_file = _foreign_core_of(spec.kind, spec.command)
     caveats: list[Caveat] = []
     if core_file is not None:
-        caveats.append(_foreign_core_caveat(spec.label, spec.system, core_file))
+        caveats.append(_foreign_core_caveat(spec.label, _spec_system(spec), core_file))
     return tuple(caveats)
 
 
 def _firmware_catalogue_entries(
     host: "_CatalogueHost",
     by_system: Mapping[str, SystemDeclaration],
-    system: str,
+    system: SystemPair,
     selections: GamelistSelections,
 ) -> tuple[CatalogueEntry, ...]:
     """The catalogue's emulator list for *system*, shaped for the firmware seam.
@@ -19290,7 +21514,7 @@ _NO_GAMELIST_SELECTIONS = GamelistSelections(system_label=None, per_game={})
 
 def _firmware_catalogues(
     host: "_CatalogueHost", by_system: Mapping[str, SystemDeclaration]
-) -> dict[str, Catalogue]:
+) -> dict[SystemPair, Catalogue]:
     """The catalogue an inventory is informed by: one enumeration per system it can use.
 
     Only the systems a packaged standalone card answers for
@@ -19303,13 +21527,12 @@ def _firmware_catalogues(
     """
     wanted = carded_systems()
     return {
-        system: Catalogue(
-            entries=_firmware_catalogue_entries(
-                host, by_system, system, _NO_GAMELIST_SELECTIONS
-            )
+        pair: Catalogue(
+            entries=_firmware_catalogue_entries(host, by_system, pair, _NO_GAMELIST_SELECTIONS)
         )
         for system in by_system
         if system in wanted
+        for pair in (catalogue_pair(host.catalogue_columns, system),)
     }
 
 
@@ -19599,14 +21822,19 @@ class RomPlacement:
     """Every degradation of this answer, and on an absent ``dir`` the statement of which
     kind of unresolved it is.
     """
+    resolution: SystemResolution | None = None
+    """How the system this question named was resolved here (#784 D44, D52): how it ended, the system it
+    answered for, the relation, and the table's translation of the asked pairs — or the candidates where
+    several answer.
+    """
 
 
 @dataclass(frozen=True, slots=True)
 class SystemRomPlacement:
     """One system of a :class:`RomLocationsAnswer` and where its ROMs live."""
 
-    system: str
-    """The system, in the catalogue's own spelling, as the systems answer lists it."""
+    system: SystemPair
+    """The system as the systems answer lists it, the (source, key) pair this installation names it by."""
     placement: RomPlacement
     """Exactly the placement the per-system ROM question answers for this system, caveats included."""
 
@@ -19618,9 +21846,9 @@ class RomLocationsAnswer:
     The bulk form of :class:`RomPlacement` for a client that needs every ROM
     folder at once: one entry per system the systems answer lists, in its
     order, each carrying the placement the per-system question gives. What
-    the systems answer states about the catalogue as a whole — what was read,
-    and on an empty answer whether the catalogue declares no systems or could
-    not be read — is stated once here rather than inferred from the entries.
+    the systems answer states about the installation as a whole — what was
+    read, and on an empty answer which empty it is — is stated once here
+    rather than inferred from the entries.
     """
 
     placements: tuple[SystemRomPlacement, ...] = ()
@@ -19629,18 +21857,26 @@ class RomLocationsAnswer:
     """
     sources: tuple[str, ...] = ()
     caveats: tuple[Caveat, ...] = ()
-    """The systems answer's caveats: every degradation of the catalogue as a whole,
-    and on an empty answer the statement of whether the catalogue declares no
-    systems or could not be read.
+    """The systems answer's caveats: every degradation of its list as a whole, and
+    on an empty answer the statement of which empty it is, as the systems answer
+    states it.
     """
 
 
 def _declared_entries(
-    by_system: Mapping[str, SystemDeclaration], system: str
+    by_system: Mapping[str, SystemDeclaration], system: SystemPair
 ) -> tuple[EmulatorSpec, ...]:
-    """The launch entries a read catalogue declares for *system* — none if it declares no such system."""
-    declaration = by_system.get(system)
-    return () if declaration is None else declaration.entries
+    """The launch entries a read catalogue declares for *system* — none if ES-DE loads no declaration of it.
+
+    Each entry names its system by the pair the installation names it by, so
+    a RetroDECK-only system's entries say so (#784 D47).
+    """
+    declaration = loaded_declaration(by_system, system[1])
+    if declaration is None:
+        return ()
+    return tuple(
+        cast(EmulatorSpec, _dc_replace(spec, catalogue_source=system[0])) for spec in declaration.entries
+    )
 
 
 class EmulatorEntry:
@@ -19664,9 +21900,13 @@ class EmulatorEntry:
         self._launch = launch
 
     @property
-    def system(self) -> str:
-        """The system this entry launches, in the catalogue's own spelling."""
-        return self._spec.system
+    def system(self) -> SystemPair | None:
+        """The system this entry launches, as the (source, key) pair the installation names it by
+        (#784 D47) — the catalogue's own name in its own source, or, on an entry derived from the
+        installed cores, the system it was asked under; ``None`` exactly on an entry of a shared
+        answer, which several systems give alike and which names none of them (#784 D65 e).
+        """
+        return _spec_system(self._spec)
 
     @property
     def label(self) -> str:
@@ -19809,16 +22049,32 @@ class EmulatorEntry:
         answer is the one without them, with an ``appended-config-not-read``
         note saying the redirect does not apply.
         """
+        return self._keyed_savefile_location(None, content_path=content_path, cwd=cwd, appendconfig=appendconfig)
+
+    def _keyed_savefile_location(
+        self,
+        asked: tuple[AskedPair, ...] | None,
+        *,
+        content_path: str | None,
+        cwd: str | None,
+        appendconfig: Sequence[str],
+    ) -> SavefilePlacement | Unresolved:
+        """:meth:`savefile_location` with the ES-DE names a save record is keyed by, where the asker named them.
+
+        ``None`` keys the record by the entry's own system. The portability
+        question passes the names its asked pairs give, so ``("esde", "gb")``
+        asked on a bare RetroArch keys both entries' records by gb.
+        """
         checked_cwd(cwd)
         files = checked_appendconfig(appendconfig)
         if files and self._spec.kind != KIND_LIBRETRO:
             return _savefile_with_appended_not_read(
                 self._installation.entry_savefile_location(
-                    self._spec, self._caveats, content_path=content_path, cwd=cwd
+                    self._spec, self._caveats, content_path=content_path, cwd=cwd, asked=asked
                 )
             )
         return self._installation.entry_savefile_location(
-            self._spec, self._caveats, content_path=content_path, cwd=cwd, appendconfig=files
+            self._spec, self._caveats, content_path=content_path, cwd=cwd, appendconfig=files, asked=asked
         )
 
     @one_question
@@ -19907,34 +22163,67 @@ def _systems_with_caveats(answer: SystemsAnswer, caveats: tuple[Caveat, ...]) ->
     return cast(SystemsAnswer, _dc_replace(answer, caveats=caveats))
 
 
-def _rom_placement_with_caveats(answer: RomPlacement, caveats: tuple[Caveat, ...]) -> RomPlacement:
-    """*answer* with *caveats* as its caveat list — ``dataclasses.replace`` behind a concrete signature."""
-    return cast(RomPlacement, _dc_replace(answer, caveats=caveats))
+def _rom_placement_with_caveats(
+    answer: RomPlacement, caveats: tuple[Caveat, ...], resolution: SystemResolution | None = None
+) -> RomPlacement:
+    """*answer* with *caveats* as its caveat list, and the resolution of its system where one is given."""
+    if resolution is None:
+        return cast(RomPlacement, _dc_replace(answer, caveats=caveats))
+    return cast(RomPlacement, _dc_replace(answer, caveats=caveats, resolution=resolution))
 
 
-def _catalogue_with_caveats(answer: CatalogueAnswer, caveats: tuple[Caveat, ...]) -> CatalogueAnswer:
-    """*answer* with *caveats* as its caveat list — ``dataclasses.replace`` behind a concrete signature."""
-    return cast(CatalogueAnswer, _dc_replace(answer, caveats=caveats))
+def _catalogue_with_caveats(
+    answer: CatalogueAnswer, caveats: tuple[Caveat, ...], resolution: SystemResolution | None = None
+) -> CatalogueAnswer:
+    """*answer* with *caveats* as its caveat list, and the resolution of its system where one is given."""
+    if resolution is None:
+        return cast(CatalogueAnswer, _dc_replace(answer, caveats=caveats))
+    return cast(CatalogueAnswer, _dc_replace(answer, caveats=caveats, resolution=resolution))
+
+
+def _portability_with_caveats(
+    answer: SavePortabilityAnswer, caveats: tuple[Caveat, ...], resolution: SystemResolution | None = None
+) -> SavePortabilityAnswer:
+    """*answer* with *caveats* as its caveat list, and the resolution of its system where one is given."""
+    if resolution is None:
+        return cast(SavePortabilityAnswer, _dc_replace(answer, caveats=caveats))
+    return cast(SavePortabilityAnswer, _dc_replace(answer, caveats=caveats, resolution=resolution))
 
 
 def _launchable_with_caveats(
-    answer: LaunchabilityAnswer, caveats: tuple[Caveat, ...]
+    answer: LaunchabilityAnswer, caveats: tuple[Caveat, ...], resolution: SystemResolution | None = None
 ) -> LaunchabilityAnswer:
-    """*answer* with *caveats* as its caveat list — ``dataclasses.replace`` behind a concrete signature."""
-    return cast(LaunchabilityAnswer, _dc_replace(answer, caveats=caveats))
+    """*answer* with *caveats* as its caveat list, and the resolution of its system where one is given."""
+    if resolution is None:
+        return cast(LaunchabilityAnswer, _dc_replace(answer, caveats=caveats))
+    return cast(LaunchabilityAnswer, _dc_replace(answer, caveats=caveats, resolution=resolution))
+
+
+def _noted(notes: tuple[Caveat, ...], caveats: tuple[Caveat, ...]) -> tuple[Caveat, ...]:
+    """*caveats* led by the resolution's *notes*, a note the answer states itself left to the answer's own place.
+
+    A question that states ``system-unknown`` in its own words keeps that
+    statement where it stands; the resolution's copy of it is not said twice
+    (#784 D53, :func:`atlas.firmware.stated_once`).
+    """
+    own = stated_once(caveats)
+    fresh = stated_once((*own, *notes))[len(own) :]
+    return (*fresh, *own)
 
 
 def _launch_command_with_caveats(
-    answer: LaunchCommandAnswer, caveats: tuple[Caveat, ...]
+    answer: LaunchCommandAnswer, caveats: tuple[Caveat, ...], resolution: SystemResolution | None = None
 ) -> LaunchCommandAnswer:
-    """*answer* with *caveats* as its caveat list — ``dataclasses.replace`` behind a concrete signature."""
-    return cast(LaunchCommandAnswer, _dc_replace(answer, caveats=caveats))
+    """*answer* with *caveats* as its caveat list, and the resolution of its system where one is given."""
+    if resolution is None:
+        return cast(LaunchCommandAnswer, _dc_replace(answer, caveats=caveats))
+    return cast(LaunchCommandAnswer, _dc_replace(answer, caveats=caveats, resolution=resolution))
 
 
 def _chosen_entry(
-    entries: tuple[EmulatorEntry, ...], label: str | None, system: str
+    entries: tuple[EmulatorEntry, ...], label: str | None, system: SystemPair
 ) -> EmulatorEntry | Caveat | None:
-    """The entry a launch command is asked of: the one *label* names, or the frontend's first.
+    """The entry a launch command or a launchability verdict is about: the one *label* names, or the frontend's first.
 
     ``None`` where there are no entries at all — the catalogue answer's own
     caveats say why — and ``launch-command-label-unknown`` where there are and
@@ -19951,9 +22240,36 @@ def _chosen_entry(
             return entry
     return Caveat(
         CAVEAT_LAUNCH_COMMAND_LABEL_UNKNOWN,
-        f"no catalogue entry of system {system!r} is labelled {label!r}",
-        {"system": system, "label": label},
+        f"no catalogue entry of system {spelled(system)} is labelled {label!r}",
+        {"source": system[0], "key": system[1], "label": label},
     )
+
+
+def _blank_commands(system: SystemPair, declaration: SystemDeclaration | None) -> tuple[Caveat, ...]:
+    """Why a system ES-DE loads lists no entry, where every command it keeps is blank — else nothing (#784 D60).
+
+    *declaration* is the one ES-DE loads
+    (:func:`atlas.esde.loaded_declaration`), so a declaration with no entry
+    here is one whose kept commands are all blank.
+
+    ES-DE keeps a ``<command>`` whatever its text (``SystemData.cpp:1067-1070``
+    @ v3.4.1), so such a system loads and is held; atlas states no entry for a
+    command that names nothing, and what the frontend does with one is not
+    evaluated — ``launch-resolution-unsupported`` in its one-command form says
+    so, rather than an empty answer saying nothing.
+    """
+    stated: tuple[Caveat, ...] = ()
+    if declaration is not None and not declaration.entries:
+        stated = (
+            Caveat(
+                CAVEAT_LAUNCH_RESOLUTION_UNSUPPORTED,
+                f"every <command> system {spelled(system)} keeps is blank — ES-DE loads the system with a launch "
+                "command that names nothing, so no entry is stated, and what the frontend does with a blank "
+                "command is not evaluated here",
+                {},
+            ),
+        )
+    return stated
 
 
 class _EntryCoreReader:
@@ -19977,11 +22293,13 @@ class _EntryCoreReader:
         cfg_sandbox: "Callable[[], tuple[_Sandbox, tuple[str, ...]]]",
         *,
         findings: "Callable[[ReadStatus], list[Caveat]] | None" = None,
+        retroarch_config_dir: str | None = None,
     ) -> None:
         self._machine = machine
         self._cfg_path = cfg_path
         self._cfg_sandbox = cfg_sandbox
         self._findings = findings
+        self._retroarch_config_dir = retroarch_config_dir
         self._context: tuple[_Sandbox, str | None] | None = None
         self._infos: dict[str, CoreInfo | None] = {}
         self.sources: tuple[str, ...] = ()
@@ -20004,71 +22322,405 @@ class _EntryCoreReader:
         self._infos[entry.core_so] = info
         return info
 
+    def option(
+        self, entry: EmulatorEntry, content_path: str, key: str, default: str
+    ) -> tuple[str | None, tuple[str, ...], tuple[Caveat, ...]]:
+        """One core option for a launch of *content_path*, read over the files RetroArch reads — ``None`` unread.
 
-def _loader_archive_token(extension: str) -> bool:
-    """Whether RetroArch's loader treats this extension as a compressed container.
+        The chain is the one the firmware route walks
+        (:func:`_firmware_core_options`) over this answer's own cfg snapshot,
+        with the game and folder ``.opt`` layers the content keys. The
+        per-core files are named for the core's ``library_name``, so a core
+        that could not be probed leaves the option unread; a key no file
+        states takes the default the core registers, or *default*.
+        """
+        info = self(entry)
+        if info is None or self._context is None or self._retroarch_config_dir is None:
+            return None, (), ()
+        sandbox, global_text = self._context
+        lookup = _core_path_from(sandbox, global_text, entry.core_so or "")
+        chain = _firmware_core_options(
+            sandbox,
+            global_text,
+            cfg_label=os.path.basename(self._cfg_path),
+            retroarch_config_dir=self._retroarch_config_dir,
+            core_dir=lookup.cores_dir,
+        )
+        registered = info.options.get(key) if info.options is not None else None
+        _, dir_name, rom_stem = split_content_path(content_path)
+        value, provenance, _, _ = core_options_value(
+            self._machine,
+            override_config_dir=chain.override_config_dir,
+            global_file=chain.global_file,
+            library_name=info.library_name,
+            content_dir_name=dir_name or None,
+            rom_stem=rom_stem or None,
+            option_key=key,
+            option_default=registered.default if registered is not None and registered.default is not None else default,
+            game_specific_options=chain.game_specific_options,
+            per_core_options=chain.per_core_options,
+        )
+        return value, (provenance,), chain.caveats
 
-    ``path_is_compressed_file`` replicated exactly (file_path.c:294-320 @
-    a79435a): ``zip``, ``zst`` and ``apk`` case-folded per character — and
-    ``7z`` folding only its first position, so a ``.7Z`` is *not* compressed
-    to this loader. The quirk is upstream's, and smoothing it over would
-    state a behaviour the shipped binary does not have.
+
+# What one entry makes of one file: its stance, the sources and caveats that
+# say why, what it boots where atlas read the emulator's own boot, and what it
+# opens where atlas read the emulator's own open.
+_Stance = tuple[str, tuple[str, ...], tuple[Caveat, ...], Boot | None, tuple[Opened, ...] | None]
+
+
+class _BootReader(Protocol):
+    """The reading of an entry's own boot of the file, or None where atlas reads none for that entry and its loader
+    card decides — and, for a directory the boot is handed, which file inside it the boot would take."""
+
+    def __call__(self, entry: EmulatorEntry) -> rpcs3_boot.BootReading | None: ...
+
+    def takes(self, entry: EmulatorEntry) -> "Callable[[str], bool] | None": ...
+
+
+# The reading of what an entry's emulator opens through the file, or None
+# where atlas reads none for that entry.
+type _OpensReader = Callable[[EmulatorEntry], disc_opens.OpensReading | None]
+
+
+# What the entry that runs is handed for a content path: the target kinds.
+_TARGET_FILE = "file"
+_TARGET_DIRECTORY = "directory"
+_TARGET_UNKNOWN = "unknown"
+
+
+@dataclass(frozen=True, slots=True)
+class _LaunchTarget:
+    """What the entry's emulator is handed for one content path, and what ES-DE's scan meets there (#776).
+
+    ``path`` is what ``%ROM%`` names (:func:`atlas.launch_command.rom_file`):
+    the path itself, or the file of its own name inside a directory ES-DE
+    takes as a file. ``kind`` says whether that is a file, a directory or
+    neither can be told, and ``extension`` is its token, from the last dot
+    with case preserved — what an entry reading weighs. ``names`` and
+    ``files`` are a directory's entries and those of them that are regular
+    files, ``None`` where it is no directory — a directory whose listing
+    cannot be told is no target at all, since ``%ROM%`` is built from it.
+    ``scanned`` is the kind of the content path itself, the one ES-DE's scan
+    meets, ``None`` where it cannot be told.
     """
-    rest = extension[1:] if extension.startswith(".") else extension
-    if len(rest) == 2 and rest[0] == "7":
-        return rest[1] == "z"
-    return rest.lower() in ("zip", "zst", "apk")
+
+    path: str
+    kind: str
+    extension: str
+    names: tuple[str, ...] | None = None
+    files: tuple[str, ...] | None = None
+    scanned: str | None = None
 
 
-def _core_claims(info: CoreInfo | None) -> frozenset[str] | None:
-    """The core's ``valid_extensions``, split and folded the way RetroArch matches them.
-
-    Lowercase because every comparison RetroArch makes against this list is
-    case-insensitive (``string_list_find_elem``'s ``|32`` folding and the
-    archive filter's ``tolower``, string_list.c:342-390 @ a79435a). ``None``
-    is a core nobody read, never an empty claim.
-    """
-    if info is None or info.valid_extensions is None:
-        return None
-    return frozenset(token.lower() for token in info.valid_extensions.split("|") if token)
+def _launch_target(content_path: str, view: CommandView) -> _LaunchTarget:
+    """The target an entry is judged on: what ``%ROM%`` names for *content_path*, read through the frontend's view."""
+    own = view.is_directory(content_path)
+    scanned = SCANNED_KIND_DIRECTORY if own == PROBE_HIT else SCANNED_KIND_FILE
+    if own == PROBE_UNKNOWN:
+        scanned = None
+    handed = rom_file(content_path, view)
+    if handed is None:
+        return _LaunchTarget(content_path, _TARGET_UNKNOWN, esde_extension(content_path), scanned=scanned)
+    kind = view.is_directory(handed)
+    if kind == PROBE_UNKNOWN:
+        return _LaunchTarget(handed, _TARGET_UNKNOWN, esde_extension(handed), scanned=scanned)
+    if kind != PROBE_HIT:
+        return _LaunchTarget(handed, _TARGET_FILE, esde_extension(handed), scanned=scanned)
+    names = view.listing(handed)
+    files = (
+        None
+        if names is None
+        else tuple(name for name in sorted(names) if view.regular_file(f"{handed}/{name}") == PROBE_HIT)
+    )
+    return _LaunchTarget(
+        handed, _TARGET_DIRECTORY, esde_extension(handed), names=names, files=files, scanned=scanned
+    )
 
 
 def _entry_reading(
     entry: EmulatorEntry,
+    system: SystemPair,
     *,
-    extension: str,
+    target: _LaunchTarget,
     core_info_for: "Callable[[EmulatorEntry], CoreInfo | None]",
-) -> tuple[str, tuple[str, ...], tuple[Caveat, ...]]:
-    """One entry's stance on one extension: accepts, refuses, or unestablished.
+    boot_reader: _BootReader | None = None,
+    opens_reader: _OpensReader | None = None,
+) -> _Stance:
+    """One entry's stance on what it is handed: accepts, refuses, or unestablished — and what it boots or opens.
 
-    The two kinds of entry that launch something split along the boundary rule
-    (issue #66). A libretro entry's claims are read live off the installed
-    core, and they are claims: RetroArch checks nothing on a direct load, so a
-    file outside them is attempted with a statement, never refused — except an
-    archive, which runs through RetroArch's own hands (extracted and searched
-    by the claims, or handed raw to a ``block_extract`` core that never claimed
-    it, which is the one libretro refusal this can establish). A standalone
-    entry opens the file itself: its recorded loader decides, and an
-    emulator without a card is an entry nobody read.
+    The question is the emulator's alone (#776 D1): what the entry is handed
+    for the path (*target*, what ``%ROM%`` names), judged the way the entry's
+    emulator judges it, never by whether the frontend's scan lists the path.
+
+    The two kinds of entry that launch something split along the boundary
+    rule (issue #66). A libretro entry's claims are read live off the
+    installed core, and they are claims: RetroArch checks nothing on a direct
+    load, so a file outside them is attempted, never refused, and answers
+    unestablished with the claim's absence stated (#776 D10) — except an archive, which runs through RetroArch's own hands, and a
+    directory, which RetroArch does not read as content (:func:`_libretro_directory_reading`).
+    A standalone entry opens the file itself: its recorded loader decides,
+    files by their extension and directories by its card's directory
+    statement, and an emulator without a card is an entry nobody read.
 
     The third kind reads nothing at all, and that is a refusal rather than an
     unestablished reading: no loader was asked and no claim was weighed
     because the launch loads nothing, which is established from the command
-    itself. So the accept-list can say yes while this entry takes no file of
-    any format — the split :data:`VERDICT_ENTRY_NOT_ACCEPTED` exists for — and
-    the reason is stated under the entry's own code rather than under one of
-    the three format words, none of which was read.
+    itself — its own code (``core-file-foreign``) rather than a format word.
+
+    A standalone entry whose emulator's own boot atlas reads is judged by that
+    reading instead of a card (*boot_reader*, issue #618), which follows a
+    directory itself. An entry of either kind whose emulator's open of a file
+    atlas reads (*opens_reader*, issue #716) is judged by that reading instead
+    of its claims or its card, and states what it opens. *system* is the
+    system the entry is judged for, which the third kind's refusal names.
     """
-    if entry.kind == KIND_LIBRETRO:
-        return _libretro_entry_reading(entry, extension=extension, info=core_info_for(entry))
-    foreign = _foreign_core_of(entry.kind, entry.command)
+    foreign = _foreign_core_of(entry.kind, entry.command) if entry.kind != KIND_LIBRETRO else None
     if foreign is not None:
-        return _foreign_core_entry_reading(entry, foreign)
-    return _standalone_entry_reading(entry, extension=extension)
+        return (*_foreign_core_entry_reading(entry, system, foreign), None, None)
+    opened = opens_reader(entry) if opens_reader is not None and target.kind == _TARGET_FILE else None
+    if opened is not None:
+        return _opens_stance(entry, opened, extension=target.extension, core_info_for=core_info_for)
+    booted = _boot_route(entry, target, boot_reader) if boot_reader is not None else None
+    if booted is not None:
+        return booted
+    if target.kind == _TARGET_UNKNOWN:
+        return (*_target_unknown_reading(entry, target), None, None)
+    if entry.kind == KIND_LIBRETRO:
+        info = core_info_for(entry)
+        if target.kind == _TARGET_DIRECTORY:
+            return (*_libretro_directory_reading(entry, target, info), None, None)
+        return (*_libretro_entry_reading(entry, extension=target.extension, info=info), None, None)
+    if target.kind == _TARGET_DIRECTORY:
+        return (*_standalone_directory_reading(entry, target), None, None)
+    return (*_standalone_entry_reading(entry, extension=target.extension), None, None)
+
+
+def _target_unknown_reading(
+    entry: EmulatorEntry, target: _LaunchTarget
+) -> tuple[str, tuple[str, ...], tuple[Caveat, ...]]:
+    """Neither a file nor a directory can be told at the path the entry would be handed, so nothing is weighed."""
+    return (
+        _ENTRY_UNESTABLISHED,
+        (),
+        (
+            Caveat(
+                CAVEAT_LAUNCH_PATH_UNESTABLISHED,
+                f"what {entry.label!r} would be handed at {target.path} cannot be told — the frontend's view of "
+                "that path is not established, so whether the entry takes it is not either",
+                {"path": target.path},
+            ),
+        ),
+    )
+
+
+# RetroArch at a79435a and a directory handed to it as content: a core that
+# takes its content as bytes has it read into memory, and a directory yields
+# none, so the load ends 'could not read content file'; a core that takes it
+# by path gets the path, and its own loader decides.
+_RETROARCH_DIRECTORY_SOURCE = (
+    "RetroArch reads the content of a core that does not take it by path into memory "
+    "(content_file_load, tasks/task_content.c:1465-1481 @ a79435a): the file is opened and read through "
+    "the file stream (:1096-1137; libretro-common/streams/file_stream.c:1270-1323), a directory yields no "
+    "bytes, and the load ends 'Could not read content file'"
+)
+
+
+def _libretro_directory_reading(
+    entry: EmulatorEntry, target: _LaunchTarget, info: CoreInfo | None
+) -> tuple[str, tuple[str, ...], tuple[Caveat, ...]]:
+    """A directory handed to a libretro entry: RetroArch's own load, read at its pin (#776 D5)."""
+    holds = _directory_holds(entry, target, _claimed_by(info))
+    if info is None or info.need_fullpath is None:
+        return _ENTRY_UNESTABLISHED, (), (_directory_unread(entry, target, DIRECTORY_UNREAD_CORE), *holds)
+    if info.need_fullpath:
+        return _ENTRY_UNESTABLISHED, (), (_directory_unread(entry, target, DIRECTORY_UNREAD_OWN_LOADER), *holds)
+    # path_get_extension: the name after its last dot, which is what a content
+    # override is looked up by (task_content.c:1374-1400).
+    name = posixpath.basename(target.path)
+    if "." in name and name.rsplit(".", 1)[1]:
+        return (
+            _ENTRY_UNESTABLISHED,
+            (),
+            (_directory_unread(entry, target, DIRECTORY_UNREAD_CONTENT_OVERRIDE), *holds),
+        )
+    return (
+        _ENTRY_REFUSES,
+        (f"entry {entry.label!r}: {_RETROARCH_DIRECTORY_SOURCE}",),
+        (_no_directory(entry, target, "RetroArch reads its content into memory, and a directory holds none"), *holds),
+    )
+
+
+def _standalone_directory_reading(
+    entry: EmulatorEntry, target: _LaunchTarget
+) -> tuple[str, tuple[str, ...], tuple[Caveat, ...]]:
+    """A directory handed to a standalone entry: its loader card's directory statement decides (#776 D5)."""
+    card = _covering_card(entry)
+    if card is None or card.directories is None:
+        return _standalone_entry_reading(entry, extension=target.extension)
+    holds = _directory_holds(entry, target, lambda path: card.takes(esde_extension(path)))
+    statement = card.directories
+    if not statement.recognises:
+        return (
+            _ENTRY_REFUSES,
+            (f"entry {entry.label!r}: its own loader starts no directory — {statement.source}",),
+            (_no_directory(entry, target, "its own loader starts no directory"), *holds),
+        )
+    found = next((name for name in statement.recognises if name in (target.names or ())), None)
+    if found is None:
+        return (
+            _ENTRY_REFUSES,
+            (
+                f"entry {entry.label!r}: its own loader starts a directory only by "
+                f"{', '.join(statement.recognises)} inside it, and this one holds none — {statement.source}",
+            ),
+            (_no_directory(entry, target, f"it holds none of {', '.join(statement.recognises)}"), *holds),
+        )
+    unread = (
+        Caveat(
+            CAVEAT_ENTRY_FORMAT_CONTENT_UNREAD,
+            f"{entry.label!r} takes the directory by the {found} inside it, and its loader then reads the content, "
+            "which atlas does not — whether the content passes is not established",
+            {"entry": entry.label, "extension": target.extension},
+        ),
+    ) if card.content_checked else ()
+    return (
+        _ENTRY_ACCEPTS,
+        (f"entry {entry.label!r}: its own loader starts the directory by the {found} inside it — {statement.source}",),
+        (*unread, *holds),
+    )
+
+
+def _claimed_by(info: CoreInfo | None) -> "Callable[[str], bool]":
+    """Whether a file's extension is one the core claims — nothing is, where the core could not be read."""
+    claims = claimed_extensions(info) or frozenset()
+
+    def claimed(path: str) -> bool:
+        extension = esde_extension(path)
+        return extension.startswith(".") and extension[1:].lower() in claims
+
+    return claimed
+
+
+def _directory_holds(
+    entry: EmulatorEntry, target: _LaunchTarget, takes: "Callable[[str], bool]"
+) -> tuple[Caveat, ...]:
+    """The files in the directory the entry would take as files of their own, named where there is one (#776 D5).
+
+    *takes* answers for a file's path inside the directory.
+    """
+    taken = tuple(path for path in (f"{target.path}/{name}" for name in target.files or ()) if takes(path))
+    holds: tuple[Caveat, ...] = ()
+    if taken:
+        holds = (
+            Caveat(
+                CAVEAT_ENTRY_DIRECTORY_HOLDS,
+                f"{target.path} holds {len(taken)} file(s) {entry.label!r} would take as a file of its own: "
+                f"{', '.join(taken)}",
+                {"entry": entry.label, "path": target.path, "files": taken},
+            ),
+        )
+    return holds
+
+
+def _directory_unread(entry: EmulatorEntry, target: _LaunchTarget, reason: str) -> Caveat:
+    why = {
+        DIRECTORY_UNREAD_OWN_LOADER: "the core takes its content by path, so its own loader is handed the directory",
+        DIRECTORY_UNREAD_CONTENT_OVERRIDE: (
+            "the directory's name carries an extension, and a content override the core may register for it "
+            "decides how RetroArch hands it over"
+        ),
+        DIRECTORY_UNREAD_CORE: "the installed core's reading does not say how it takes its content",
+    }[reason]
+    return Caveat(
+        CAVEAT_ENTRY_DIRECTORY_UNREAD,
+        f"whether {entry.label!r} starts the directory {target.path} is not established — {why}, which atlas "
+        "has not read",
+        {"entry": entry.label, "path": target.path, "reason": reason},
+    )
+
+
+def _no_directory(entry: EmulatorEntry, target: _LaunchTarget, why: str) -> Caveat:
+    return Caveat(
+        rpcs3_boot.CAVEAT_ENTRY_TAKES_NO_DIRECTORY,
+        f"{entry.label!r} is handed {target.path}, a directory, and does not start it — {why}",
+        {"entry": entry.label, "path": target.path},
+    )
+
+
+def _covering_card(entry: EmulatorEntry) -> StandaloneLaunchCard | None:
+    """The loader card that answers for this entry's command, ``None`` where none does."""
+    card = lookup_standalone_launch(emulator_token(entry.command))
+    if card is None or not card.covers(_emulator_arguments(entry.command)):
+        return None
+    return card
+
+
+_BOOT_STANCES = {
+    rpcs3_boot.BOOTS: _ENTRY_ACCEPTS,
+    rpcs3_boot.REFUSES: _ENTRY_REFUSES,
+    rpcs3_boot.UNESTABLISHED: _ENTRY_UNESTABLISHED,
+}
+
+
+def _boot_route(entry: EmulatorEntry, target: _LaunchTarget, boot_reader: _BootReader) -> _Stance | None:
+    """The stance of an entry whose emulator's own boot atlas reads — ``None`` for every other entry.
+
+    A directory the boot is handed carries what it holds that the boot
+    would take as a file of its own (#776 D5).
+    """
+    reading = boot_reader(entry) if entry.kind != KIND_LIBRETRO else None
+    if reading is None:
+        return None
+    takes = boot_reader.takes(entry) if target.kind == _TARGET_DIRECTORY else None
+    return _boot_stance(reading, _directory_holds(entry, target, takes) if takes is not None else ())
+
+
+def _boot_stance(reading: rpcs3_boot.BootReading, holds: tuple[Caveat, ...] = ()) -> _Stance:
+    """A boot reading as an entry's stance — what boots stated where it does, and what a directory holds beside it."""
+    boot = Boot(reading.file, reading.disc_root) if reading.file is not None else None
+    return _BOOT_STANCES[reading.outcome], reading.sources, (*reading.caveats, *holds), boot, None
+
+
+_OPENS_STANCES = {
+    disc_opens.ACCEPTS: _ENTRY_ACCEPTS,
+    disc_opens.REFUSES: _ENTRY_REFUSES,
+    disc_opens.UNESTABLISHED: _ENTRY_UNESTABLISHED,
+}
+
+
+def _opens_stance(
+    entry: EmulatorEntry,
+    opened: disc_opens.OpensReading,
+    *,
+    extension: str,
+    core_info_for: "Callable[[EmulatorEntry], CoreInfo | None]",
+) -> _Stance:
+    """An open reading as an entry's stance — and, for a libretro entry, whether its installed core could be read.
+
+    The reading is the open of the build atlas pins for that core. Where the
+    installed core could not be read, that build is not confirmed here, so
+    the claims route's own statement stays beside the list and a take
+    becomes unestablished; a refusal stands, since the core does not launch
+    the set either way.
+    """
+    stance = _OPENS_STANCES[opened.outcome]
+    if entry.kind != KIND_LIBRETRO or core_info_for(entry) is not None:
+        return stance, opened.sources, opened.caveats, None, opened.opens
+    unread = Caveat(
+        CAVEAT_ENTRY_FORMAT_UNESTABLISHED,
+        f"the installed core behind {entry.label!r} could not be read, so the build whose open atlas reads for "
+        f"{extension!r} is not confirmed here — what that build opens is listed, and whether this core takes the "
+        "file is not established",
+        {"entry": entry.label, "extension": extension},
+    )
+    if stance == _ENTRY_ACCEPTS:
+        stance = _ENTRY_UNESTABLISHED
+    return stance, opened.sources, (*opened.caveats, unread), None, opened.opens
 
 
 def _foreign_core_entry_reading(
-    entry: EmulatorEntry, core_file: str
+    entry: EmulatorEntry, system: SystemPair, core_file: str
 ) -> tuple[str, tuple[str, ...], tuple[Caveat, ...]]:
     """The third branch of :func:`_entry_reading` — nothing loads, so no file is taken.
 
@@ -20083,7 +22735,7 @@ def _foreign_core_entry_reading(
             "host cannot load — its name carries another platform's suffix, so RetroArch loads "
             "no core and the entry takes no file at all",
         ),
-        (_foreign_core_caveat(entry.label, entry.system, core_file),),
+        (_foreign_core_caveat(entry.label, system, core_file),),
     )
 
 
@@ -20092,7 +22744,7 @@ def _libretro_entry_reading(
 ) -> tuple[str, tuple[str, ...], tuple[Caveat, ...]]:
     """The libretro half of :func:`_entry_reading` — claims, and RetroArch's archive hands."""
     bare = extension[1:].lower() if extension.startswith(".") and len(extension) > 1 else None
-    claims = _core_claims(info)
+    claims = claimed_extensions(info)
     if claims is None:
         return (
             _ENTRY_UNESTABLISHED,
@@ -20117,7 +22769,7 @@ def _libretro_entry_reading(
             ),
             (),
         )
-    if _loader_archive_token(extension):
+    if is_compressed_extension(extension):
         if info is not None and info.block_extract:
             return (
                 _ENTRY_REFUSES,
@@ -20129,6 +22781,8 @@ def _libretro_entry_reading(
                 ),
                 (),
             )
+        # Not D9's unestablished: RetroArch's extract-and-search is read, only the
+        # contents are not, so the take stands with that stated (#776 D11).
         return (
             _ENTRY_ACCEPTS,
             (),
@@ -20144,15 +22798,15 @@ def _libretro_entry_reading(
             ),
         )
     return (
-        _ENTRY_ACCEPTS,
+        _ENTRY_UNESTABLISHED,
         (),
         (
             Caveat(
                 CAVEAT_ENTRY_FORMAT_UNCLAIMED,
                 f"the installed core behind {entry.label!r} does not claim {extension!r} — "
                 "RetroArch checks nothing on a direct load and hands the file over, so the "
-                "core will attempt it and may fail; the claim's absence is stated, not a "
-                "refusal",
+                "core attempts it, and whether it reads it is not established; the claim's "
+                "absence is not a refusal",
                 {"entry": entry.label, "extension": extension},
             ),
         ),
@@ -20162,18 +22816,42 @@ def _libretro_entry_reading(
 def _standalone_entry_reading(
     entry: EmulatorEntry, *, extension: str
 ) -> tuple[str, tuple[str, ...], tuple[Caveat, ...]]:
-    """The standalone half of :func:`_entry_reading` — the recorded loader decides."""
+    """The standalone half of :func:`_entry_reading` — the recorded loader decides.
+
+    A card answers only for the commands it was read for: one whose emulator
+    is handed something other than the card's arguments is an entry nobody
+    read, whatever its token.
+    """
     card = lookup_standalone_launch(emulator_token(entry.command))
-    if card is None:
+    if card is None or not card.covers(_emulator_arguments(entry.command)):
+        why = (
+            "no card covers this standalone emulator's loader"
+            if card is None
+            else "its command hands the emulator arguments its loader card was not read for"
+        )
         return (
             _ENTRY_UNESTABLISHED,
             (),
             (
                 Caveat(
                     CAVEAT_ENTRY_FORMAT_UNESTABLISHED,
-                    f"what {entry.label!r} reads is not established — no card covers this "
-                    "standalone emulator's loader, which says nothing about whether it takes "
-                    f"{extension!r}",
+                    f"what {entry.label!r} reads is not established — {why}, which says nothing "
+                    f"about whether it takes {extension!r}",
+                    {"entry": entry.label, "extension": extension},
+                ),
+            ),
+        )
+    build_note = card.build_note(extension)
+    if build_note is not None:
+        return (
+            _ENTRY_UNESTABLISHED,
+            (f"entry {entry.label!r}: {build_note}",),
+            (
+                Caveat(
+                    CAVEAT_ENTRY_FORMAT_BUILD_DEPENDENT,
+                    f"whether {entry.label!r} reads {extension!r} depends on the build of the emulator "
+                    "that runs: the builds its loader card was read at disagree on it, so neither a "
+                    "take nor a refusal holds on every machine",
                     {"entry": entry.label, "extension": extension},
                 ),
             ),
@@ -20182,12 +22860,12 @@ def _standalone_entry_reading(
         return (
             _ENTRY_ACCEPTS,
             (f"entry {entry.label!r}: its own loader reads {extension!r} — {card.source}",),
-            (),
+            _taken_unread(card, entry.label, extension),
         )
     archive_note = (
         " (an archive container, and this loader opens none — no RetroArch stands in front of "
         "a standalone to pick a file out of it)"
-        if _loader_archive_token(extension) and not card.archives
+        if is_compressed_extension(extension) and not card.archives
         else ""
     )
     return (
@@ -20200,120 +22878,404 @@ def _standalone_entry_reading(
     )
 
 
+def _taken_unread(card: StandaloneLaunchCard, label: str, extension: str) -> tuple[Caveat, ...]:
+    """What a card's take of *extension* leaves unread: the archive's contents, or the file's content.
+
+    A loader that opens archives itself (issue #744) loads what it finds
+    inside one, which is where the take is decided and which atlas does not
+    read — the same statement RetroArch's archive hands earn a libretro
+    entry, made instead of the content statement rather than beside it. The
+    take stands rather than going unestablished, because the loader's opening
+    of the archive is read and only its contents are not (#776 D11).
+    """
+    if card.archives and is_compressed_extension(extension):
+        return (
+            Caveat(
+                CAVEAT_ARCHIVE_CONTENTS_UNREAD,
+                f"{extension!r} is an archive the own loader of {label!r} opens itself: what loads is the file "
+                "it finds inside, and whether one is in there is inside the archive, which atlas does not read",
+                {"entry": label, "extension": extension},
+            ),
+        )
+    return _content_unread(label, extension) if card.content_checked else ()
+
+
+def _content_unread(label: str, extension: str) -> tuple[Caveat, ...]:
+    """A loader that takes *extension* and then reads the content, which its card does not."""
+    return (
+        Caveat(
+            CAVEAT_ENTRY_FORMAT_CONTENT_UNREAD,
+            f"{label!r} takes {extension!r} by its extension, and its loader then reads the file's "
+            "content, which atlas does not — whether the content passes is not established",
+            {"entry": label, "extension": extension},
+        ),
+    )
+
+
+# What a leading ``env`` assigns: ``NAME=value``, the name a shell variable's
+# — ASCII letters, digits and underscores, so ``\w`` is held to ASCII.
+_ENV_ASSIGNMENT_RE = re.compile(r"[A-Za-z_]\w*=", re.ASCII)
+_INJECT_WORD = "%INJECT%="
+
+
+def _emulator_arguments(command: str) -> tuple[str, ...] | None:
+    """The words *command* hands its ``%EMULATOR_…%`` token, or ``None`` where that cannot be told.
+
+    ES-DE removes its two flags before it runs anything (``FileData.cpp:1057-1093``
+    @ v3.4.1). In front of the token only what sets up the emulator's run is
+    passed over: a leading ``env`` with its ``NAME=value`` words, which
+    ``env`` sets as the environment before it runs the rest, and ``%INJECT%`` words, whose
+    per-game text ES-DE places where the word stood (``:1672-1791``) and which
+    is not read here. Anything else in front of the token runs something whose
+    arguments this reading does not know.
+    """
+    words = [word for word in command.split() if word not in (ENABLESHORTCUTS, RUNINBACKGROUND)]
+    token = emulator_token(command)
+    if token is None or f"%EMULATOR_{token}%" not in words:
+        return None
+    at = words.index(f"%EMULATOR_{token}%")
+    prefix = [word for word in words[:at] if not word.startswith(_INJECT_WORD)]
+    if prefix and (prefix[0] != "env" or not all(_ENV_ASSIGNMENT_RE.match(word) for word in prefix[1:])):
+        return None
+    return tuple(words[at + 1 :])
+
+
+class _EntryBootReader:
+    """The boot readings of one launchability answer's entries — each read once, and only once an entry asks.
+
+    The entries atlas reads an emulator's own boot for are recognised by
+    their command (:mod:`atlas.rpcs3_boot`): RPCS3 handed the file's path,
+    RPCS3 handed a serial, and the shell handed the file's path. Every other
+    entry answers ``None`` and keeps its loader card. *view* builds the
+    frontend's view the launch lookup reads through, and *dirs* reads
+    RPCS3's own directories for the entry it is asked about.
+    """
+
+    def __init__(
+        self,
+        machine: Machine,
+        content_path: str,
+        view: Callable[[], CommandView],
+        dirs: Callable[[EmulatorEntry], rpcs3_boot.Dirs],
+    ) -> None:
+        self._machine = machine
+        self._content_path = content_path
+        self._view = view
+        self._dirs = dirs
+        self._readings: dict[tuple[str, str], rpcs3_boot.BootReading | None] = {}
+
+    def __call__(self, entry: EmulatorEntry) -> rpcs3_boot.BootReading | None:
+        key = (entry.label, entry.command)
+        if key not in self._readings:
+            self._readings[key] = self._read(entry)
+        return self._readings[key]
+
+    def _read(self, entry: EmulatorEntry) -> rpcs3_boot.BootReading | None:
+        command = entry.command
+        if rpcs3_boot.boots_by_serial(command):
+            return rpcs3_boot.by_serial(entry.label)
+        if rpcs3_boot.hands_path(command):
+            return rpcs3_boot.read_boot(
+                entry.label, self._content_path, self._view(), self._machine.read_ps3_file, lambda: self._dirs(entry)
+            )
+        if rpcs3_boot.shell_runs_rom(command):
+            return rpcs3_boot.shell_reading(entry.label, self._content_path, self._view())
+        return None
+
+    def takes(self, entry: EmulatorEntry) -> "Callable[[str], bool] | None":
+        """Which file the entry's RPCS3 would take as one of its own, for an entry handed the path — else ``None``.
+
+        The entry booting by serial is handed no path, and the shell runs
+        whatever it is handed, so neither names a file a directory holds.
+        """
+        if not rpcs3_boot.hands_path(entry.command):
+            return None
+        view = self._view()
+        return lambda path: rpcs3_boot.takes_file(entry.label, path, view, self._machine.read_ps3_file)
+
+
+# The arguments ES-DE's catalogues hand DuckStation's own build after its
+# token: the file's path, with or without -batch, which leaves the open as it is.
+_DUCKSTATION_ARGUMENTS = (("-batch", "%ROM%"), ("%ROM%",))
+_DUCKSTATION_PATCH_SETTING = "[CDROM] LoadImagePatches"
+_SWANSTATION_PATCH_OPTION = "swanstation_CDROM_LoadImagePatches"
+# The option's declared default and its two values (libretro_core_options.h:171-183
+# at 4d309c0), read through libretro_settings_interface.cpp:6-24.
+_SWANSTATION_PATCH_DEFAULT = "false"
+_SWANSTATION_PATCH_VALUES = {"true": True, "false": False}
+
+
+class _EntryOpensReader:
+    """What each entry's emulator opens through the file — each read once, and only once an entry asks (issue #716).
+
+    The entries atlas reads an open for are recognised by what they run:
+    DuckStation's own build handed the file's path, and the libretro cores
+    :data:`atlas.disc_opens.CORE_PROFILES` names. Every other entry answers
+    ``None`` and keeps its claims or its card. *duckstation_homes* gives the
+    XDG bases DuckStation's settings are read under for the entry, ``None``
+    where they are not established, and *core_reader* reads a core option the
+    way RetroArch would for this content.
+    """
+
+    def __init__(
+        self,
+        machine: Machine,
+        content_path: str,
+        duckstation_homes: "Callable[[EmulatorEntry], _XdgHomes | None]",
+        core_reader: "_EntryCoreReader",
+    ) -> None:
+        self._machine = machine
+        self._content_path = content_path
+        self._duckstation_homes = duckstation_homes
+        self._core_reader = core_reader
+        self._readings: dict[tuple[str, str], disc_opens.OpensReading | None] = {}
+
+    def __call__(self, entry: EmulatorEntry) -> disc_opens.OpensReading | None:
+        key = (entry.label, entry.command)
+        if key not in self._readings:
+            self._readings[key] = self._read(entry)
+        return self._readings[key]
+
+    def _read(self, entry: EmulatorEntry) -> disc_opens.OpensReading | None:
+        if entry.kind == KIND_LIBRETRO:
+            profile = disc_opens.CORE_PROFILES.get(entry.core_so or "")
+            if profile is None:
+                return None
+            return disc_opens.read_opens(
+                self._machine, profile, entry.label, self._content_path, lambda: self._swanstation_patches(entry)
+            )
+        if emulator_token(entry.command) != duckstation.TOKEN or (
+            _emulator_arguments(entry.command) not in _DUCKSTATION_ARGUMENTS
+        ):
+            return None
+        return disc_opens.read_opens(
+            self._machine,
+            disc_opens.DUCKSTATION,
+            entry.label,
+            self._content_path,
+            lambda: self._duckstation_patches(entry),
+        )
+
+    def _duckstation_patches(self, entry: EmulatorEntry) -> disc_opens.PatchSetting:
+        """``[CDROM] LoadImagePatches`` from the settings file the launch reads, off where nothing states it."""
+        homes = self._duckstation_homes(entry)
+        if homes is None:
+            return disc_opens.PatchSetting(None, _DUCKSTATION_PATCH_SETTING)
+        read = duckstation.read_settings(
+            self._machine,
+            config_home=homes.base("config"),
+            data_home=homes.base("data"),
+            flatpak=homes.flatpak,
+            xdg_pinned=homes.xdg_pinned,
+        )
+        if read.unreadable is not None:
+            return disc_opens.PatchSetting(None, _DUCKSTATION_PATCH_SETTING)
+        value = _simpleini_value(read.values, "CDROM", "LoadImagePatches")[0]
+        # A value FromChars<bool> cannot read keeps the compiled default, off
+        # (settings.cpp:338 at 1f6de046b).
+        loads = qt_ini.from_chars_bool(value) is True
+        where = read.stated_path or "no settings file"
+        return disc_opens.PatchSetting(
+            loads, _DUCKSTATION_PATCH_SETTING, (f"{where}: {_DUCKSTATION_PATCH_SETTING} = {value!r}",)
+        )
+
+    def _swanstation_patches(self, entry: EmulatorEntry) -> disc_opens.PatchSetting:
+        """``swanstation_CDROM_LoadImagePatches`` over the options files RetroArch reads for this content."""
+        value, sources, caveats = self._core_reader.option(
+            entry, self._content_path, _SWANSTATION_PATCH_OPTION, _SWANSTATION_PATCH_DEFAULT
+        )
+        loads = None if value is None else _SWANSTATION_PATCH_VALUES.get(value)
+        return disc_opens.PatchSetting(loads, _SWANSTATION_PATCH_OPTION, sources, caveats)
+
+
+# What :func:`_launchability_verdict` returns:
+# (verdict, entry, alternatives, installers, boots, opens, sources, own caveats).
+_Verdict = tuple[
+    str,
+    EmulatorEntry | None,
+    tuple[str, ...],
+    tuple[Installer, ...] | None,
+    Boot | None,
+    tuple[Opened, ...] | None,
+    tuple[str, ...],
+    tuple[Caveat, ...],
+]
+
+
 def _launchability_verdict(
     *,
-    system: str,
+    system: SystemPair,
     extension: str,
+    target: _LaunchTarget,
     declaration: SystemDeclaration | None,
     entries: tuple[EmulatorEntry, ...],
-    complete: bool,
     core_info_for: "Callable[[EmulatorEntry], CoreInfo | None]",
-) -> tuple[str, EmulatorEntry | None, tuple[str, ...], tuple[str, ...], tuple[Caveat, ...]]:
-    """One (declaration, extension) pair's verdict — shared by every ES-DE-driven handle.
+    label: str | None,
+    boot_reader: _BootReader | None = None,
+    opens_reader: _OpensReader | None = None,
+) -> _Verdict:
+    """One content path's verdict on one system — shared by every ES-DE-driven handle.
 
-    Returns ``(verdict, entry, alternatives, sources, own caveats)``.
-    Module-level for the reason :func:`_entries_from` is: the match is
-    ES-DE's, not an arrangement's, and two copies of it are how "launchable
-    here" and "launchable there" would silently mean different comparisons.
+    Returns ``(verdict, entry, alternatives, installers, boots, opens, sources, own caveats)``.
+    Module-level for the reason :func:`_entries_from` is: two copies of it are
+    how "launchable here" and "launchable there" would silently mean different
+    comparisons.
 
-    An accepted extension is judged one level further (issue #66): the entry
-    that would run gets :func:`_entry_reading`'s stance, and an established
-    refusal flips the verdict to ``entry-not-accepted`` — the accept-list is
-    the union over every entry, and the machine then does nothing at all. The
-    other declared entries are judged only then, because ``alternatives`` is
-    that verdict's remedy and nobody else's read.
+    The question is whether the emulator that would run starts the path, never
+    whether ES-DE's scan lists it (#776 D1). ES-DE decides which entry runs —
+    the one *label* names, or the frontend's first, chosen by
+    :func:`_chosen_entry` the way the launch command chooses it — and that
+    entry is judged on what it is handed (*target*, what ``%ROM%`` names) by
+    :func:`_entry_reading`: a take is ``launchable``, an established refusal
+    ``entry-not-accepted`` with the other entries established to take it as
+    ``alternatives``, and a reading that ends without either ``unestablished``
+    (D3, D9), keeping what it did establish it boots or opens. A format the
+    install-first record names — a file whose token is the record's, never a
+    directory by its name — is ``needs-installation`` before any entry is
+    asked, whatever the accept-list says: the record is about the platform's format, and the
+    emulators that install it are named with the entries that run them
+    (:func:`_installers`).
 
-    The unknowns split three ways and only one earns ``system-unknown``: a
-    catalogue read **completely** that declares no such system. An incomplete
-    read (EmuDeck's sealed bundled layer) may hide the declaration, so the
-    sealed statement riding the answer is the whole claim. And a declaration
-    ES-DE itself would refuse — no ``<extension>`` or no ``<command>`` — is a
-    system the frontend runs without (loadConfig skips it,
-    SystemData.cpp:1109-1119 @ v3.4.1), stated as unknown with the reason
-    rather than matched against a list nothing consults.
+    Where ES-DE's scan would not list the path under its name, the answer says
+    so beside whatever verdict, with every token that would make ES-DE scan it
+    (:func:`_unscanned`, D2, D4) — never where the path lies (D6).
+
+    On a system ES-DE loads, a label none of *entries* carries refuses the
+    verdict with :func:`_chosen_entry`'s ``launch-command-label-unknown``: the
+    caller named an entry this system does not have. A system no layer
+    declares, or one with no entry to judge, is answered below before any
+    label is looked up; where a sealed read leaves an undeclared system to the
+    entries derived from the installed cores, the handle looks the label up
+    among those itself (:meth:`EmuDeck._derived_label_refusal`).
+
+    The system is one the installation holds as far as its read goes: a
+    catalogue read in full that does not declare it, or declares it without an
+    ``<extension>`` list or a ``<command>``, which ES-DE skips wholesale, names
+    no system, and the question answers ``unknown`` before this is asked
+    (#784 D53, D58). *declaration* is the one ES-DE loads
+    (:func:`atlas.esde.loaded_declaration`): a system with none reaches here
+    only where the read is not complete — EmuDeck's sealed bundled layer may
+    hold a declaration of it that ES-DE loads, and a layer that does not
+    parse was not read — so the verdict is ``unknown`` and the catalogue
+    statement riding the answer is the whole claim. A declaration whose kept
+    commands are all empty is one ES-DE loads with nothing to launch, so no
+    entry is judged and ``launch-resolution-unsupported`` says why (#784 D60).
     """
-    if declaration is None:
-        if not complete:
-            return VERDICT_UNKNOWN, None, (), (), ()
-        return (
-            VERDICT_UNKNOWN,
-            None,
-            (),
-            (),
-            (
-                Caveat(
-                    CAVEAT_SYSTEM_UNKNOWN,
-                    f"the catalogue was read and declares no system {system!r} — whether anything "
-                    "launches this file is a question no layer here answers",
-                    {"system": system},
-                ),
-            ),
-        )
-    if not declaration.extensions or not declaration.entries:
-        missing = "extension" if not declaration.extensions else "command"
-        return (
-            VERDICT_UNKNOWN,
-            None,
-            (),
-            (),
-            (
-                Caveat(
-                    CAVEAT_SYSTEM_UNKNOWN,
-                    f"system {system!r} is declared without a <{missing}> tag, and ES-DE skips such "
-                    "a system wholesale (loadConfig, SystemData.cpp:1109-1119 @ v3.4.1) — the "
-                    "frontend runs without it",
-                    {"system": system},
-                ),
-            ),
-        )
-    if extension in declaration.extensions:
-        match_source = (
-            f"accept-list match: the file yields {extension!r} (its name from the last dot, "
-            "case preserved — FileSystemUtil.cpp:630-645 @ v3.4.1) and the system's "
-            "<extension> list declares that exact token (the scan compares exactly, "
-            "SystemData.cpp:669)"
-        )
-        entry = entries[0] if entries else None
-        if entry is None:
-            return VERDICT_LAUNCHABLE, None, (), (match_source,), ()
-        stance, entry_sources, entry_caveats = _entry_reading(
-            entry, extension=extension, core_info_for=core_info_for
-        )
-        if stance == _ENTRY_REFUSES:
-            alternatives = tuple(
-                other.label
-                for other in entries[1:]
-                if _entry_reading(other, extension=extension, core_info_for=core_info_for)[0]
-                == _ENTRY_ACCEPTS
-            )
-            return (
-                VERDICT_ENTRY_NOT_ACCEPTED,
-                entry,
-                alternatives,
-                (match_source, *entry_sources),
-                entry_caveats,
-            )
-        return VERDICT_LAUNCHABLE, entry, (), (match_source, *entry_sources), entry_caveats
-    record = lookup_install_first(system, extension)
+    if declaration is None or not declaration.entries:
+        return VERDICT_UNKNOWN, None, (), None, None, None, (), _blank_commands(system, declaration)
+    entry = _chosen_entry(entries, label, system)
+    if isinstance(entry, Caveat):
+        return VERDICT_UNKNOWN, None, (), None, None, None, (), (entry,)
+    unscanned = _unscanned(system, declaration.extensions, target, extension)
+    # The record is about a file of the format: a directory is judged by what
+    # the emulator does with it, never by its name (D5).
+    record = lookup_install_first(system[1], target.extension) if target.kind == _TARGET_FILE else None
     if record is not None:
         return (
             VERDICT_NEEDS_INSTALLATION,
             None,
             (),
-            (f"install-first format {extension!r} for {system}: {record.statement} — {record.source}",),
-            (),
+            _installers(record.installers, entries),
+            None,
+            None,
+            (f"install-first format {target.extension!r} for {system}: {record.statement} — {record.source}",),
+            unscanned,
         )
-    return (
-        VERDICT_NOT_ACCEPTED,
-        None,
-        (),
-        (
-            f"the file yields {extension!r} and the system's <extension> list "
-            f"({' '.join(declaration.extensions)}) carries no such token — the comparison is "
-            "exact and case-sensitive (SystemData.cpp:669 @ v3.4.1), so ES-DE never scans the "
-            "file and nothing here launches it",
-        ),
-        (),
+    if entry is None:
+        return VERDICT_UNESTABLISHED, None, (), None, None, None, (), unscanned
+
+    def judged(candidate: EmulatorEntry) -> _Stance:
+        return _entry_reading(
+            candidate,
+            system,
+            target=target,
+            core_info_for=core_info_for,
+            boot_reader=boot_reader,
+            opens_reader=opens_reader,
+        )
+
+    stance, entry_sources, entry_caveats, boots, opens = judged(entry)
+    if stance == _ENTRY_REFUSES:
+        alternatives = tuple(
+            other.label for other in entries if other is not entry and judged(other)[0] == _ENTRY_ACCEPTS
+        )
+        return (
+            VERDICT_ENTRY_NOT_ACCEPTED,
+            entry,
+            alternatives,
+            None,
+            None,
+            opens,
+            entry_sources,
+            (*entry_caveats, *unscanned),
+        )
+    verdict = VERDICT_LAUNCHABLE if stance == _ENTRY_ACCEPTS else VERDICT_UNESTABLISHED
+    return verdict, entry, (), None, boots, opens, entry_sources, (*entry_caveats, *unscanned)
+
+
+def _unscanned(
+    system: SystemPair, accepted: tuple[str, ...], target: _LaunchTarget, extension: str
+) -> tuple[Caveat, ...]:
+    """Where ES-DE's scan would not list the content path under its name: how the frontend expects it named (#776 D2).
+
+    ES-DE lists a file whose extension — from the last dot, case preserved — is
+    a token of the system's accept-list, and a directory whose name ends in
+    such a token other than ``.``, which it then takes as one game
+    (populateFolder, es-app/src/SystemData.cpp:663-689 @ v3.4.1, :664-690 in
+    RetroDECK's fork at retrodeck-main-20260926-172324); a directory without one is
+    a folder it walks into. The caveat names every token that would make ES-DE
+    scan the path, in the order of the accept-list as read (D4), and nothing
+    about where the path lies (D6). Where the path's own kind cannot be told,
+    nothing is said.
+    """
+    scanned = target.scanned
+    miss = _scan_miss(accepted, scanned, extension) if scanned is not None else None
+    caveats: tuple[Caveat, ...] = ()
+    if scanned is not None and miss is not None:
+        names, reason = miss
+        what = "a file whose extension is" if scanned == SCANNED_KIND_FILE else "a directory whose name ends in"
+        caveats = (
+            Caveat(
+                CAVEAT_FRONTEND_NAME_UNSCANNED,
+                f"ES-DE's scan would not list this {scanned} under system {spelled(system)} by its name: it lists "
+                f"{what} one of {' '.join(names)} (the accept-list, compared exactly — SystemData.cpp:663-689 @ "
+                "v3.4.1) — the verdict is the emulator's, and this is how the frontend expects the game named",
+                {
+                    "source": system[0],
+                    "key": system[1],
+                    "kind": scanned,
+                    "extension": extension,
+                    "names": names,
+                    "reason": reason,
+                },
+            ),
+        )
+    return caveats
+
+
+def _scan_miss(accepted: tuple[str, ...], scanned: str, extension: str) -> tuple[tuple[str, ...], str] | None:
+    """The tokens that would make ES-DE scan the path, and why it does not — ``None`` where it does."""
+    if scanned == SCANNED_KIND_FILE:
+        return None if extension in accepted else (accepted, UNSCANNED_TOKEN_NOT_LISTED)
+    if extension != "." and extension in accepted:
+        return None
+    reason = UNSCANNED_DIRECTORY_WITHOUT_TOKEN if extension == "." else UNSCANNED_TOKEN_NOT_LISTED
+    return tuple(token for token in accepted if token != "."), reason
+
+
+def _installers(emulators: tuple[str, ...], entries: tuple[EmulatorEntry, ...]) -> tuple[Installer, ...]:
+    """Each installing emulator with the system's entry that runs it, ``None`` where it declares none.
+
+    *entries* are in the frontend's effective order — the selection
+    hierarchy :func:`_entries_from` applies, per-game override first — so
+    where several entries run one emulator, the first one found is the one
+    that hierarchy ranks first. The match is on the entry's ``emulator``,
+    which spells a standalone entry by the same ``%EMULATOR_X%`` token the
+    record does.
+    """
+    return tuple(
+        Installer(emulator, next((entry for entry in entries if entry.emulator == emulator), None))
+        for emulator in emulators
     )
 
 
@@ -20336,8 +23298,40 @@ _ENUMERATION_CAVEAT_CODES = frozenset(
 )
 
 
+def _cited_core_installed(context: FirmwareContext, system: SystemPair) -> bool:
+    """Whether an installed core files under *system* — the selection a cited system's answers list
+    (:func:`atlas.firmware.derived_core_selection`), so held and listed can never disagree."""
+    selected, _ = derived_core_selection(context.cores, system, context.naming)
+    return bool(selected)
+
+
+def _core_listed_systems(cores: tuple[CoreDeclarations, ...]) -> set[SystemPair]:
+    """Every system the installed cores' own declarations name: the systems each core is named by,
+    and the system each declared file is filed under — ``_unknown`` names none.
+    """
+    return {system for core in cores for system in core.systems} | {
+        declaration.system
+        for core in cores
+        for declaration in core.firmware
+        if not isinstance(declaration.system, str)
+    }
+
+
+def _snapshot_tags(system: SystemPair) -> tuple[str, ...]:
+    """A system's platform tags from the snapshot column, where it has an ES-DE name there, else none.
+
+    The column is the published system list's (:func:`atlas.known_systems`),
+    which names systems in ES-DE's and RetroDECK's sources; a system named in
+    any other source carries no tags of its own, and its translation states
+    the table's keys instead.
+    """
+    if system[0] not in (ESDE_SOURCE, RETRODECK_SOURCE):
+        return ()
+    return vocabulary_platform_tags(system[1]) or ()
+
+
 def _derived_catalogue_entries(
-    host: "_CatalogueHost", context: FirmwareContext, system: str
+    host: "_CatalogueHost", context: FirmwareContext, system: SystemPair
 ) -> tuple[tuple[EmulatorEntry, ...], tuple[Caveat, ...]]:
     """Catalogue-shaped entries for *system*, derived from the installed cores (issue #133).
 
@@ -20356,13 +23350,14 @@ def _derived_catalogue_entries(
     layer shipped one. With no command there is nothing for a launch lookup to
     read, so every entry answers ``launch-resolution-unsupported``.
     """
-    selected, hidden = derived_core_selection(context.cores, system)
+    selected, hidden = derived_core_selection(context.cores, system, context.naming)
     launch = unsupported(host.kind, "a derived entry carries no launch command")
     entries = tuple(
         EmulatorEntry(
             host,
             EmulatorSpec(
-                system=system,
+                system=system[1],
+                catalogue_source=system[0],
                 label=core.corename or core.core_so,
                 kind=KIND_LIBRETRO,
                 core_so=core.core_so,
@@ -20382,10 +23377,10 @@ def _derived_catalogue_entries(
     )
     derived = Caveat(
         CAVEAT_EMULATOR_LIST_DERIVED,
-        "these entries are derived from the installed cores' own systemname (.info, read live), "
+        "these entries are derived from the installed cores' own declarations (.info, read live), "
         "not from a catalogue — the order claims no default, no entry carries a launch command, "
         "and a catalogue could declare a different list",
-        {"system": system},
+        {"source": system[0], "key": system[1]},
     )
     enumeration = tuple(c for c in context.caveats if c.code in _ENUMERATION_CAVEAT_CODES)
     return entries, (derived, *enumeration, *(() if hidden is None else (hidden,)))
@@ -20470,9 +23465,14 @@ def _entry_mod_with_caveats(
     return cast(ModPlacement, _dc_replace(outcome, caveats=(*outcome.caveats, *extra)))
 
 
-_CROSSWALK_SOURCE = "platform crosswalk (platform_ids_crosswalk.json, pinned sources cited inside)"
-_SYSTEM_IDS_SOURCE = (
-    "per-system platform ids (platform_ids_by_system.json, pinned sources cited inside)"
+# The platform questions' machine half. A declared system the table knows by no
+# name answers through its live <platform> tags, by two rules for two questions:
+# forward, a system belongs to what a pair asks for when one of its tags is
+# exactMatch to the asked systems (exact_platform_tags); reverse, a system's tag
+# stands for the one system it names, placed on one row it covers whole, and a
+# tag on several rows names none alone (names_one_system).
+_PLATFORM_TABLE_SOURCE = (
+    "platform table (platform_table.json with platform_overrides.json; pins and licences in SOURCES.md)"
 )
 
 
@@ -20481,43 +23481,70 @@ class _PlatformView:
     """One handle's platform-relevant reading of its catalogue, taken once per query.
 
     ``declared`` maps every system this installation's systems answer lists to
-    its platform tags; ``vocabulary_backed`` names the subset whose tags could
-    not be read live and came from the snapshot column instead (a sealed
-    catalogue's derived systems, a catalogue-less arrangement's whole list).
+    its platform tags — on an ES-DE frontend from the declarations ES-DE loads
+    (:func:`atlas.esde.loaded_declarations`), so a declaration it skips adds
+    nothing (#784 D61): on a catalogue read in full such a system is absent,
+    and while EmuDeck's bundled layer is sealed it is one the readable layers
+    do not declare, joining as a derived system where the installed cores
+    name it. ``vocabulary_backed`` names the subset whose tags could not be
+    read live and came from the snapshot column instead (a sealed catalogue's
+    derived systems, a catalogue-less arrangement's whole list).
     ``disabled`` maps the systems the catalogue's text carries only inside XML
-    comments — read where the handle can read them (the RetroDECK layers; a
+    comments, a live declaration of the same name winning over its comment —
+    read where the handle can read them (the RetroDECK layers; a
     sealed bundled file cannot be scanned, so on those handles a commented
     system degrades to *absent*, which is stated in the answer's tags rather
     than silently wrong). ``caveats`` is the route's full caveat list in the
     handle's pinned order — findings first, then the catalogue-status
-    statements — the same list the systems answer states.
+    statements — the same list the systems answer states. ``complete`` says
+    whether ``declared`` is the whole of what the catalogue declares — read in
+    full, no layer sealed — so that a system outside it is one this
+    installation does not have (#784 D53). A layer that does not parse leaves
+    the catalogue in force empty, since the frontend loads nothing from it,
+    but its text was not read as a declaration, so the view is not
+    ``complete`` there and atlas claims nothing about a name it does not
+    declare. ``skipped`` maps every system the catalogue declares in a form
+    ES-DE skips wholesale to the tag whose absence makes it do so
+    (:func:`atlas.esde.skipped_for`), for the statement that names it: the
+    frontend runs without it, so a complete view does not hold it (#784 D58)
+    and states it ``absent`` (#784 D61).
     """
 
-    declared: Mapping[str, tuple[str, ...]]
-    vocabulary_backed: frozenset[str]
-    disabled: Mapping[str, tuple[str, ...]]
+    declared: Mapping[SystemPair, tuple[str, ...]]
+    vocabulary_backed: frozenset[SystemPair]
+    disabled: Mapping[SystemPair, tuple[str, ...]]
     sources: tuple[str, ...]
     caveats: tuple[Caveat, ...]
+    complete: bool = False
+    skipped: Mapping[SystemPair, str] = field(default_factory=dict)
 
-
-def _absent_vocabulary_systems(view: _PlatformView) -> tuple[tuple[str, tuple[str, ...]], ...]:
-    """``(system, snapshot tags)`` for every vocabulary system the view neither declares nor disables."""
-    return tuple(
-        (system, vocabulary_platform_tags(system) or ())
-        for system in known_systems()
-        if system not in view.declared and system not in view.disabled
-    )
+    def status_of(self, system: SystemPair) -> PlatformSystemStatus:
+        """How firmly *system* is here: declared, disabled, or absent."""
+        if system in self.declared:
+            return PLATFORM_STATUS_DECLARED
+        if system in self.disabled:
+            return PLATFORM_STATUS_DISABLED
+        return PLATFORM_STATUS_ABSENT
 
 
 def _platform_matches(
-    view: _PlatformView, answers: Callable[[str, tuple[str, ...]], bool]
+    view: _PlatformView,
+    named: frozenset[SystemPair],
+    exact_tags: frozenset[str],
+    absent: tuple[tuple[SystemPair, tuple[str, ...]], ...],
 ) -> tuple[PlatformSystemMatch, ...]:
-    """Every system of *view* that *answers* ``(system, tags)`` accepts, status-qualified.
+    """Every system of *view* a translation names, status-qualified.
 
-    One walk for both routes of the forward question — a crosswalk platform
-    matched by tag, a per-system id matched by name — so a system answers
-    with the same status and tag provenance whichever route named it: declared
-    first, then disabled, then absent, each group alphabetical.
+    A system answers by its name when the translation names it in one of this
+    installation's own catalogue sources or among its cited pairs (*named*),
+    whatever its status; an absent one is one of *absent*, the installation's
+    own column it does not declare. A *declared* system
+    answers through its live ``<platform>`` tag too, when that tag is an exact
+    ES-DE platform key of the translation: the table does not know the name of
+    a system the user added by hand, but it knows the tag that system carries,
+    and a tag that covers exactly the asked systems names nothing else. A tag that covers more
+    (``arcade``) is never exact, so it lets no other system in. Declared first,
+    then disabled, then absent, each group alphabetical.
     """
     matches = [
         PlatformSystemMatch(
@@ -20529,21 +23556,195 @@ def _platform_matches(
             else PLATFORM_TAGS_CATALOGUE,
         )
         for system in sorted(view.declared)
-        if answers(system, view.declared[system])
+        if system in named or exact_tags & frozenset(view.declared[system])
     ]
     matches += [
         PlatformSystemMatch(
             system, PLATFORM_STATUS_DISABLED, view.disabled[system], PLATFORM_TAGS_CATALOGUE
         )
         for system in sorted(view.disabled)
-        if system not in view.declared and answers(system, view.disabled[system])
+        if system not in view.declared and system in named
     ]
     matches += [
         PlatformSystemMatch(system, PLATFORM_STATUS_ABSENT, tags, PLATFORM_TAGS_VOCABULARY)
-        for system, tags in _absent_vocabulary_systems(view)
-        if answers(system, tags)
+        for system, tags in absent
+        if system in named
     ]
     return tuple(matches)
+
+
+def _system_translation(
+    system: SystemPair, tags: tuple[str, ...], status: PlatformSystemStatus
+) -> PlatformTranslation:
+    """The table's answer for a system: by the pair it is named by, else by its tags.
+
+    Only a declared system answers through its tags, and only through the
+    ones that name one system (:func:`atlas.platforms.names_one_system`): a
+    tag that covers more (``arcade``) names none of its systems alone.
+    """
+    answer = translate((system,))
+    if answer.pairs[0].status == PAIR_KNOWN:
+        return answer
+    exact = [
+        (ESDE_PLATFORM_SOURCE, tag)
+        for tag in tags
+        if status == PLATFORM_STATUS_DECLARED and names_one_system(ESDE_PLATFORM_SOURCE, tag)
+    ]
+    return translate(exact) if exact else answer
+
+
+def _lifted(
+    translation: PlatformTranslation | None, codes: Collection[str] = LIFTED_CODES
+) -> tuple[Caveat, ...]:
+    """The translation's own statements the outer answer repeats — by default why a pair answered unknown, and
+    that pairs share a system only through different parts or overlaps of it (#784 D40).
+
+    One code and one data shape inside the translation and outside it: the
+    outer answer repeats what the table said rather than saying it again in
+    other words.
+    """
+    if translation is None:
+        return ()
+    return tuple(c for c in translation.caveats if c.code in codes)
+
+
+# What the translation says about a stated version: that the table holds
+# another, or that a folder pair's version was not applied. Only an answer
+# with no resolution block lifts these (#784 D56): every other answer states
+# them in its translation, and saying them twice would be one fact in two
+# places.
+_VERSION_CODES = (CAVEAT_PLATFORM_SOURCE_VERSION_DIFFERS, CAVEAT_PLATFORM_VERSION_UNAPPLIED)
+
+
+class _Resolved(NamedTuple):
+    """What resolving a system argument gives: the resolution, what the answer states, and the parsed pairs."""
+
+    resolution: SystemResolution
+    notes: tuple[Caveat, ...]
+    pairs: tuple[AskedPair, ...]
+
+
+def _version_unapplied(source: str, key: str, version: str) -> Caveat:
+    """A version stated on a pair in the installation's own catalogue source, which the read never applies (#784 D51)."""
+    return Caveat(
+        CAVEAT_PLATFORM_VERSION_UNAPPLIED,
+        f"{spelled((source, key))} is read live against this installation's catalogue, exactly as spelled, "
+        "and never meets the platform table, so the version stated with it was not applied",
+        {"source": source, "key": key, "version": version},
+    )
+
+
+def _keyed(
+    query: _SaveQuery, keys: tuple[str, ...], *, system_asked: bool, asked: tuple[SystemPair, ...]
+) -> _SaveQuery:
+    """*query* keyed by the ES-DE names a save record files its system under (#784 D50).
+
+    One name is the record's key; several key it where the entries the record
+    holds for them agree (:func:`_record_agreement`); none keys no record.
+    *system_asked* says whether a system was named at all, and *asked* is the
+    pairs that named it where they resolved to one system or to several each
+    candidate is keyed for (#784 D62).
+    """
+    return cast(_SaveQuery, _dc_replace(query, record_keys=keys, system_asked=system_asked, asked=asked))
+
+
+def _asked_systems(pairs: Sequence[AskedPair]) -> tuple[SystemPair, ...]:
+    """The systems *pairs* name, version aside, each once and in the order asked."""
+    return tuple(dict.fromkeys((source, key) for source, key, _ in pairs))
+
+
+def _entry_asked(spec: EmulatorSpec, asked: Sequence[AskedPair] | None) -> tuple[SystemPair, ...]:
+    """The pairs an entry's save question was asked by: the asker's where given, else the entry's own system."""
+    return _asked_systems(asked) if asked is not None else (_spec_system(spec),)
+
+
+def _with_system_notes(
+    placement: SavefilePlacement | Unresolved, notes: tuple[Caveat, ...]
+) -> SavefilePlacement | Unresolved:
+    """*placement* with what resolving its system stated ahead of its own caveats (#784 D44).
+
+    A refusal carries no caveat list and keeps its own reason; the notes are
+    about the system, which a refused placement never reached.
+    """
+    if not notes or isinstance(placement, Unresolved):
+        return placement
+    return cast(SavefilePlacement, _dc_replace(placement, caveats=(*notes, *placement.caveats)))
+
+
+def _shared[A](answers: Sequence[A], systems: tuple[SystemPair, ...], resolution: SystemResolution) -> A | None:
+    """The answer every candidate gives, in its shared form, or ``None`` (:func:`atlas._shared_answer.shared`).
+
+    The one place this module reaches the comparison, and at call time: the
+    comparison owns the dependency on the serializers, and :mod:`atlas.contract`
+    imports this module's answer types.
+    """
+    from ._shared_answer import shared
+
+    return shared(answers, systems, resolution)
+
+
+def _system_ambiguous(named: tuple[SystemPair, ...]) -> Caveat:
+    """The asked pairs name several systems of this installation, and atlas picks none (#784 D8, D9, D44)."""
+    sources, keys = parallel_lists(named)
+    return Caveat(
+        CAVEAT_SYSTEM_AMBIGUOUS,
+        f"the asked system names {len(named)} systems of this installation alike "
+        f"({', '.join(spelled(system) for system in named)}) — atlas picks none; ask with the one meant, "
+        "or with a further pair that narrows it",
+        {"sources": sources, "keys": keys},
+    )
+
+
+def _system_unanimous(named: tuple[SystemPair, ...]) -> Caveat:
+    """The asked pairs name several systems of this installation, and every one answers alike (#784 D62, D65)."""
+    sources, keys = parallel_lists(named)
+    return Caveat(
+        CAVEAT_SYSTEM_UNANIMOUS,
+        f"the asked system names {len(named)} systems of this installation alike "
+        f"({', '.join(spelled(system) for system in named)}) and every one of them gives this question the same "
+        "answer, which this is — atlas picks none, and the answer names no system",
+        {"sources": sources, "keys": keys},
+    )
+
+
+def _pairs_conflict(pairs: tuple[AskedPair, ...]) -> Caveat:
+    """The asked pairs share no system — atlas picks none of them (#784 D9, D44)."""
+    sources, keys = parallel_lists(tuple((source, key) for source, key, _ in pairs))
+    return Caveat(
+        CAVEAT_SYSTEM_PAIRS_CONFLICT,
+        "the asked pairs share no system of this installation — two names this catalogue reads live, "
+        "a conflict in the platform table, or a name the other pairs do not reach — so the question "
+        "answers for none",
+        {"sources": sources, "keys": keys},
+    )
+
+
+def _tag_notes(system: SystemPair, tags: tuple[str, ...]) -> tuple[Caveat, ...]:
+    """The statement for every tag that names no ES-DE platform id: ``ignore``, or a token outside them."""
+    platform_ids = platform_table().keys[ESDE_PLATFORM_SOURCE]
+    notes: list[Caveat] = []
+    for tag in tags:
+        if tag == "ignore":
+            notes.append(
+                Caveat(
+                    CAVEAT_PLATFORM_SCRAPING_IGNORED,
+                    "the catalogue tags this system `ignore` — ES-DE's deliberate "
+                    "opt-out from platform matching, a different fact than a "
+                    "missing tag",
+                    {"source": system[0], "key": system[1]},
+                )
+            )
+        elif tag not in platform_ids:
+            notes.append(
+                Caveat(
+                    CAVEAT_PLATFORM_UNKNOWN,
+                    "a <platform> token outside ES-DE's platform ids — ES-DE "
+                    "warns about and drops exactly this token, so it matches "
+                    "nothing anywhere",
+                    {"source": system[0], "key": system[1], "token": tag},
+                )
+            )
+    return tuple(notes)
 
 
 def _commented_map(texts: tuple[str | None, ...]) -> dict[str, tuple[str, ...]]:
@@ -20584,6 +23785,401 @@ class _CatalogueQueries:
     """
 
     kind: str
+    # The installation's own catalogue sources (#784 D43): the table columns
+    # whose keys its catalogue spells, read live, a bare name being the short
+    # form of a pair in the first. ES-DE's for every ES-DE frontend; RetroDECK
+    # adds its own (primehack, portmaster). EmuDeck's catalogue declares
+    # ES-DE's names only, at the pinned template too: its ROM folders (sneshd,
+    # primehacks) are folders, not systems its catalogue declares. A bare
+    # RetroArch's is libretro's, the database names its cores declare.
+    catalogue_columns: tuple[str, ...] = (ESDE_SOURCE,)
+    # Whether the pairs atlas packages for cores that declare no database name
+    # (atlas/data/core_systems.json) name systems here (#784 D46, D50): on a
+    # bare RetroArch they are the only name such a core has.
+    cites_core_systems: bool = False
+
+    def _naming(self) -> SystemNaming:
+        """How this installation names a system: its own sources and its cited pairs (:func:`system_naming`)."""
+        return system_naming(self.catalogue_columns, core_systems=self.cites_core_systems)
+
+    def _catalogue_system(self, name: str) -> SystemPair:
+        """The pair a name of this installation's catalogue is named by (:func:`catalogue_pair`)."""
+        return catalogue_pair(self.catalogue_columns, name)
+
+    def _named_systems(self, translation: PlatformTranslation) -> frozenset[SystemPair]:
+        """Every system of this installation the translation's intersection names, under any relation."""
+        return frozenset(named_systems(translation, self.catalogue_columns, self._naming().cited))
+
+    def _target_unknown(self, target: SystemPair) -> Caveat | None:
+        """``system-unknown`` for a system the table reached that this installation does not hold, or ``None``."""
+        if target not in self._naming().cited:
+            return self._own_system_unknown(target)
+        if self._cited_held(target):
+            return None
+        return system_unknown(
+            target,
+            f"{spelled(target)} is a system atlas names here only for the cores it is cited for, and no such "
+            "core is installed — nothing here reads it, so an empty answer says the system is unknown here, "
+            "not that it holds or needs nothing",
+        )
+
+    def _cited_held(self, target: SystemPair) -> bool:
+        """Whether a deployed core is cited for *target*: named by it, filed under it, or filing a file there."""
+        return _cited_core_installed(self._firmware_context(), target)
+
+    def _own_system_unknown(self, system: SystemPair) -> Caveat | None:
+        """``system-unknown`` for an own-source pair that names nothing here, or ``None`` (#784 D53).
+
+        The pair is one read live or one the table reached. Where it is
+        stated, the pair names no system of this installation:
+        :meth:`_resolve_pairs` sets an asked one aside as an unknown pair,
+        :meth:`_resolve_routed` a target the table reached (through
+        :meth:`_target_unknown`), and where it decides nothing else the
+        resolution is ``unknown`` beside it.
+
+        On an ES-DE frontend that is a system the catalogue, read in full,
+        does not declare, or one it declares without an ``<extension>`` list
+        or a ``<command>``, which ES-DE skips wholesale (#784 D58); where a
+        layer is sealed, the undeclared system may sit in it, and the sealed
+        statement riding the answer is the whole claim. Where a layer does not
+        parse, the invalid-layer finding is the whole claim, as nothing that
+        layer meant to declare was read. A bare RetroArch has no catalogue and
+        overrides this. Every question that takes a system states it, through
+        :meth:`_resolve` — RetroDECK's gamelist question, which has no caveat
+        list, by refusing. Where it is ``None`` the pair is read as the system
+        it spells.
+        """
+        view, _ = self._platform_view()
+        if not view.complete:
+            return None
+        missing = view.skipped.get(system)
+        if missing is not None:
+            lacks = (
+                "without an <extension> list that names an extension"
+                if missing == "extension"
+                else "without a <command> tag"
+            )
+            return system_unknown(
+                system,
+                f"the catalogue declares system {spelled(system)} {lacks}, and ES-DE skips such a system "
+                "wholesale (loadConfig, SystemData.cpp:1109-1119 @ v3.4.1) — the frontend runs without it, so an "
+                "empty answer says the system is not here, not that it holds or needs nothing",
+            )
+        if system in view.declared:
+            return None
+        declares = (
+            f"carries {spelled(system)} only inside an XML comment, which the frontend does not load"
+            if system in view.disabled
+            else f"declares no system {spelled(system)}"
+        )
+        return system_unknown(
+            system,
+            f"the catalogue was read and {declares} — an empty answer says the system is not here, not that "
+            "it holds or needs nothing",
+        )
+
+    def _skipped_systems(self, by_system: Mapping[str, SystemDeclaration]) -> dict[SystemPair, str]:
+        """Every system of *by_system* ES-DE skips wholesale, with the tag whose absence skips it (#784 D58)."""
+        return {
+            self._catalogue_system(name): missing
+            for name, declaration in by_system.items()
+            if (missing := skipped_for(declaration)) is not None
+        }
+
+    def _absent_systems(self, view: _PlatformView) -> tuple[tuple[SystemPair, tuple[str, ...]], ...]:
+        """``(system, snapshot tags)`` for every system of the own column the view neither declares nor disables.
+
+        The ES-DE frontends' column is the published system list
+        (:func:`atlas.known_systems`, unchanged until #797), tagged from its
+        snapshot column; a bare RetroArch overrides this with the libretro
+        column.
+        """
+        return tuple(
+            (pair, vocabulary_platform_tags(system) or ())
+            for system in known_systems()
+            if (pair := self._catalogue_system(system)) not in view.declared and pair not in view.disabled
+        )
+
+    def _resolve(self, system: SystemArgument, *, standing: bool = False) -> _Resolved:
+        """Which one system of this installation *system* names, and what the answer states about it (#784 D44).
+
+        A bare name is the short form of a pair in the first own source. A pair
+        in an own source is read live, exactly as spelled; a pair in any other
+        source goes through the platform table (#784 D43), and its systems here
+        are the keys of the own sources and the cited pairs the intersection
+        names in the first tier that names any — exact, then broad, then
+        narrow, never related; that tier decides, and a later one is never
+        tried. Several held own-source names, a table conflict, or
+        an own-source name the other pairs do not reach is a conflict. The
+        statements come back beside the resolution: the translation's own
+        (:func:`_lifted`), that a version stated on an own-source pair was not
+        applied (#784 D51), and why no single system was named. The parsed
+        pairs come back too, so no caller parses the argument again.
+
+        A system the installation does not hold, read live or reached through
+        the table, is no system here (#784 D53) — except where *standing* asks about the name's
+        standing itself (:meth:`platform_ids`), whose answer states that the
+        system is absent or disabled: there it stays the system it spells,
+        ``system-unknown`` beside it.
+        """
+        pairs = system_pairs(system, self.catalogue_columns[0])
+        resolution, notes = self._resolve_pairs(pairs, standing=standing)
+        return _Resolved(resolution, notes, pairs)
+
+    def _resolve_pairs(
+        self, pairs: tuple[AskedPair, ...], *, standing: bool = False
+    ) -> tuple[SystemResolution, tuple[Caveat, ...]]:
+        """:meth:`_resolve` over the parsed *pairs*.
+
+        Only systems this installation holds decide (#784 D53): an own-source
+        name it does not hold is an unknown pair that rides along, its
+        ``system-unknown`` beside the answer, and a routed target it does not
+        hold is no candidate — where no target of the tier is held, the
+        resolution is unknown and ``system-unknown`` names each. Asked for
+        a name's *standing*, nothing is set aside, and the statements ride
+        beside the system it names.
+        """
+        naming = self._naming()
+        asked_own = tuple(dict.fromkeys(self._catalogue_system(key) for source, key, _ in pairs if source in naming.own))
+        unheld_own = {own: stated for own in asked_own if (stated := self._own_system_unknown(own)) is not None}
+        own = asked_own if standing else tuple(name for name in asked_own if name not in unheld_own)
+        riding = tuple(unheld_own.values())
+        routed = [pair for pair in pairs if pair[0] not in naming.own]
+        translation = translate(routed) if routed else None
+        lifted = (
+            *_lifted(translation),
+            *(
+                _version_unapplied(source, key, version)
+                for source, key, version in pairs
+                if source in naming.own and version is not None
+            ),
+        )
+        tiers = systems_by_tier(translation, naming.own, naming.cited) if translation is not None else ()
+        if len(own) > 1 or (translation is not None and translation.intersection_status == INTERSECTION_CONFLICT):
+            return SystemResolution(RESOLUTION_CONFLICT, None, None, translation=translation), (
+                *lifted,
+                *riding,
+                _pairs_conflict(pairs),
+            )
+        if own:
+            return self._resolve_own(own[0], pairs, translation, tiers, (*lifted, *riding))
+        if not tiers:
+            return SystemResolution(RESOLUTION_UNKNOWN, None, None, translation=translation), (
+                *lifted,
+                *riding,
+                *(system_unknown((source, key)) for source, key, _ in routed),
+            )
+        return self._resolve_routed(tiers[0], translation, (*lifted, *riding), standing=standing)
+
+    def _resolve_routed(
+        self,
+        tier: tuple[SystemTier, tuple[SystemPair, ...]],
+        translation: PlatformTranslation | None,
+        lifted: tuple[Caveat, ...],
+        *,
+        standing: bool,
+    ) -> tuple[SystemResolution, tuple[Caveat, ...]]:
+        """:meth:`_resolve` for the systems the table names in the first tier that names any, no own name asked.
+
+        A target the installation does not hold is no candidate (#784 D53):
+        one held target is the system, several are ambiguous — until the
+        question asks each of them and finds they answer alike
+        (:meth:`_answered`) — and none leaves
+        the resolution unknown with ``system-unknown`` naming each target —
+        where some are held, the translation already names the others. The
+        first tier that names any target decides, held or not; a later tier is
+        never tried. Asked for a name's *standing*, every target stays, the
+        statements beside it.
+
+        A target in an own source is held where the installation declares it
+        (:meth:`_own_system_unknown`). A cited target — a system atlas names
+        by a pair outside the own sources (#784 D46, D50 b) — is held exactly
+        where a deployed core it is cited for is present (:meth:`_cited_held`):
+        on a bare RetroArch the core whose packaged pair or map target it is,
+        on RetroDECK and EmuDeck the core whose systemname maps to it.
+        Otherwise it is unheld like any other target.
+        """
+        relation, named = tier
+        unheld = {target: stated for target in named if (stated := self._target_unknown(target)) is not None}
+        held = named if standing else tuple(target for target in named if target not in unheld)
+        if not held:
+            return SystemResolution(RESOLUTION_UNKNOWN, None, None, translation=translation), (
+                *lifted,
+                *unheld.values(),
+            )
+        beside = (*lifted, *unheld.values()) if standing else lifted
+        if len(held) == 1:
+            return SystemResolution(RESOLUTION_RESOLVED, held[0], relation, translation=translation), beside
+        view, _ = self._platform_view()
+        candidates = tuple(SystemCandidate(candidate, view.status_of(candidate)) for candidate in held)
+        return SystemResolution(RESOLUTION_AMBIGUOUS, None, None, candidates, translation), (
+            *beside,
+            _system_ambiguous(held),
+        )
+
+    def _unversioned_own(self, pairs: tuple[AskedPair, ...]) -> tuple[AskedPair, ...]:
+        """*pairs* with the version dropped from each pair in an own source, which never meets the table (#784 D51)."""
+        own = self._naming().own
+        return tuple((source, key, None if source in own else version) for source, key, version in pairs)
+
+    def _resolve_own(
+        self,
+        own: SystemPair,
+        pairs: tuple[AskedPair, ...],
+        translation: PlatformTranslation | None,
+        tiers: tuple[tuple[SystemTier, tuple[SystemPair, ...]], ...],
+        lifted: tuple[Caveat, ...],
+    ) -> tuple[SystemResolution, tuple[Caveat, ...]]:
+        """:meth:`_resolve` for the one own-source name that decides: read live, the routed pairs reaching it or not.
+
+        Without routed pairs, or with only pairs the table cannot place, the
+        name decides as an exact match; with them, the routed pairs must reach
+        it in some tier, which then is its relation, and where none does, the
+        pairs conflict. Whether the installation holds the name is settled
+        before (:meth:`_resolve_pairs`).
+        """
+        if translation is None or translation.intersection_status == INTERSECTION_UNKNOWN:
+            return SystemResolution(RESOLUTION_RESOLVED, own, EXACT_TIER, translation=translation), lifted
+        reached: SystemTier | None = next((relation for relation, named in tiers if own in named), None)
+        if reached is None:
+            return SystemResolution(RESOLUTION_CONFLICT, None, None, translation=translation), (
+                *lifted,
+                _pairs_conflict(pairs),
+            )
+        return SystemResolution(RESOLUTION_RESOLVED, own, reached, translation=translation), lifted
+
+    def _unresolved_caveats(self, notes: tuple[Caveat, ...]) -> tuple[tuple[str, ...], tuple[Caveat, ...]]:
+        """What a question answering no single system states: what the systems answer states, and why.
+
+        The installation's own findings and catalogue status, as its platform
+        reading carries them, and any catalogue statement the resolved form
+        carries that the platform reading does not (:meth:`_catalogue_statements`),
+        then the resolution's statements, then the arrangement's evidence — the
+        empty or unknown form every system question shares (#784 D44). An
+        unknown form never states less about the catalogue than the resolved
+        form (#784 D53).
+        """
+        view, version = self._platform_view()
+        missing = tuple(statement for statement in self._catalogue_statements() if statement not in view.caveats)
+        return view.sources, (
+            *view.caveats,
+            *missing,
+            *notes,
+            *arrangement_caveats(self.kind, observed_version=version),
+        )
+
+    def _answered[A](
+        self,
+        resolved: _Resolved,
+        answer_for: Callable[[SystemPair, tuple[Caveat, ...], SystemResolution], A],
+        empty: Callable[[SystemResolution, tuple[Caveat, ...]], A],
+    ) -> A:
+        """A system question's answer for what *resolved* named: one system's, the shared one, or the empty form.
+
+        The one rule every question that answers for a resolved system goes
+        through (#784 D62, D64, D65 c). One system named: *answer_for* it.
+        Several, listed as candidates: each is asked as if it had been named
+        alone, with the statements of the resolution beside it —
+        ``system-unanimous`` where ``system-ambiguous`` stood — and where every
+        candidate gives the same answer that shared answer is the answer, under
+        the ``unanimous`` resolution (:func:`atlas._shared_answer.shared`);
+        where two answer differently, and where no single system was named, the
+        question's *empty* form.
+        """
+        resolution, notes, _ = resolved
+        if resolution.system is not None:
+            return answer_for(resolution.system, notes, resolution)
+        if resolution.status != RESOLUTION_AMBIGUOUS:
+            return empty(resolution, notes)
+        systems = tuple(candidate.system for candidate in resolution.candidates)
+        # Each candidate's answer is built with the statements the shared
+        # answer makes, system-unanimous among them, beside the ambiguous
+        # resolution it is asked under: the candidates' answers are compared
+        # and merged, never returned, and the merge swaps in the unanimous
+        # resolution — so the one set of notes is the shared answer's, and an
+        # answer that differs is answered by *empty* with the original notes.
+        stated = tuple(
+            _system_unanimous(systems) if note.code == CAVEAT_SYSTEM_AMBIGUOUS else note for note in notes
+        )
+        answers = [answer_for(system, stated, resolution) for system in systems]
+        unanimous = SystemResolution(
+            RESOLUTION_UNANIMOUS, None, None, resolution.candidates, resolution.translation
+        )
+        shared = _shared(answers, systems, unanimous)
+        return empty(resolution, notes) if shared is None else shared
+
+    def _catalogue_statements(self) -> tuple[Caveat, ...]:
+        """What every catalogue-informed answer of this installation states about its catalogue, system aside.
+
+        Its unknown forms carry these too, so an answer naming no system states
+        as much about the catalogue as one naming a system (#784 D53). None by
+        default: the platform reading already carries them.
+        """
+        return ()
+
+    @staticmethod
+    def _record_keys(system: SystemPair | None, asked: Sequence[AskedPair] = ()) -> tuple[str, ...]:
+        """The ES-DE names a packaged save record keys *system* by, resolved from the *asked* pairs (#784 D50).
+
+        A save-memory or save-format record is keyed by ES-DE's system names.
+        A system named in ES-DE's or RetroDECK's source keys it by its own key
+        as it stands, with no table between — a system a user added to the
+        catalogue by hand keys no record rather than borrowing one — and so
+        does an asked pair in one of those sources: ``("esde", "gb")`` asked
+        on a bare RetroArch keys gb. Any other system (libretro on a bare
+        RetroArch, a cited pair) keys the ES-DE names the table reaches from
+        it in its first tier, and where those are several the record keys
+        them where the entries it holds for them agree
+        (:func:`_record_agreement`). Empty where nothing names an ES-DE
+        system.
+        """
+        keys: tuple[str, ...]
+        if system is None:
+            keys = ()
+        elif system[0] in (ESDE_SOURCE, RETRODECK_SOURCE):
+            keys = (system[1],)
+        else:
+            keys = tuple(
+                dict.fromkeys(key for source, key, _ in asked if source in (ESDE_SOURCE, RETRODECK_SOURCE))
+            ) or tuple(key for _, key in systems_reached(translate([system]), (ESDE_SOURCE,))[1])
+        return keys
+
+    def _save_placement(
+        self,
+        system: SystemArgument | None,
+        place: Callable[[tuple[str, ...], tuple[SystemPair, ...]], SavefilePlacement | Unresolved],
+    ) -> SavefilePlacement | Unresolved:
+        """A save question's placement, *place* keyed by the names its *system* keys a core's recorded file set by.
+
+        The system is resolved as every system question resolves it (#784
+        D44), keyed by :meth:`_record_keys` and answered through the one rule
+        for several named systems (:meth:`_answered`); *place* takes the keys
+        and the systems the asked pairs name. The resolution's statements —
+        the platform codes it lifts and why no single system was named, or that
+        several answer alike — ride on the placement, so a system the asked
+        pairs do not name is said rather than answered as if none had been
+        asked. The placement carries no resolution (#784 D56), so what the
+        translation says about a stated version — that the table holds
+        another, or that a folder pair's was not applied — which every other
+        question states only there, is lifted onto it too.
+        """
+        if system is None:
+            return place((), ())
+        resolved = self._resolve(system)
+        lifted = _lifted(resolved.resolution.translation, _VERSION_CODES)
+        asked = _asked_systems(resolved.pairs)
+
+        def answer_for(
+            pair: SystemPair, notes: tuple[Caveat, ...], resolution: SystemResolution
+        ) -> SavefilePlacement | Unresolved:
+            del resolution
+            return _with_system_notes(place(self._record_keys(pair, resolved.pairs), asked), (*notes, *lifted))
+
+        def empty(resolution: SystemResolution, notes: tuple[Caveat, ...]) -> SavefilePlacement | Unresolved:
+            del resolution
+            return _with_system_notes(place((), ()), (*notes, *lifted))
+
+        return self._answered(resolved, answer_for, empty)
 
     @one_question
     def standalone_firmware_token(self, command: str) -> str | None:
@@ -20642,9 +24238,76 @@ class _CatalogueQueries:
     def _catalogue_absence(self) -> Caveat:
         raise NotImplementedError  # pragma: no cover - every handle supplies one
 
+    # The firmware half every handle also inherits (:class:`_FirmwareQueries`,
+    # first in each handle's bases, so these never answer).
+    def _firmware_context(self, *, cwd: str | None = None) -> FirmwareContext:
+        raise NotImplementedError  # pragma: no cover - _FirmwareQueries supplies it
+
+    def _firmware_for_system(
+        self,
+        system: SystemPair,
+        *,
+        verify: bool = False,
+        cwd: str | None = None,
+        content_path: str | None = None,
+    ) -> FirmwareAnswer:
+        raise NotImplementedError  # pragma: no cover - _FirmwareQueries supplies it
+
+    @one_question
+    def firmware_for_system(
+        self,
+        system: SystemArgument,
+        *,
+        verify: bool = False,
+        cwd: str | None = None,
+        content_path: str | None = None,
+    ) -> FirmwareAnswer:
+        """Which emulators can run *system*, and what does each of them want?
+
+        *system* is a name of this installation's catalogue, one pair, or
+        several pairs, resolved to one system first (#784 D44): on an ES-DE
+        frontend, a system atlas names by a cited pair (the TI-83 as RomM's
+        ``ti-83``, the Elektronika BK as libretro's ``BK-0010/BK-0011``)
+        answers from the installed cores' own declarations, as every system
+        does on a bare RetroArch, where libretro's names are its own. Asked
+        pairs that name several systems answer what every one of them gives
+        alike, its emulators compared as a set and listed by core file name,
+        with ``resolution`` ``unanimous`` (#784 D62, D63); asked pairs that
+        name no single system otherwise answer no emulators, with
+        ``resolution`` saying why.
+
+        ``cwd`` is the working folder the launch will use, an absolute host
+        path: it completes a standalone emulator's relative configured path
+        (xemu's), is ignored where no answer depends on it, and a value that
+        is not absolute raises ``ValueError``. ``content_path`` names the game
+        the launch is for, as :meth:`firmware_for_core` takes it.
+        """
+        checked_cwd(cwd)
+        checked_content_path(content_path)
+
+        def answer_for(pair: SystemPair, notes: tuple[Caveat, ...], resolution: SystemResolution) -> FirmwareAnswer:
+            answer = self._firmware_for_system(pair, verify=verify, cwd=cwd, content_path=content_path)
+            return cast(
+                FirmwareAnswer, _dc_replace(answer, caveats=_noted(notes, answer.caveats), resolution=resolution)
+            )
+
+        def empty(resolution: SystemResolution, notes: tuple[Caveat, ...]) -> FirmwareAnswer:
+            context = self._firmware_context(cwd=cwd)
+            return FirmwareAnswer(
+                root=context.root,
+                cores=(),
+                unclaimed=(),
+                hash_checked=verify,
+                sources=context.sources,
+                caveats=stated_once((*context.caveats, *self._catalogue_statements(), *notes)),
+                resolution=resolution,
+            )
+
+        return self._answered(self._resolve(system), answer_for, empty)
+
     @one_question
     def systems(self) -> SystemsAnswer:
-        """Every system the frontend catalogue declares, sorted."""
+        """Every system this installation lists, sorted — from its frontend catalogue or its installed cores."""
         answer, version = self._systems_answer()
         return _systems_with_caveats(
             answer, (*answer.caveats, *arrangement_caveats(self.kind, observed_version=version))
@@ -20655,166 +24318,155 @@ class _CatalogueQueries:
 
     @one_question
     def systems_for_platform(self, vocabulary: str, value: str) -> PlatformSystemsAnswer:
-        """Which systems here answer to a public platform id, and how firmly.
+        """Which systems here answer to a ``(source, key)`` pair, and how firmly.
 
-        The two halves of the question are answered from their two rightful
-        places: what the id *corresponds to* comes from the crosswalk (world
-        knowledge, pinned and cited), and whether the corresponding systems
-        *are here* is read off this installation — its catalogue's own
-        ``<platform>`` tags connect each system to its platform, so a system
-        the user added by hand translates without any table knowing it.
+        The single-pair form of the platform question (#784 D25). The two
+        halves are answered from their two rightful places: what the pair
+        *means* comes from the platform table (world knowledge, pinned and
+        cited, :func:`atlas.platforms.translate`), and whether the systems it
+        names *are here* is read off this installation.
 
-        An id that stands for one system rather than a platform — ScreenScraper
-        ``6`` is ``cps1``, tagged ``arcade`` like every arcade system — is
-        listed in the per-system table, and a listed id wins over the
-        crosswalk: the answer names that system in ``systems``, leaves
-        ``platforms`` empty, and qualifies the one system exactly as a tag
-        match would be — declared, disabled or absent.
+        *vocabulary* is a source of :func:`atlas.known_platform_vocabularies`,
+        or ``folder`` for a bare folder name; *value* is that source's key, a
+        string — a numeric id passes as its decimal string, and a non-string
+        value raises rather than being coerced. A pair the table holds no key
+        for answers no matches and the ``platform-unmapped`` caveat, a key the
+        table excludes on purpose ``platform-excluded`` (#784 D35), a source
+        the table does not include ``platform-source-unknown`` (D31) —
+        each the translation's own statement, lifted onto the answer: "no
+        system corresponds" is an answer, and inventing a folder name out of
+        the raw key is exactly the failure this question exists to prevent.
 
-        *vocabulary* is one of :data:`atlas.platforms.KNOWN_PLATFORM_VOCABULARIES`
-        and anything else raises — the set is atlas's own and closed. *value* is
-        a string, and a numeric id passes as its decimal string: a client
-        holding IGDB's numeric ``igdb_id`` asks with ``str(igdb_id)``, and a
-        non-string value raises rather than being coerced. A *value* neither
-        table carries answers no systems, no platforms, no matches and the
-        ``platform-unmapped`` caveat: "no platform corresponds" is an answer,
-        and inventing a folder name out of the raw id is exactly the failure
-        this question exists to prevent.
-
-        Each match's status says what the consumer's next step is: a
-        ``declared`` system takes content now, a ``disabled`` one exists in
-        the catalogue's text and is deliberately off, an ``absent`` one is
-        vocabulary knowledge only — this installation never scans a folder
-        for it. The match's ``tags_source`` states whether its tags were read
-        off the machine or taken from the stated build's snapshot column.
+        A system matches when the translation names it in a catalogue column
+        this installation deploys (:attr:`catalogue_columns`: ES-DE's system
+        names, and RetroDECK's own on a RetroDECK, and on a bare RetroArch
+        libretro's column) or among the cited pairs atlas packages for its
+        cores; a
+        declared system matches through its live ``<platform>`` tag too, when
+        that tag is an exact ES-DE platform key of the translation (see
+        :func:`_platform_matches`). Each match's status says what the
+        consumer's next step is: a ``declared`` system takes content now, a
+        ``disabled`` one exists in the catalogue's text and is deliberately
+        off, an ``absent`` one is vocabulary knowledge only. The match's
+        ``tags_source`` states whether its tags were read off the machine or
+        taken from the stated build's snapshot column.
         """
+        return self._systems_for_pairs(((vocabulary, value),))
+
+    @one_question
+    def systems_for_platforms(self, pairs: Sequence[Sequence[str | None]]) -> PlatformSystemsAnswer:
+        """Which systems here answer to several ``(source, key)`` pairs together, and how firmly.
+
+        The multi-pair form of :meth:`systems_for_platform` (#784 D7, D9): each
+        pair is ``(source, key)`` or ``(source, key, version)``, as
+        :func:`atlas.platforms.translate` takes them, and the translation
+        answers per pair and for their intersection. ``matches`` are the
+        systems the intersection names, qualified the same way; pairs that
+        share no system are a ``conflict`` and match nothing, because atlas
+        picks none. Every unknown pair's own caveat is lifted onto the answer,
+        and so is ``platform-parts-unestablished`` where the pairs share a
+        system only through different parts or overlaps of it (#784 D40). The
+        answer has the single-pair form's shape; ``translation.pairs`` names the
+        asked pairs in order (D41). At least one pair is asked; a malformed pair
+        raises.
+        """
+        return self._systems_for_pairs(pairs)
+
+    def _systems_for_pairs(self, pairs: Sequence[Sequence[str | None]]) -> PlatformSystemsAnswer:
         view, version = self._platform_view()
         tail = arrangement_caveats(self.kind, observed_version=version)
-        systems = systems_for(vocabulary, value)
-        if systems:
-            named = frozenset(systems)
-            return PlatformSystemsAnswer(
-                vocabulary,
-                value,
-                systems=systems,
-                matches=_platform_matches(view, lambda system, _tags: system in named),
-                sources=(*view.sources, _SYSTEM_IDS_SOURCE),
-                caveats=(*view.caveats, *tail),
-            )
-        resolved = platforms_for(vocabulary, value)
-        if not resolved:
-            unmapped = Caveat(
-                CAVEAT_PLATFORM_UNMAPPED,
-                "neither the per-system table nor the crosswalk answers to this id — "
-                "placing content under the raw id would name a folder no catalogue declares",
-                {"vocabulary": vocabulary, "value": value},
-            )
-            return PlatformSystemsAnswer(
-                vocabulary, value, caveats=(*view.caveats, unmapped, *tail)
-            )
-        wanted = frozenset(resolved)
+        translation = translate(pairs)
+        caveats = (*view.caveats, *_lifted(translation), *tail)
+        if translation.intersection_status == INTERSECTION_UNKNOWN:
+            return PlatformSystemsAnswer(translation, caveats=caveats)
         return PlatformSystemsAnswer(
-            vocabulary,
-            value,
-            resolved,
-            matches=_platform_matches(view, lambda _system, tags: bool(wanted & frozenset(tags))),
-            sources=(*view.sources, _CROSSWALK_SOURCE),
-            caveats=(*view.caveats, *tail),
+            translation,
+            matches=_platform_matches(
+                view,
+                self._named_systems(translation),
+                frozenset(exact_platform_tags(translation)),
+                self._absent_systems(view),
+            ),
+            sources=(*view.sources, _PLATFORM_TABLE_SOURCE),
+            caveats=caveats,
         )
 
     @one_question
-    def platform_ids(self, system: str) -> SystemPlatformsAnswer:
-        """One system's platform tags and their public identities, status-qualified.
+    def platform_ids(self, system: SystemArgument) -> SystemPlatformsAnswer:
+        """One system's platform tags and what the platform table says it is, status-qualified.
 
-        The reverse direction: which IGDB platform, libretro database names
-        and scraper ids belong to *system* — read from the system's own
-        ``<platform>`` tags where this installation declares it (a commented
-        block included), and from the stated build's snapshot column where it
-        does not (``tags_source`` says which). A name neither this machine
-        nor the vocabulary knows answers no identities and the
-        ``platform-unmapped`` caveat.
-
-        Only the crosswalk is translated out here, tag by tag. The ids the
-        per-system table lists for a system are not among the identities:
-        ``platform_ids("cps1")`` answers the ``arcade`` identities, not
-        ScreenScraper ``6``, though ``systems_for_platform("screenscraper",
-        "6")`` answers ``cps1``.
+        The reverse direction: every source's keys for *system*, resolved to
+        one system of this installation (:meth:`_resolve`, #784 D44) — the
+        table's answer for the pair this installation names it by, or,
+        for a declared system the table does not know by name (one the user
+        added by hand), for its live ``<platform>`` tags that each name one
+        system (:func:`atlas.platforms.names_one_system`). The tags are read
+        from the system's own ``<platform>`` text where this installation
+        declares it (a commented block included), and from the stated build's
+        snapshot column where it does not (``tags_source`` says which). A
+        system the table knows neither way answers an ``unknown`` translation
+        and the ``platform-unmapped`` caveat, as does a name neither this
+        machine nor the vocabulary knows. Asked pairs that name no single
+        system answer with no system, status or tags, the translation of the
+        pairs that went through the table — or, where every pair was read
+        live, of those pairs without the version a pair read live never meets
+        (#784 D51) — and ``resolution`` saying why. It is the one question
+        about a name's standing itself, so an own name the installation does
+        not hold stays that system, ``absent`` or ``disabled``, and its
+        resolution ``resolved``, ``system-unknown`` beside it (#784 D53):
+        telling "disabled here" from "an unknown name" is what it is for.
         """
+        resolution, notes, pairs = self._resolve(system, standing=True)
+        if resolution.system is None:
+            sources, caveats = self._unresolved_caveats(notes)
+            return SystemPlatformsAnswer(
+                None,
+                None,
+                None,
+                resolution.translation or translate(self._unversioned_own(pairs)),
+                sources=(*sources, _PLATFORM_TABLE_SOURCE),
+                caveats=caveats,
+                resolution=resolution,
+            )
+        pair = resolution.system
         view, version = self._platform_view()
         tail = arrangement_caveats(self.kind, observed_version=version)
-        if system in view.declared:
-            status = PLATFORM_STATUS_DECLARED
-            tags = view.declared[system]
-            tags_source = (
-                PLATFORM_TAGS_VOCABULARY
-                if system in view.vocabulary_backed
-                else PLATFORM_TAGS_CATALOGUE
-            )
-        elif system in view.disabled:
-            status, tags, tags_source = (
-                PLATFORM_STATUS_DISABLED,
-                view.disabled[system],
-                PLATFORM_TAGS_CATALOGUE,
-            )
+        status = view.status_of(pair)
+        if status == PLATFORM_STATUS_DECLARED:
+            tags = view.declared[pair]
+            tags_source = PLATFORM_TAGS_VOCABULARY if pair in view.vocabulary_backed else PLATFORM_TAGS_CATALOGUE
+        elif status == PLATFORM_STATUS_DISABLED:
+            tags, tags_source = view.disabled[pair], PLATFORM_TAGS_CATALOGUE
         else:
-            snapshot = vocabulary_platform_tags(system)
+            snapshot = dict(self._absent_systems(view)).get(pair)
             if snapshot is None:
-                unmapped = Caveat(
-                    CAVEAT_PLATFORM_UNMAPPED,
-                    "neither this installation's catalogue nor the vocabulary knows a "
-                    "system of this name, so there are no platform tags to translate",
-                    {"system": system},
-                )
+                # This installation's catalogue does not declare the system and its own column holds
+                # no tags for it; the table may still know it.
+                translation = _system_translation(pair, (), PLATFORM_STATUS_ABSENT)
                 return SystemPlatformsAnswer(
-                    system,
+                    pair,
                     PLATFORM_STATUS_ABSENT,
                     PLATFORM_TAGS_VOCABULARY,
-                    caveats=(*view.caveats, unmapped, *tail),
+                    translation,
+                    sources=(*view.sources, _PLATFORM_TABLE_SOURCE),
+                    caveats=(*view.caveats, *notes, *_lifted(translation), *tail),
+                    resolution=resolution,
                 )
-            status, tags, tags_source = (
-                PLATFORM_STATUS_ABSENT,
-                snapshot,
-                PLATFORM_TAGS_VOCABULARY,
-            )
-        identities: list[PlatformIdentities] = []
-        notes: list[Caveat] = []
-        for tag in tags:
-            if tag == "ignore":
-                notes.append(
-                    Caveat(
-                        CAVEAT_PLATFORM_SCRAPING_IGNORED,
-                        "the catalogue tags this system `ignore` — ES-DE's deliberate "
-                        "opt-out from platform matching, a different fact than a "
-                        "missing tag",
-                        {"system": system},
-                    )
-                )
-                continue
-            row = platform_identities(tag)
-            if row is None:
-                notes.append(
-                    Caveat(
-                        CAVEAT_PLATFORM_UNKNOWN,
-                        "a <platform> token outside the platform vocabulary — ES-DE "
-                        "warns about and drops exactly this token, so it matches "
-                        "nothing anywhere",
-                        {"system": system, "token": tag},
-                    )
-                )
-                continue
-            identities.append(row)
+            tags, tags_source = snapshot, PLATFORM_TAGS_VOCABULARY
+        translation = _system_translation(pair, tags, status)
         return SystemPlatformsAnswer(
-            system,
+            pair,
             status,
             tags_source,
+            translation,
             tags,
-            tuple(identities),
-            (*view.sources, _CROSSWALK_SOURCE),
-            (*view.caveats, *notes, *tail),
+            (*view.sources, _PLATFORM_TABLE_SOURCE),
+            (*view.caveats, *notes, *_tag_notes(pair, tags), *_lifted(translation), *tail),
+            resolution,
         )
 
     @one_question
-    def rom_location(self, system: str) -> RomPlacement:
+    def rom_location(self, system: SystemArgument) -> RomPlacement:
         """Where *system*'s ROMs live, and which extensions the frontend launches.
 
         Both facts are declared per system in the frontend's own catalogue and
@@ -20826,12 +24478,23 @@ class _CatalogueQueries:
         has one atlas has not established, its catalogue could not be read, the
         readable part of it declares nothing while the rest is sealed away, or
         the catalogue was read and this is what it says — no such system, or a
-        ``%ROMPATH%`` nothing here resolves.
+        ``%ROMPATH%`` nothing here resolves. Asked pairs that name several
+        systems answer the directory every one of them gives alike, with
+        ``resolution`` ``unanimous`` (#784 D62); asked pairs that name no single
+        system otherwise answer no directory, with ``resolution`` saying why
+        (#784 D44).
         """
-        answer, version = self._rom_location_answer(system)
-        return _rom_placement_with_caveats(
-            answer, (*answer.caveats, *arrangement_caveats(self.kind, observed_version=version))
-        )
+        def answer_for(pair: SystemPair, notes: tuple[Caveat, ...], resolution: SystemResolution) -> RomPlacement:
+            answer, version = self._rom_location_answer(pair)
+            return _rom_placement_with_caveats(
+                answer, (*notes, *answer.caveats, *arrangement_caveats(self.kind, observed_version=version)), resolution
+            )
+
+        def empty(resolution: SystemResolution, notes: tuple[Caveat, ...]) -> RomPlacement:
+            sources, caveats = self._unresolved_caveats(notes)
+            return RomPlacement(sources=sources, caveats=caveats, resolution=resolution)
+
+        return self._answered(self._resolve(system), answer_for, empty)
 
     @one_question
     def rom_locations(self) -> RomLocationsAnswer:
@@ -20841,8 +24504,7 @@ class _CatalogueQueries:
         system, asked within this one question, so the catalogue is read and
         parsed once for all of them rather than once per system. The systems
         answer's sources and caveats ride once on the whole answer: an empty
-        one says whether the catalogue declares no systems or could not be
-        read.
+        one says which empty it is, exactly as the systems answer does.
         """
         listed = self.systems()
         return RomLocationsAnswer(
@@ -20852,7 +24514,7 @@ class _CatalogueQueries:
         )
 
     @one_question
-    def emulators_for(self, system: str, *, content_path: str | None = None) -> CatalogueAnswer:
+    def emulators_for(self, system: SystemArgument, *, content_path: str | None = None) -> CatalogueAnswer:
         """The emulators that can launch *system*, in launch-priority order.
 
         The first entry is the effective default, resolved live through the
@@ -20883,14 +24545,30 @@ class _CatalogueQueries:
         one too, and ``catalogue-invalid`` besides, since this answer reads the
         catalogue — so an empty caveat list is not what "read, and it declares
         nothing" looks like there.
+
+        *system* is a name of this installation's catalogue, one pair, or
+        several pairs, resolved to one system first (#784 D44). Asked pairs
+        that name several systems answer the entries every one of them gives
+        alike, in the same order, with ``resolution`` ``unanimous`` and no
+        system on an entry (#784 D62, D63); asked pairs that name no single
+        system otherwise answer no entries, with ``resolution`` saying why.
         """
-        answer, version = self._catalogue_answer(system, content_path=content_path)
-        return _catalogue_with_caveats(
-            answer, (*answer.caveats, *arrangement_caveats(self.kind, observed_version=version))
-        )
+        def answer_for(pair: SystemPair, notes: tuple[Caveat, ...], resolution: SystemResolution) -> CatalogueAnswer:
+            answer, version = self._catalogue_answer(pair, content_path=content_path)
+            return _catalogue_with_caveats(
+                answer, (*notes, *answer.caveats, *arrangement_caveats(self.kind, observed_version=version)), resolution
+            )
+
+        def empty(resolution: SystemResolution, notes: tuple[Caveat, ...]) -> CatalogueAnswer:
+            sources, caveats = self._unresolved_caveats(notes)
+            return CatalogueAnswer(sources=sources, caveats=caveats, resolution=resolution)
+
+        return self._answered(self._resolve(system), answer_for, empty)
 
     @one_question
-    def launch_command(self, system: str, content_path: str, *, label: str | None = None) -> LaunchCommandAnswer:
+    def launch_command(
+        self, system: SystemArgument, content_path: str, *, label: str | None = None
+    ) -> LaunchCommandAnswer:
         """The command the frontend would run for *content_path* as *system* content, taken apart.
 
         The entry is the one *label* names — the catalogue's label, unique per
@@ -20910,53 +24588,247 @@ class _CatalogueQueries:
         ``command`` is ``None`` exactly where the answer refuses: a label the
         system does not carry (``launch-command-label-unknown``), an entry
         whose launch is not ``startable`` (its own reason caveat), a frontend
-        build no reading of ES-DE is pinned for (``frontend-build-unpinned``),
-        or a command atlas does not take apart — shell syntax beyond plain
+        build no reading of ES-DE is pinned for (``frontend-build-unpinned``)
+        or one this runtime cannot read out of its AppImage
+        (``frontend-build-sealed``), or a command atlas does not take apart — shell syntax beyond plain
         words, an ``env`` option, a ``.desktop`` file, an entry ES-DE itself
-        refuses, an ``%INJECT%`` file it cannot read or one that injects
-        itself. RetroDECK takes its commands apart; EmuDeck's entries carry the
-        frontend's lookup and its commands are not taken apart yet
-        (``launch-resolution-unsupported`` naming the installation), and a bare
-        RetroArch has no frontend catalogue at all.
+        refuses, a system whose commands are all blank
+        (``launch-resolution-unsupported``), an ``%INJECT%`` file it cannot
+        read or one that injects itself. RetroDECK and EmuDeck take their commands apart; EmuDeck's
+        command carries the launcher script it runs, with the script's steps,
+        or is refused where no reading is pinned for that script and the files
+        it rests on (``launcher-script-unpinned``); a bare RetroArch has no
+        frontend catalogue at all. A command carries what its program reads
+        from the distribution's own start (``distribution_environment``):
+        RetroDECK's through the reading pinned for its component launcher,
+        ``null`` beside ``launch-environment-unpinned`` where none is, and
+        EmuDeck's empty.
+
+        *system* is resolved as every system question resolves it (#784 D44).
+        Asked pairs that name several systems answer the command every one of
+        them gives alike for the same entry, its declared position included,
+        with ``resolution`` ``unanimous`` (#784 D62, D63); asked pairs that
+        name no single system otherwise answer no entry and no command, with
+        ``resolution`` saying why.
         """
         if not os.path.isabs(content_path):
             raise ValueError(f"content_path must be an absolute path, got {content_path!r}")
-        answer, version = self._launch_command_answer(system, content_path, label)
-        return _launch_command_with_caveats(
-            answer, (*answer.caveats, *arrangement_caveats(self.kind, observed_version=version))
-        )
+        def answer_for(
+            pair: SystemPair, notes: tuple[Caveat, ...], resolution: SystemResolution
+        ) -> LaunchCommandAnswer:
+            answer, version = self._launch_command_answer(pair, content_path, label)
+            return _launch_command_with_caveats(
+                answer,
+                _noted(notes, (*answer.caveats, *arrangement_caveats(self.kind, observed_version=version))),
+                resolution,
+            )
+
+        def empty(resolution: SystemResolution, notes: tuple[Caveat, ...]) -> LaunchCommandAnswer:
+            sources, caveats = self._unresolved_caveats(notes)
+            return LaunchCommandAnswer(sources=sources, caveats=caveats, resolution=resolution)
+
+        return self._answered(self._resolve(system), answer_for, empty)
 
     @one_question
-    def launchable(self, system: str, content_path: str) -> LaunchabilityAnswer:
-        """Whether *content_path* launches as *system* content here — and why not, when not.
+    def launchable(
+        self, system: SystemArgument, content_path: str, *, label: str | None = None
+    ) -> LaunchabilityAnswer:
+        """Whether the emulator that would run starts *content_path* as *system* content here — and why not, when not.
 
-        The positive half is a read: the frontend's own accept-list for the
-        system, matched the way ES-DE matches it (the file name's token from
-        its last dot, compared exactly and case-sensitively), with the entry
-        that would run resolved through the same selection hierarchy
-        :meth:`emulators_for` applies. The negative half is the interesting
-        one, and the ``verdict`` keeps its meanings apart:
+        The question is the emulator's, never whether ES-DE's scan lists the
+        path (#776 D1). ES-DE decides which entry runs — the selection
+        hierarchy :meth:`emulators_for` applies — and that entry is judged on
+        what ``%ROM%`` hands it, the way its emulator judges it: a libretro
+        core's claims, RetroArch's archive and directory handling, a standalone
+        loader card, or the emulator's own boot or open of the path. The
+        ``verdict`` keeps its meanings apart:
 
-        - ``not-accepted`` — no token in the accept-list equals this file's
-          extension, so ES-DE never scans it: pick another file, or another
-          form of the content.
+        - ``launchable`` — the entry's reading takes the path.
+        - ``entry-not-accepted`` — the entry is established not to start it;
+          ``alternatives`` names the declared entries established to.
+        - ``unestablished`` — the entry's reading ended without a take or a
+          refusal: an emulator whose loader atlas has not read, a card whose
+          builds disagree, a boot or an open that stops short, a directory a
+          core opens through its own loader, a file the libretro core does
+          not claim (D3, D9, D10); an archive whose contents alone are unread
+          stays ``launchable`` (D11). What the reading did establish
+          (``boots``, ``opens``) stays on the answer.
         - ``needs-installation`` — the format is real content for the platform
           and an installation step has to run before anything launches (a PSN
-          ``.pkg``): recorded world knowledge, cited in the sources.
-        - ``unknown`` — the system is not one this catalogue declares, or the
-          catalogue could not be read: a statement about the look, never about
-          the file, and never collapsed into either 'no'.
+          ``.pkg``): recorded world knowledge, cited in the sources, answered
+          before any entry is asked. ``installers`` names the emulators that
+          install it, each with the system's entry that runs it — empty where
+          no emulator RetroDECK or EmuDeck sets up installs it.
+        - ``unknown`` — the system is not one this catalogue declares or runs,
+          or the catalogue could not be read: a statement about the look,
+          never about the path.
 
-        One boundary is stated on every ``launchable`` verdict rather than
-        silently crossed: the accept-list is declared per *system* and the
-        command per *emulator*, so a file the list accepts may still be one
-        the entry that runs cannot read (issue #66 tracks resolving that per
-        entry).
+        How the frontend expects the game named is stated beside the verdict:
+        where ES-DE's scan would not list the path under its name,
+        ``frontend-name-unscanned`` names every token that would make it, in
+        the accept-list's order (D2, D4), and says nothing about where the
+        path lies (D6).
+
+        *label* names the entry to judge instead of the one that would run —
+        a caller that starts the game through an entry of its own choice asks
+        about that entry. It is chosen the way :meth:`launch_command` chooses
+        it, and the verdict, ``entry`` and ``alternatives`` are then about the
+        named entry. On a system ES-DE loads, a label the system's entries
+        do not carry answers ``unknown`` with ``launch-command-label-unknown``,
+        the refusal :meth:`launch_command` gives it. Where the entries are
+        derived from the installed cores — a bare RetroArch's, those of a
+        system only the cores declare while EmuDeck's bundled layer is
+        sealed, and those of a system an ES-DE frontend names by a cited pair
+        (#784 D57) — the verdict stays ``unknown`` (D8), and a label none of
+        them carries is refused the same way beside it. Asked pairs that name
+        several systems answer the verdict every one of them gives alike — the
+        same entry, its declared position included, and the same accepted
+        tokens, alternatives and installers — with ``resolution`` ``unanimous``
+        (#784 D62, D63); asked pairs that name no single system otherwise
+        answer ``unknown``, with ``resolution`` saying why (#784 D44).
         """
-        answer, version = self._launchable_answer(system, content_path)
-        return _launchable_with_caveats(
-            answer, (*answer.caveats, *arrangement_caveats(self.kind, observed_version=version))
+        def answer_for(
+            pair: SystemPair, notes: tuple[Caveat, ...], resolution: SystemResolution
+        ) -> LaunchabilityAnswer:
+            answer, version = self._launchable_answer(pair, content_path, label)
+            return _launchable_with_caveats(
+                answer,
+                _noted(notes, (*answer.caveats, *arrangement_caveats(self.kind, observed_version=version))),
+                resolution,
+            )
+
+        def empty(resolution: SystemResolution, notes: tuple[Caveat, ...]) -> LaunchabilityAnswer:
+            sources, caveats = self._unresolved_caveats(notes)
+            return LaunchabilityAnswer(
+                verdict=VERDICT_UNKNOWN,
+                extension=esde_extension(content_path),
+                sources=sources,
+                caveats=caveats,
+                resolution=resolution,
+            )
+
+        return self._answered(self._resolve(system), answer_for, empty)
+
+    @one_question
+    def save_portability(
+        self,
+        system: SystemArgument,
+        *,
+        source: str,
+        target: str,
+        content_path: str | None = None,
+        cwd: str | None = None,
+        appendconfig: Sequence[str] = (),
+    ) -> SavePortabilityAnswer:
+        """Whether the entry labelled *target* reads what the one labelled *source* wrote (#577).
+
+        Both entries are this system's, named by their catalogue labels the way
+        :meth:`launch_command` names one, and the question is directed: the
+        source wrote the save, the target would read it. Each entry's own save
+        question (:meth:`EmulatorEntry.savefile_location`) is asked with
+        *content_path*, *cwd* and *appendconfig*, exactly as it takes them, and
+        the answer compares the two part by part — see
+        :class:`SavePortabilityAnswer`. A label no entry
+        carries answers ``unestablished`` with ``entry-label-unknown``; naming
+        one entry twice is not a question and raises ``ValueError``. *source*
+        and *target* are catalogue labels; *system* is resolved to one system
+        first (#784 D44). Asked pairs that name several systems answer what
+        every one of them gives alike, with ``resolution`` ``unanimous``
+        (#784 D62); asked pairs that name no single system otherwise answer
+        ``unestablished``, with ``resolution`` saying why.
+        """
+        checked_cwd(cwd)
+        files = checked_appendconfig(appendconfig)
+        if source == target:
+            raise ValueError(f"source and target name the same entry ({source!r}) — a save is not moved to itself")
+        resolved = self._resolve(system)
+
+        def answer_for(
+            pair: SystemPair, notes: tuple[Caveat, ...], resolution: SystemResolution
+        ) -> SavePortabilityAnswer:
+            answer, version = self._save_portability_answer(
+                pair,
+                asked=resolved.pairs,
+                record_systems=self._record_keys(pair, resolved.pairs),
+                source=source,
+                target=target,
+                content_path=content_path,
+                cwd=cwd,
+                appendconfig=files,
+            )
+            return _portability_with_caveats(
+                answer, (*notes, *answer.caveats, *arrangement_caveats(self.kind, observed_version=version)), resolution
+            )
+
+        def empty(resolution: SystemResolution, notes: tuple[Caveat, ...]) -> SavePortabilityAnswer:
+            sources, caveats = self._unresolved_caveats(notes)
+            return SavePortabilityAnswer(
+                verdict=PORTABILITY_UNESTABLISHED, sources=sources, caveats=caveats, resolution=resolution
+            )
+
+        return self._answered(resolved, answer_for, empty)
+
+    def _save_portability_answer(
+        self,
+        system: SystemPair,
+        *,
+        asked: tuple[AskedPair, ...],
+        record_systems: tuple[str, ...],
+        source: str,
+        target: str,
+        content_path: str | None,
+        cwd: str | None,
+        appendconfig: tuple[str, ...],
+    ) -> tuple[SavePortabilityAnswer, str | None]:
+        """The pair over one catalogue read: both entries' save answers, weighed by their records."""
+        catalogue, version = self._catalogue_answer(system, content_path=content_path)
+        outcome = portability_answer(
+            system,
+            asked=_asked_systems(asked),
+            record_systems=record_systems,
+            source=source,
+            target=target,
+            entries=catalogue.entries,
+            ask=lambda entry: entry._keyed_savefile_location(  # pyright: ignore[reportPrivateUsage]
+                asked, content_path=content_path, cwd=cwd, appendconfig=appendconfig
+            ),
+            running=self._portability_build,
+            token=lambda entry: self.standalone_firmware_token(entry.command),
+            caveats=catalogue.caveats,
+            content_path=content_path,
         )
+        answer = SavePortabilityAnswer(
+            verdict=outcome.verdict,
+            source=outcome.source,
+            target=outcome.target,
+            parts=outcome.parts,
+            sources=outcome.sources,
+            caveats=outcome.caveats,
+        )
+        return answer, version
+
+    def _portability_build(self, entry: EmulatorEntry) -> str | None:
+        """The build this machine names for *entry* — what a save-format record's pin is held against (#577 D5)."""
+        if entry.kind == KIND_LIBRETRO and entry.core_so is not None:
+            return self._portability_core_version(entry.core_so)
+        if entry.kind == KIND_STANDALONE:
+            return self._portability_standalone_release(self.standalone_firmware_token(entry.command))
+        return None
+
+    def _portability_core_version(self, core_so: str) -> str | None:
+        """The ``library_version`` the core the save route loads answers — ``None`` on a handle with no RetroArch."""
+        del core_so
+        return None
+
+    def _portability_standalone_release(self, token: str | None) -> str | None:
+        """The release a deploy states for a standalone emulator's build — ``None`` where no deploy tree states one.
+
+        Only RetroDECK writes one (its components' ``component_version``);
+        EmuDeck runs what it downloaded without such a record, and a bare
+        RetroArch launches no standalone emulator.
+        """
+        del token
+        return None
 
     # The public questions above are the whole catalogue surface, and a
     # handle overrides the ``_…_answer`` methods below instead: what it
@@ -20982,30 +24854,36 @@ class _CatalogueQueries:
         return SystemsAnswer(caveats=(*self.health().issues, self._catalogue_absence())), None
 
     def _catalogue_answer(
-        self, system: str, *, content_path: str | None = None
+        self, system: SystemPair, *, content_path: str | None = None
     ) -> tuple[CatalogueAnswer, str | None]:
         del system, content_path  # with no catalogue, every system and file is refused alike
         return CatalogueAnswer(caveats=(*self.health().issues, self._catalogue_absence())), None
 
     def _launchable_answer(
-        self, system: str, content_path: str
+        self, system: SystemPair, content_path: str, label: str | None
     ) -> tuple[LaunchabilityAnswer, str | None]:
-        # The accept-list lives in the catalogue this arrangement does not
-        # have, so the verdict is unknown for the same reason the entry list
-        # is empty — the refusal is the catalogue question's own, worn by
-        # this answer's shape.
+        # The entries live in the catalogue this arrangement does not have,
+        # so no entry runs and the verdict is unknown for the same reason the
+        # entry list is empty — the refusal is the catalogue question's own,
+        # worn by this answer's shape. Entries derived from the installed
+        # cores (an ES-DE frontend's for a cited system) leave it unknown: no
+        # frontend entry decides which core runs (#776 D8). A label is looked
+        # up the way the launch command looks it up, so one no entry carries
+        # is refused here as there.
         answer, version = self._catalogue_answer(system, content_path=content_path)
+        chosen = _chosen_entry(answer.entries, label, system)
         return (
             LaunchabilityAnswer(
                 verdict=VERDICT_UNKNOWN,
                 extension=esde_extension(content_path),
-                caveats=answer.caveats,
+                sources=answer.sources,
+                caveats=(*answer.caveats, *((chosen,) if isinstance(chosen, Caveat) else ())),
             ),
             version,
         )
 
     def _launch_command_answer(
-        self, system: str, content_path: str, label: str | None
+        self, system: SystemPair, content_path: str, label: str | None
     ) -> tuple[LaunchCommandAnswer, str | None]:
         # The command is the chosen entry's, so its refusals start as the
         # catalogue's: no catalogue, no entry, an entry the lookup does not
@@ -21024,7 +24902,7 @@ class _CatalogueQueries:
         )
         return LaunchCommandAnswer(chosen, None, answer.sources, (*answer.caveats, unevaluated)), version
 
-    def _rom_location_answer(self, system: str) -> tuple[RomPlacement, str | None]:
+    def _rom_location_answer(self, system: SystemPair) -> tuple[RomPlacement, str | None]:
         # Same refusal as the two above, for the same reason: where a system's
         # ROMs live is declared in the catalogue this arrangement does not have,
         # so the honest answer names the absence rather than a directory.
@@ -21046,6 +24924,163 @@ def _build_unpinned(build: str | None) -> Caveat:
         "pinned to another — what this build would run is not established",
         {"version": build},
     )
+
+
+def _build_sealed() -> Caveat:
+    """The refusal of a launch command whose frontend build sits in an AppImage this runtime cannot open."""
+    return Caveat(
+        CAVEAT_FRONTEND_BUILD_SEALED,
+        "the frontend's build is stated inside its AppImage, which this runtime cannot open — it lacks the codec the "
+        "image is compressed with — so the build, and with it what the frontend would run, is not established; the "
+        "capability is the runtime's, not the machine's",
+        {},
+    )
+
+
+def _probe_bool(probe: Probe) -> bool | None:
+    """A probe as a test's answer: hit true, miss false, ``None`` where it cannot be told."""
+    return None if probe == PROBE_UNKNOWN else probe == PROBE_HIT
+
+
+def _ryujinx_sdl2(config: ReadResult) -> bool | None:
+    """Whether Ryujinx's ``Config.json`` names an SDL2 gamepad: no file is no such name, since ``jq`` fails on it and
+    the fix takes no branch; a file atlas cannot read cannot be told.
+    """
+    if config.status == READ_MISSING:
+        return False
+    if config.text is None:
+        return None
+    return ryujinx_names_sdl2(config.text)
+
+
+def _read_line(read: ReadResult) -> str | None:
+    """What ``$(cat file)`` yields for *read*: the text without its trailing newlines, nothing for a missing file,
+    ``None`` where atlas cannot read what is there.
+    """
+    if read.status == READ_MISSING:
+        return ""
+    return None if read.text is None else read.text.rstrip("\n")
+
+
+def _script_unpinned(path: str, helper: str | None = None) -> Caveat:
+    """The refusal of a launch command that runs an EmuDeck launcher script no reading is pinned for — the script
+    itself, or *helper*, a file the reading rests on that is not the one it was made from.
+    """
+    if helper is None:
+        return Caveat(
+            CAVEAT_LAUNCHER_SCRIPT_UNPINNED,
+            f"the command runs EmuDeck's launcher script {path}, which runs steps of its own around the emulator, and "
+            "atlas states what a script runs only for a copy its reading is pinned to — none is pinned for this one, "
+            "so what this launch runs is not established",
+            {"path": path},
+        )
+    return Caveat(
+        CAVEAT_LAUNCHER_SCRIPT_UNPINNED,
+        f"the command runs EmuDeck's launcher script {path}, whose reading is pinned together with every file it "
+        f"sources or executes, and {helper} is not the file that reading was made from — what this launch runs is "
+        "not established",
+        {"path": path, "helper": helper},
+    )
+
+
+def _environment_unpinned(
+    program: str, blob: str | None, start_file: str | None = None, start_blob: str | None = None
+) -> Caveat:
+    """The note beside a RetroDECK command whose program no reading of RetroDECK's start is pinned for — the program
+    itself, or *start_file*, a start file the reading rests on that is not the one it was made from.
+
+    A hash atlas could not take — a program that is no file it can hash, a
+    start file the sandbox does not show — is left out of the data, as a value
+    nothing was read for is everywhere else.
+    """
+    data = {"path": program}
+    if blob is not None:
+        data["blob"] = blob
+    if start_file is None:
+        return Caveat(
+            CAVEAT_LAUNCH_ENVIRONMENT_UNPINNED,
+            f"the command runs {program}, and atlas states what a program reads from RetroDECK's own start only for a "
+            "component launcher its reading is pinned to — none is pinned for this one, so what it needs beyond the "
+            "command is not stated",
+            data,
+        )
+    data["start_file"] = start_file
+    if start_blob is not None:
+        data["start_blob"] = start_blob
+    return Caveat(
+        CAVEAT_LAUNCH_ENVIRONMENT_UNPINNED,
+        f"the command runs {program}, whose reading of RetroDECK's start is pinned together with the start files that "
+        f"define what it reads, and {start_file} is not the file that reading was made from — what the program needs "
+        "beyond the command is not stated",
+        data,
+    )
+
+
+def _environment_unread(variable: str, file: str) -> Caveat:
+    """The note beside a RetroDECK command whose start variable *variable* carries no value because *file*, which
+    the value rests on, could not be read."""
+    return Caveat(
+        CAVEAT_LAUNCH_ENVIRONMENT_UNREAD,
+        f"{variable} is computed at RetroDECK's start from what the sandbox starts with, and {file}, which that rests "
+        "on, could not be read — its value is not stated",
+        {"variable": variable, "file": file},
+    )
+
+
+# The two values the sandbox starts RetroDECK with that a start line may expand
+# and atlas reads on the machine (:meth:`RetroDeck._start_values`).
+_XDG_CONFIG_HOME = "XDG_CONFIG_HOME"
+_LD_LIBRARY_PATH = "LD_LIBRARY_PATH"
+_CONFIG_HOME_SOURCE = (
+    "XDG_CONFIG_HOME as the sandbox starts: {}, the app's config home — flatpak run sets it after every metadata, "
+    "overrides and --env value (flatpak-context.c:3175, reached from flatpak-run.c:3574 after :3352 @ 1.16.6)"
+)
+_LIBRARY_PATH_UNSET_SOURCE = (
+    "LD_LIBRARY_PATH as the sandbox starts: {state}, so empty — flatpak run unsets it (flatpak-run.c:547, applied at "
+    ":3351 @ 1.16.6), the runtime's metadata, the app's and the overrides files apply on top in that order "
+    "(:3137, :3144, :3352; read live: {read}), and the runtime keeps its own ld.so.cache ({ldconfig}, :3336-3346), "
+    "so no extension's library folder joins it (:197-211)"
+)
+_LIBRARY_PATH_SET_SOURCE = (
+    "LD_LIBRARY_PATH as the sandbox starts: {value!r}, set by {set_by} — the runtime's metadata, the app's and the "
+    "overrides files apply in that order on top of flatpak run's unset (flatpak-run.c:547, :3137, :3144, :3352 "
+    "@ 1.16.6; read live: {read})"
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _StartValue:
+    """One value the sandbox starts RetroDECK with, as atlas reads it on the machine.
+
+    ``value`` is ``None`` where it is not established; ``source`` cites the
+    reading a stated value rests on; ``unread`` names the file whose read
+    failed where that is why the value is not established.
+    """
+
+    value: str | None
+    source: str = ""
+    unread: str | None = None
+
+
+def _runtime_sought(metadata: Mapping[str, Mapping[str, str]], deploy: _Deploy, home: str) -> str | None:
+    """Where the runtime the app's *metadata* names would be deployed in the installation that carries *deploy* —
+    ``None`` where the metadata names none."""
+    ref = _gkeyfile_string(metadata.get("Application", {}).get("runtime", "")) or ""
+    parts = ref.split("/")
+    if len(parts) != 3 or not all(parts):
+        return None
+    base = _FLATPAK_RUNTIME_SYSTEM if deploy.system else os.path.join(home, _FLATPAK_RUNTIME_USER)
+    return os.path.join(base, *parts, "active")
+
+
+def _sandbox_directory(view: _SandboxLaunchView) -> Callable[[str], bool]:
+    """Whether the sandbox shows a directory at a path — a miss and what atlas cannot see alike are no."""
+    return lambda path: view.is_directory(path) == PROBE_HIT
+
+
+def _sandbox_path_exists(view: _SandboxLaunchView) -> Callable[[str], bool]:
+    """Whether the sandbox shows a directory or a file at a path — a miss and what atlas cannot see alike are no."""
+    return lambda path: PROBE_HIT in (view.is_directory(path), view.regular_file(path))
 
 
 def _not_set_up(marker_issues: tuple[Caveat, ...]) -> Caveat | None:
@@ -21077,6 +25112,7 @@ class RetroDeck(_FirmwareQueries, _CatalogueQueries):
 
     kind = "retrodeck"
     kinds = ("retrodeck",)
+    catalogue_columns: tuple[str, ...] = (ESDE_SOURCE, RETRODECK_SOURCE)
     _APP_ID = RETRODECK_APP_ID
 
     def __init__(self, home: str, machine: Machine, *, detected_by_deploy: bool = False) -> None:
@@ -21088,6 +25124,7 @@ class RetroDeck(_FirmwareQueries, _CatalogueQueries):
         # The one parse this handle keeps between questions: each find-rules
         # file's, under the stat stamp it was read at.
         self._find_rules_files = _FindRulesFiles(machine)
+        self._blob_hashes = _BlobHashes(machine)
 
     def _marker_path(self) -> str:
         return os.path.join(self._home, RETRODECK_JSON_SUFFIX)
@@ -21110,7 +25147,7 @@ class RetroDeck(_FirmwareQueries, _CatalogueQueries):
         finding names the key, and the marker is editable either way.
         """
         path = self._marker_path()
-        result = self._machine.read_text(path)
+        result = _read_text_once(self._machine, path)
         if result.status == READ_MISSING and self._detected_by_deploy:
             return {}, (
                 Caveat(
@@ -21505,8 +25542,18 @@ class RetroDeck(_FirmwareQueries, _CatalogueQueries):
     def _overlay_path(self, root: str) -> str:
         return os.path.join(root, "ES-DE", "custom_systems", _ES_SYSTEMS_XML)
 
-    def _catalogue_exclusive(self, root: str, system: str | None = None) -> tuple[Caveat, ...]:
+    def _catalogue_exclusive(self, root: str, system: SystemPair | None = None) -> tuple[Caveat, ...]:
         return _catalogue_exclusive_caveat(self._overlay_path(root), system)
+
+    def _catalogue_statements(self) -> tuple[Caveat, ...]:
+        """The catalogue-status statement — exclusive, unreadable, or the layer that does not parse — from this
+        query's one platform reading.
+
+        The firmware question's catalogue-informed answers carry it beside the
+        system's; its unknown and conflict forms carry it too (#784 D53).
+        """
+        view, _ = self._platform_view()
+        return tuple(caveat for caveat in view.caveats if caveat.code in _CATALOGUE_STATUS_CODES)
 
     def _read_catalogue(
         self, root: str
@@ -21540,9 +25587,11 @@ class RetroDeck(_FirmwareQueries, _CatalogueQueries):
         ``invalid`` is the hardest state (issue #100): a layer atlas read and
         ES-DE cannot load aborts the frontend's whole ``loadConfig``, so the
         catalogue in force is **empty** — read, exclusive of nothing, with
-        the health finding naming the file. It is set only where the file's
-        bytes were read: a file atlas cannot read may parse fine for the
-        frontend, and stays the unread state it always was.
+        the health finding naming the file — and atlas claims nothing about
+        a system it does not declare (#784 D53), since nothing the layer
+        meant to declare was read. It is set only where the file's bytes were
+        read: a file atlas cannot read may parse fine for the frontend, and
+        stays the unread state it always was.
 
         ``disabled`` (issue #68) is the commented-out systems of the same
         texts this read already holds — the layers in force only, from the
@@ -21705,7 +25754,7 @@ class RetroDeck(_FirmwareQueries, _CatalogueQueries):
         known = read or {}
 
         def text(path: str) -> str | None:
-            return known[path] if path in known else self._machine.read_text(path).text
+            return known[path] if path in known else _read_text_once(self._machine, path).text
 
         deploy = _running_deploy(self._machine, self._home, self._APP_ID)
         layers: list[tuple[str, str | None]] = []
@@ -21824,7 +25873,7 @@ class RetroDeck(_FirmwareQueries, _CatalogueQueries):
         return _RomRoot(directory=expanded, sources=sources)
 
     def _esde_system_dir(
-        self, by_system: Mapping[str, SystemDeclaration], system: str
+        self, by_system: Mapping[str, SystemDeclaration], system: SystemPair, *, complete: bool
     ) -> _RomDirectory:
         """Where ES-DE puts *system*'s ROMs: the root with the catalogue's ``<path>`` applied.
 
@@ -21835,10 +25884,17 @@ class RetroDeck(_FirmwareQueries, _CatalogueQueries):
         matching overrides against a directory the frontend does not launch
         from, which is how an override goes missing on a machine whose two ROM
         paths have drifted apart.
+
+        A system the catalogue does not declare is ``rom-path-undeclared`` only
+        where *complete*: under a layer that does not parse nothing that layer
+        meant to declare was read, and the invalid-layer finding the caller
+        states is the whole claim (#784 D53).
         """
-        declaration = by_system.get(system)
+        declaration = loaded_declaration(by_system, system[1])
         if declaration is None or declaration.rom_path is None:
-            return _RomDirectory(caveats=_rom_path_undeclared_caveat(system, declaration))
+            if complete:
+                return _RomDirectory(caveats=_rom_path_undeclared_caveat(system, declaration))
+            return _RomDirectory()
         declared = declaration.rom_path
         root = self._rom_root()
         if root.unreadable is not None:
@@ -21916,7 +25972,7 @@ class RetroDeck(_FirmwareQueries, _CatalogueQueries):
         status = self._catalogue_exclusive(root) if exclusive else ()
         return (
             SystemsAnswer(
-                tuple(sorted(by_system)),
+                tuple(sorted(self._catalogue_system(name) for name in loaded_declarations(by_system))),
                 (_CATALOGUE_SOURCE_EXCLUSIVE if exclusive else self._CATALOGUE_SOURCE,),
                 (*findings, *invalid, *status),
             ),
@@ -21945,30 +26001,55 @@ class RetroDeck(_FirmwareQueries, _CatalogueQueries):
         invalid = (catalogue_invalid,) if catalogue_invalid is not None else ()
         status = self._catalogue_exclusive(root) if exclusive else ()
         view = _PlatformView(
-            {name: declaration.platforms for name, declaration in by_system.items()},
+            {
+                self._catalogue_system(name): declaration.platforms
+                for name, declaration in loaded_declarations(by_system).items()
+            },
             frozenset(),
-            disabled,
+            # A live declaration wins over a comment of the same name: one
+            # ES-DE loads is declared, and one it skips is absent (#784 D61).
+            {self._catalogue_system(name): tags for name, tags in disabled.items() if name not in by_system},
             (_CATALOGUE_SOURCE_EXCLUSIVE if exclusive else self._CATALOGUE_SOURCE,),
             (*findings, *invalid, *status),
+            complete=catalogue_invalid is None,
+            skipped=self._skipped_systems(by_system),
         )
         return view, version
 
     def _gamelist_selections_at(self, root: str, system: str) -> GamelistSelections:
         gamelist_path = os.path.join(root, "ES-DE", "gamelists", system, "gamelist.xml")
-        text = self._machine.read_text(gamelist_path).text
+        text = _read_text_once(self._machine, gamelist_path).text
         if text is None:
             return GamelistSelections(system_label=None, per_game={})
         return parse_gamelist(text)
 
     @one_question
-    def gamelist_selections(self, system: str) -> GamelistSelections:
+    def gamelist_selections(self, system: SystemArgument) -> GamelistSelections:
+        """The per-system and per-game emulator choices this RetroDECK's gamelist records for *system*.
+
+        *system* is resolved as every system question resolves it (#784 D44).
+        A gamelist's selections carry no caveat list, so a statement that
+        changes what the answer means cannot ride beside it: asked pairs that
+        name no single system of this installation — a name the catalogue does
+        not declare among them (#784 D53) — raise ``ValueError`` stating why,
+        as a malformed system argument does, rather than answering as a system
+        with no gamelist would. The statements a resolved system carries
+        otherwise — a version not applied, a pair the table does not hold —
+        are not carried by this answer.
+        """
+        resolution, notes, _ = self._resolve(system)
+        if resolution.system is None:
+            raise ValueError(
+                "gamelist_selections: the asked system names no single system of this installation — "
+                + "; ".join(note.message for note in notes)
+            )
         config, marker_issues = self._read_marker()
         if _not_set_up(marker_issues) is not None:
             return GamelistSelections(system_label=None, per_game={})
-        return self._gamelist_selections_at(self._config_path(config, "rd_home_path", "")[0], system)
+        return self._gamelist_selections_at(self._config_path(config, "rd_home_path", "")[0], resolution.system[1])
 
     def _catalogue_answer(
-        self, system: str, *, content_path: str | None = None
+        self, system: SystemPair, *, content_path: str | None = None
     ) -> tuple[CatalogueAnswer, str | None]:
         """RetroDECK's own catalogue answer — one snapshot of the ES-DE sources.
 
@@ -21978,15 +26059,19 @@ class RetroDeck(_FirmwareQueries, _CatalogueQueries):
         plus its ``custom_systems`` overlay, and the system's gamelist, each
         read once here and handed to the entry assembly together (REVIEW M4).
         The marker's version travels back with the answer for the same reason.
+        A system atlas names by a cited pair is answered from the installed
+        cores instead (:meth:`_cited_catalogue_answer`).
         """
         config, marker_issues = self._read_marker()
         if (finding := _not_set_up(marker_issues)) is not None:
             return CatalogueAnswer(caveats=(finding,)), None
+        version = _marker_version(config)
+        if system in self._naming().cited:
+            return self._cited_catalogue_answer(config, marker_issues, system), version
         findings = self._health_from(config, marker_issues).issues
         root = self._config_path(config, "rd_home_path", "")[0]
         by_system, read, exclusive, catalogue_invalid = self._read_catalogue(root)
         invalid = (catalogue_invalid,) if catalogue_invalid is not None else ()
-        version = _marker_version(config)
         if not read:
             return (
                 CatalogueAnswer(caveats=(*findings, *_catalogue_unread_caveat(system))),
@@ -21997,7 +26082,7 @@ class RetroDeck(_FirmwareQueries, _CatalogueQueries):
         # that query pays ES-DE's settings read — and only that query can be
         # told the anchor failed, which is the whole reason its caveats join.
         anchor = (
-            self._esde_system_dir(by_system, system)
+            self._esde_system_dir(by_system, system, complete=catalogue_invalid is None)
             if content_path is not None
             else _NO_ANCHOR_NEEDED
         )
@@ -22006,28 +26091,56 @@ class RetroDeck(_FirmwareQueries, _CatalogueQueries):
                 _entries_from(
                     self,
                     _declared_entries(by_system, system),
-                    self._gamelist_selections_at(root, system),
+                    self._gamelist_selections_at(root, system[1]),
                     system_roms_dir=anchor.directory,
                     content_path=content_path,
                     launch_for=self._launch_for(),
                 ),
                 (_CATALOGUE_SOURCE_EXCLUSIVE if exclusive else self._CATALOGUE_SOURCE,),
-                (*findings, *invalid, *status, *anchor.caveats),
+                (
+                    *findings,
+                    *invalid,
+                    *status,
+                    *anchor.caveats,
+                    *_blank_commands(system, loaded_declaration(by_system, system[1])),
+                ),
             ),
             version,
         )
 
+    def _cited_catalogue_answer(
+        self, config: dict[str, Any], marker_issues: tuple[Caveat, ...], system: SystemPair
+    ) -> CatalogueAnswer:
+        """The entries of a system atlas names by a cited pair, derived from the installed cores (#784 D57).
+
+        The catalogue declares no entry for such a system (#784 D50 b), so the
+        entries are the ones :func:`_derived_catalogue_entries` derives, over
+        the context the system's held check and its firmware answer read, each
+        without a command, beside ``emulator-list-derived``. The catalogue is
+        not consulted, as the firmware route does not consult it for such a
+        system: it can neither enumerate nor deny these entries.
+        """
+        context = self._firmware_context_from(config, marker_issues)
+        entries, derived = _derived_catalogue_entries(self, context, system)
+        return CatalogueAnswer(entries, context.sources, (*self._health_from(config, marker_issues).issues, *derived))
+
     def _launchable_answer(
-        self, system: str, content_path: str
+        self, system: SystemPair, content_path: str, label: str | None
     ) -> tuple[LaunchabilityAnswer, str | None]:
         """RetroDECK's launchability answer — the same snapshot its catalogue answer takes.
 
         The marker, both catalogue layers and the system's gamelist are each
-        read once here; ``complete`` is always true for this handle, because
-        its bundled layer is a readable file in the Flatpak deployment — an
-        undeclared system is therefore genuinely unknown to the frontend,
-        never possibly-sealed-away.
+        read once here. The bundled layer is a readable file in the Flatpak
+        deployment, so nothing is sealed away on this handle: a system the
+        catalogue does not declare, or declares in a form ES-DE skips, is
+        answered before this, and only a layer that does not parse leaves one
+        to reach here, where the invalid-layer finding is the whole claim
+        (#784 D53). A system atlas names by a cited pair has
+        its entries derived from the installed cores (#784 D57), and is
+        answered from them as an arrangement without a catalogue answers.
         """
+        if system in self._naming().cited:
+            return super()._launchable_answer(system, content_path, label)
         extension = esde_extension(content_path)
         config, marker_issues = self._read_marker()
         if (finding := _not_set_up(marker_issues)) is not None:
@@ -22047,29 +26160,48 @@ class RetroDeck(_FirmwareQueries, _CatalogueQueries):
                 version,
             )
         status = self._catalogue_exclusive(root, system) if exclusive else ()
-        anchor = self._esde_system_dir(by_system, system)
+        anchor = self._esde_system_dir(by_system, system, complete=catalogue_invalid is None)
+        lookups: list[tuple[LaunchLookup, _SandboxLaunchView]] = []
         entries = _entries_from(
             self,
             _declared_entries(by_system, system),
-            self._gamelist_selections_at(root, system),
+            self._gamelist_selections_at(root, system[1]),
             system_roms_dir=anchor.directory,
             content_path=content_path,
-            launch_for=self._launch_for(),
+            launch_for=self._launch_for(lookups),
         )
-        declaration = by_system.get(system)
+        declaration = loaded_declaration(by_system, system[1])
         core_reader = _EntryCoreReader(
             self._machine,
             self._cfg_path(),
             self._cfg_sandbox,
             findings=self._cfg_findings,
+            retroarch_config_dir=self._retroarch_config_dir(),
         )
-        verdict, entry, alternatives, sources, own = _launchability_verdict(
+
+        def view() -> CommandView:
+            if not lookups:
+                lookups.append(self._lookup())
+            return lookups[0][1]
+
+        # Every emulator runs inside this same sandbox, so the frontend's view
+        # is the emulator's, and RPCS3's trees are the ones every bundled
+        # emulator reads.
+        target = _launch_target(content_path, view())
+        boot_reader = _EntryBootReader(
+            self._machine, content_path, view, lambda _entry: _rpcs3_boot_dirs(self._machine, self._xdg_homes())
+        )
+        opens_reader = _EntryOpensReader(self._machine, target.path, lambda _entry: self._xdg_homes(), core_reader)
+        verdict, entry, alternatives, installers, boots, opens, sources, own = _launchability_verdict(
             system=system,
             extension=extension,
+            target=target,
             declaration=declaration,
             entries=entries,
-            complete=True,
             core_info_for=core_reader,
+            label=label,
+            boot_reader=boot_reader,
+            opens_reader=opens_reader,
         )
         return (
             LaunchabilityAnswer(
@@ -22078,6 +26210,9 @@ class RetroDeck(_FirmwareQueries, _CatalogueQueries):
                 accepted=declaration.extensions if declaration is not None else (),
                 entry=entry,
                 alternatives=alternatives,
+                installers=installers,
+                boots=boots,
+                opens=opens,
                 sources=(
                     _CATALOGUE_SOURCE_EXCLUSIVE if exclusive else self._CATALOGUE_SOURCE,
                     *core_reader.sources,
@@ -22089,7 +26224,7 @@ class RetroDeck(_FirmwareQueries, _CatalogueQueries):
         )
 
     def _launch_command_answer(
-        self, system: str, content_path: str, label: str | None
+        self, system: SystemPair, content_path: str, label: str | None
     ) -> tuple[LaunchCommandAnswer, str | None]:
         """RetroDECK's launch command — the catalogue snapshot its launchability answer takes, the entry's own lookup.
 
@@ -22098,8 +26233,12 @@ class RetroDeck(_FirmwareQueries, _CatalogueQueries):
         and the sandbox, so the command can never name something the verdict
         did not find. The command is taken apart only for the ES-DE build the
         reading is pinned to (:data:`ESDE_FORK_BUILD`); any other build answers
-        ``frontend-build-unpinned`` with the version the deploy states.
+        ``frontend-build-unpinned`` with the version the deploy states. A
+        system atlas names by a cited pair has its entries derived from the
+        installed cores (#784 D57), none of which carries a command.
         """
+        if system in self._naming().cited:
+            return super()._launch_command_answer(system, content_path, label)
         config, marker_issues = self._read_marker()
         if (finding := _not_set_up(marker_issues)) is not None:
             return LaunchCommandAnswer(caveats=(finding,)), None
@@ -22111,12 +26250,12 @@ class RetroDeck(_FirmwareQueries, _CatalogueQueries):
         if not read:
             return LaunchCommandAnswer(caveats=(*findings, *_catalogue_unread_caveat(system))), version
         status = self._catalogue_exclusive(root, system) if exclusive else ()
-        anchor = self._esde_system_dir(by_system, system)
+        anchor = self._esde_system_dir(by_system, system, complete=catalogue_invalid is None)
         lookups: list[tuple[LaunchLookup, _SandboxLaunchView]] = []
         entries = _entries_from(
             self,
             _declared_entries(by_system, system),
-            self._gamelist_selections_at(root, system),
+            self._gamelist_selections_at(root, system[1]),
             system_roms_dir=anchor.directory,
             content_path=content_path,
             launch_for=self._launch_for(lookups),
@@ -22125,12 +26264,12 @@ class RetroDeck(_FirmwareQueries, _CatalogueQueries):
         caveats = (*findings, *invalid, *status, *anchor.caveats)
         chosen = _chosen_entry(entries, label, system)
         if chosen is None:
-            unknown = Caveat(
-                CAVEAT_SYSTEM_UNKNOWN,
-                f"the catalogue was read and declares no entry for system {system!r}",
-                {"system": system},
-            )
-            return LaunchCommandAnswer(sources=sources, caveats=(*caveats, unknown)), version
+            # No declaration ES-DE loads is left only under a catalogue layer
+            # that does not parse, where the invalid-layer finding is the
+            # whole claim (#784 D53); a loaded one with no entry keeps only
+            # blank commands (#784 D60).
+            blank = _blank_commands(system, loaded_declaration(by_system, system[1]))
+            return LaunchCommandAnswer(sources=sources, caveats=(*caveats, *blank)), version
         if isinstance(chosen, Caveat):
             return LaunchCommandAnswer(sources=sources, caveats=(*caveats, chosen)), version
         if chosen.availability != AVAILABILITY_STARTABLE or not lookups:
@@ -22150,7 +26289,179 @@ class RetroDeck(_FirmwareQueries, _CatalogueQueries):
             rom_directory=self._launch_rom_directory(),
         )
         taken = take_apart(chosen.command, inputs, view)
-        return LaunchCommandAnswer(chosen, taken.command, sources, (*caveats, *taken.caveats)), version
+        command, read, notes = self._with_distribution_environment(taken.command, view, config)
+        return LaunchCommandAnswer(chosen, command, (*sources, *read), (*caveats, *taken.caveats, *notes)), version
+
+    def _with_distribution_environment(
+        self, command: LaunchCommand | None, view: _SandboxLaunchView, config: Mapping[str, Any]
+    ) -> tuple[LaunchCommand | None, tuple[str, ...], tuple[Caveat, ...]]:
+        """*command* with what its program reads from RetroDECK's start, the readings its values rest on and the
+        notes beside them — or as it is, with the note that this is not stated (:meth:`_distribution_environment`).
+        """
+        if command is None:
+            return None, (), ()
+        stated = self._distribution_environment(command.program.command or "", view, config)
+        if isinstance(stated, Caveat):
+            return command, (), (stated,)
+        variables, sources, caveats = stated
+        return cast(LaunchCommand, _dc_replace(command, distribution_environment=variables)), sources, caveats
+
+    def _distribution_environment(
+        self, program: str, view: _SandboxLaunchView, config: Mapping[str, Any]
+    ) -> tuple[tuple[DistributionVariable, ...], tuple[str, ...], tuple[Caveat, ...]] | Caveat:
+        """What *program* reads from RetroDECK's start, read through the launcher pinned for it — the note where none is.
+
+        The program is matched by the git blob hash of the file the sandbox
+        shows at its path; every start file the reading rests on — the one that
+        defines each variable the launcher reads — must hash to its pin, or the
+        first that does not is named. A program that is no file atlas can hash
+        (a bare name, a path the sandbox does not show) is pinned by nothing.
+        The values are read live: a start file's own line, expanding the values
+        the sandbox starts with that atlas reads (:meth:`_start_values`), and
+        RetroDECK's configuration for the folders ``conf_read`` exports from it.
+        Beside the list: the reading each expanded value rests on, and a
+        ``launch-environment-unread`` note for each value a file it rests on
+        could not be read for.
+        """
+        rules = environment_rules()
+        blob = self._sandbox_blob(program, view)
+        rule = rules.by_blob.get(blob or "")
+        if rule is None:
+            return _environment_unpinned(program, blob)
+        for start_file, pin in rules.pins(rule).items():
+            found = self._sandbox_blob(start_file, view)
+            if found != pin:
+                return _environment_unpinned(program, blob, start_file, found)
+        texts: dict[str, str | None] = {}
+        stated: list[DistributionVariable] = []
+        starts: dict[str, _StartValue] = {}
+        sources: dict[str, None] = {}
+        caveats: list[Caveat] = []
+        for read in rule.reads:
+            variable = rules.variables[read.name]
+            if variable.source == SOURCE_PATHS:
+                stated.append(paths_variable(read.name, variable, config.get("paths"), _sandbox_directory(view)))
+                continue
+            if variable.defined_in not in texts:
+                texts[variable.defined_in] = self._sandbox_text(variable.defined_in, view)
+            line, read_from, unread = self._line_variable(
+                read.name, variable.defined_in, texts[variable.defined_in], view, config, starts
+            )
+            stated.append(line)
+            sources.update(dict.fromkeys(read_from))
+            caveats.extend(unread)
+        return tuple(stated), tuple(sources), tuple(caveats)
+
+    def _line_variable(
+        self,
+        name: str,
+        defined_in: str,
+        text: str | None,
+        view: _SandboxLaunchView,
+        config: Mapping[str, Any],
+        starts: dict[str, _StartValue],
+    ) -> tuple[DistributionVariable, tuple[str, ...], tuple[Caveat, ...]]:
+        """*name* off its line in *defined_in*, the values the sandbox starts with expanded where atlas reads them
+        and conf_read has not replaced them by then (:func:`start_environment`) — with the readings a stated value
+        rests on, and a note for each value it reads that a file could not be read for. *starts* caches each start
+        value across the launcher's reads.
+        """
+        found = None if text is None else start_assignment(text, name)
+        references = sorted(shell_references(found[1])) if found is not None else []
+        starts.update(self._start_values(reference for reference in references if reference not in starts))
+        established = {reference: starts[reference].value for reference in references}
+        known = start_environment(
+            defined_in, {reference: value for reference, value in established.items() if value is not None}, config
+        )
+        line = line_variable(name, defined_in, text, _sandbox_path_exists(view), known)
+        sources = tuple(starts[reference].source for reference in references) if line.value is not None else ()
+        unread = tuple(
+            _environment_unread(name, file)
+            for reference in references
+            if (file := starts[reference].unread) is not None
+        )
+        return line, sources, unread
+
+    def _start_values(self, names: Iterable[str]) -> dict[str, _StartValue]:
+        """Each of *names* as the sandbox starts RetroDECK with it, as far as atlas reads that on the machine.
+
+        Two are read: ``XDG_CONFIG_HOME``, which flatpak sets to the app's
+        config home after every metadata, overrides and ``--env`` value
+        (:meth:`_esde_config_home`), and ``LD_LIBRARY_PATH``
+        (:meth:`_start_library_path`). Every other name is not established.
+        """
+        values: dict[str, _StartValue] = {}
+        for name in names:
+            if name == _XDG_CONFIG_HOME:
+                home = self._esde_config_home()
+                values[name] = _StartValue(home, _CONFIG_HOME_SOURCE.format(home))
+            elif name == _LD_LIBRARY_PATH:
+                values[name] = self._start_library_path()
+            else:
+                values[name] = _StartValue(None)
+        return values
+
+    def _start_library_path(self) -> _StartValue:
+        """``LD_LIBRARY_PATH`` as ``flatpak run`` starts RetroDECK's sandbox with it (flatpak 1.16.6).
+
+        flatpak unsets it first (``default_exports``, flatpak-run.c:547,
+        applied at :3351 by :722-728), then applies the context's environment
+        per key (:3352, :741-757): the runtime's metadata, then the app's
+        (``flatpak_app_compute_permissions``, :1061-1086, called at :3137),
+        then the overrides files (:3143-3144, :func:`_flatpak_override_files_for`)
+        — in each, ``[Environment]`` and ``unset-environment`` on top
+        (:func:`_environment_overrides`). An extension's metadata sets no
+        variable (``flatpak_run_add_extension_args``, :116-245). Where the
+        runtime has no ``bin/ldconfig`` of its own, flatpak keeps no
+        ld.so.cache (:3336-3346) and sets ``/app/lib`` and every extension's
+        library folder instead (:605-607, :212-217, :3473-3477), which atlas
+        does not derive. An overrides file that cannot be read is read as
+        absent, as flatpak reads it (``flatpak_dir_load_override``,
+        flatpak-dir.c:2879-2884, ignored at :2927); a metadata, a runtime or
+        an ``ldconfig`` that cannot be read leaves the value unread.
+        """
+        deploy = _running_deploy(self._machine, self._home, self._APP_ID)
+        if deploy is None:
+            return _StartValue(None)
+        metadata_path = _flatpak_metadata_path(deploy)
+        metadata = _read_text_once(self._machine, metadata_path).text
+        if metadata is None:
+            return _StartValue(None, unread=metadata_path)
+        groups = _keyfile_groups(metadata)
+        runtime = _runtime_files(self._machine, self._home, groups)
+        if runtime is None:
+            return _StartValue(None, unread=_runtime_sought(groups, deploy, self._home) or metadata_path)
+        runtime_metadata_path = os.path.join(os.path.dirname(runtime), "metadata")
+        runtime_metadata = self._machine.read_text(runtime_metadata_path).text
+        if runtime_metadata is None:
+            return _StartValue(None, unread=runtime_metadata_path)
+        ldconfig = os.path.join(runtime, "bin", "ldconfig")
+        kind = self._machine.path_kind(ldconfig)
+        if kind == KIND_INACCESSIBLE:
+            return _StartValue(None, unread=ldconfig)
+        if kind != KIND_FILE:
+            return _StartValue(None)
+        overrides = tuple(
+            (path, _read_text_once(self._machine, path).text)
+            for path in _flatpak_override_files_for(deploy, self._home, self._APP_ID)
+        )
+        layers = ((runtime_metadata_path, runtime_metadata), (metadata_path, metadata), *overrides)
+        value, set_by = _flatpak_environment_from(layers).get(_LD_LIBRARY_PATH, (None, None))
+        read = ", ".join(path for path, text in layers if text is not None)
+        if set_by is None or value is None:
+            state = "unset" if set_by is None else f"unset by {set_by}"
+            return _StartValue("", _LIBRARY_PATH_UNSET_SOURCE.format(state=state, read=read, ldconfig=ldconfig))
+        return _StartValue(value, _LIBRARY_PATH_SET_SOURCE.format(value=value, set_by=set_by, read=read))
+
+    def _sandbox_blob(self, path: str, view: _SandboxLaunchView) -> str | None:
+        """The git blob hash of the file the sandbox shows at *path* — ``None`` where it shows none atlas can hash."""
+        host = view.host_path(path)
+        return None if host is None else self._blob_hashes.hash(host)
+
+    def _sandbox_text(self, path: str, view: _SandboxLaunchView) -> str | None:
+        """The text of the file the sandbox shows at *path* — ``None`` where it shows none atlas can read."""
+        host = view.host_path(path)
+        return None if host is None else self._machine.read_text(host).text
 
     def _deployed_esde_build(self) -> str | None:
         """The ES-DE build the running deploy states, ``None`` where no deploy runs or the file cannot be read."""
@@ -22160,7 +26471,7 @@ class RetroDeck(_FirmwareQueries, _CatalogueQueries):
         text = self._machine.read_text(os.path.join(deploy.files, self.ESDE_COMPONENT_VERSION)).text
         return None if text is None else text.strip()
 
-    def _rom_location_answer(self, system: str) -> tuple[RomPlacement, str | None]:
+    def _rom_location_answer(self, system: SystemPair) -> tuple[RomPlacement, str | None]:
         """RetroDECK's ROM placement — the catalogue's declaration, resolved ES-DE's way.
 
         One snapshot again: the marker, both catalogue layers and ES-DE's
@@ -22188,8 +26499,8 @@ class RetroDeck(_FirmwareQueries, _CatalogueQueries):
         # joins the list only where the resolution actually read it — which is
         # every outcome except the two that never opened it or opened it and
         # failed. The resolution reports that itself rather than being asked.
-        declaration = by_system.get(system)
-        resolved = self._esde_system_dir(by_system, system)
+        declaration = loaded_declaration(by_system, system[1])
+        resolved = self._esde_system_dir(by_system, system, complete=catalogue_invalid is None)
         placement = RomPlacement(
             extensions=() if declaration is None else declaration.extensions,
             sources=(
@@ -22226,7 +26537,6 @@ class RetroDeck(_FirmwareQueries, _CatalogueQueries):
         *,
         content_path: str | None,
         core_so: str | None,
-        system: str | None = None,
         extra_caveats: tuple[Caveat, ...] = (),
         cwd: str | None = None,
         appendconfig: tuple[str, ...] = (),
@@ -22250,7 +26560,7 @@ class RetroDeck(_FirmwareQueries, _CatalogueQueries):
         """
         health = self._health_from(config, marker_issues)
         global_cfg_path = self._cfg_path()
-        cfg = self._machine.read_text(global_cfg_path)
+        cfg = _read_text_once(self._machine, global_cfg_path)
         global_text = cfg.text
         version = _marker_version(config)
         context = _flatpak_query_context(self._machine, self._home, self._APP_ID)
@@ -22267,7 +26577,6 @@ class RetroDeck(_FirmwareQueries, _CatalogueQueries):
             core_path_resolver=lambda so: _core_path_from(sandbox, global_text, so),
             arrangement="retrodeck",
             arrangement_version=version,
-            system=system,
             extra_sources=context.sources,
             extra_caveats=(
                 *extra_caveats,
@@ -22288,24 +26597,32 @@ class RetroDeck(_FirmwareQueries, _CatalogueQueries):
         *,
         content_path: str | None,
         core_so: str | None,
-        system: str | None = None,
+        record_keys: tuple[str, ...] = (),
+        system_asked: bool = False,
+        asked: tuple[SystemPair, ...] = (),
         extra_caveats: tuple[Caveat, ...] = (),
         cwd: str | None = None,
         appendconfig: tuple[str, ...] = (),
     ) -> SavefilePlacement | Unresolved:
-        return _retroarch_savefile_location(
-            self._machine,
-            self._query_from(
-                config,
-                marker_issues,
-                content_path=content_path,
-                core_so=core_so,
-                system=system,
-                extra_caveats=extra_caveats,
-                cwd=cwd,
-                appendconfig=appendconfig,
-            ),
+        query = self._query_from(
+            config,
+            marker_issues,
+            content_path=content_path,
+            core_so=core_so,
+            extra_caveats=extra_caveats,
+            cwd=cwd,
+            appendconfig=appendconfig,
         )
+        keyed = _keyed(query, record_keys, system_asked=system_asked, asked=asked)
+        return _retroarch_savefile_location(self._machine, keyed)
+
+    def _portability_core_version(self, core_so: str) -> str | None:
+        config, marker_issues = self._read_marker()
+        query = self._query_from(config, marker_issues, content_path=None, core_so=core_so)
+        return _core_library_version(self._machine, query, core_so)
+
+    def _portability_standalone_release(self, token: str | None) -> str | None:
+        return _component_release(self._machine, self._sandbox(), token)
 
     def _savestate_location_from(
         self,
@@ -22337,7 +26654,7 @@ class RetroDeck(_FirmwareQueries, _CatalogueQueries):
         *,
         content_path: str | None = None,
         core_so: str | None = None,
-        system: str | None = None,
+        system: SystemArgument | None = None,
         cwd: str | None = None,
         appendconfig: Sequence[str] = (),
     ) -> SavefilePlacement | Unresolved:
@@ -22345,9 +26662,19 @@ class RetroDeck(_FirmwareQueries, _CatalogueQueries):
 
         ``core_so`` is the core's ``.so`` basename (e.g.
         ``"mupen64plus_next_libretro.so"``) or a full path; atlas resolves
-        ``library_name`` from the binary. ``system`` is the content's system in
-        ES-DE's vocabulary, which is what keys a core's recorded file set. All
-        three are optional — missing ones leave holes and stated caveats, never
+        ``library_name`` from the binary. ``system`` is the content's system — a
+        name in this installation's own catalogue source or (source, key)
+        pairs, resolved as every system question resolves it (#784 D44) — and
+        what keys a core's recorded file set; what resolving it says leads the
+        placement's caveats, a version the table does not hold included, since
+        the placement carries no resolution block (#784 D56), and a refusal
+        keeps only its own reason. Pairs that name several systems answer the
+        placement every one of them keys alike, the resolution's statements,
+        ``system-unanimous`` among them, leading its caveats, and otherwise the
+        placement keyed by none, beside ``system-ambiguous`` (#784 D62); where
+        every candidate refuses alike, that refusal, which carries no
+        resolution statement (#784 D71). All three
+        are optional — missing ones leave holes and stated caveats, never
         guesses. ``cwd`` is the working folder the launch will use, an absolute
         host path: it fills the ``cwd`` hole of a core that saves relative to
         it and completes a relative ``savefile_directory``, is ignored where
@@ -22362,14 +26689,19 @@ class RetroDeck(_FirmwareQueries, _CatalogueQueries):
         config, marker_issues = self._read_marker()
         if _not_set_up(marker_issues) is not None:
             return self._not_set_up_refusal()
-        return self._savefile_location_from(
-            config,
-            marker_issues,
-            content_path=content_path,
-            core_so=core_so,
-            system=system,
-            cwd=cwd,
-            appendconfig=files,
+        return self._save_placement(
+            system,
+            lambda keys, asked: self._savefile_location_from(
+                config,
+                marker_issues,
+                content_path=content_path,
+                core_so=core_so,
+                record_keys=keys,
+                system_asked=system is not None,
+                asked=asked,
+                cwd=cwd,
+                appendconfig=files,
+            ),
         )
 
     @one_question
@@ -22574,15 +26906,21 @@ class RetroDeck(_FirmwareQueries, _CatalogueQueries):
         """
         if (finding := _not_set_up(marker_issues)) is not None:
             return FirmwareContext(
-                root=None, cores=(), hashes=load_hashes(), cores_read=False, caveats=(finding,)
+                root=None,
+                cores=(),
+                hashes=load_hashes(),
+                cores_read=False,
+                caveats=(finding,),
+                naming=self._naming(),
             )
         sandbox, environment_sources = self._cfg_sandbox()
         deploy = self._sandbox()
-        cfg = self._machine.read_text(self._cfg_path())
+        cfg = _read_text_once(self._machine, self._cfg_path())
         return _retroarch_firmware_context(
             sandbox=sandbox,
             global_text=cfg.text,
             cfg_label=RETROARCH_CFG,
+            naming=self._naming(),
             retroarch_config_dir=self._retroarch_config_dir(),
             findings=(
                 *self._health_from(config, marker_issues).issues,
@@ -22601,9 +26939,9 @@ class RetroDeck(_FirmwareQueries, _CatalogueQueries):
         return self._firmware_context_from(config, marker_issues)
 
     @one_question
-    def firmware_for_system(
+    def _firmware_for_system(
         self,
-        system: str,
+        system: SystemPair,
         *,
         verify: bool = False,
         cwd: str | None = None,
@@ -22611,8 +26949,8 @@ class RetroDeck(_FirmwareQueries, _CatalogueQueries):
     ) -> FirmwareAnswer:
         """Which emulators RetroDECK offers for *system*, and what each of them wants.
 
-        *system* is the ES-DE system name (``"gb"``, ``"dreamcast"``), the same
-        vocabulary :meth:`emulators_for` speaks — the catalogue is the
+        *system* is the system :meth:`firmware_for_system` resolved, named as
+        :meth:`emulators_for` names it — the catalogue is the
         enumeration, so an emulator whose core is not installed and a
         standalone emulator both appear, stated as such instead of silently
         dropped. Whether that catalogue could be read travels with it: an
@@ -22624,8 +26962,6 @@ class RetroDeck(_FirmwareQueries, _CatalogueQueries):
         read once here and handed on, never re-read. ``cwd`` and
         ``content_path`` are taken as the shared firmware questions take them.
         """
-        checked_cwd(cwd)
-        checked_content_path(content_path)
         config, marker_issues = self._read_marker()
         if _not_set_up(marker_issues) is not None:
             context = self._stated(self._firmware_context_from(config, marker_issues), cwd=cwd)
@@ -22634,11 +26970,16 @@ class RetroDeck(_FirmwareQueries, _CatalogueQueries):
             )
         root = self._config_path(config, "rd_home_path", "")[0]
         by_system, read, exclusive, catalogue_invalid = self._read_catalogue(root)
+        # A layer that does not parse was not read (#784 D53): its finding is
+        # the catalogue's hole, so an empty answer is a look that failed and
+        # never "no emulator covers this system". The resolver states the
+        # hole where the catalogue-status statements below would stand.
         catalogue = Catalogue(
             entries=_firmware_catalogue_entries(
-                self, by_system, system, self._gamelist_selections_at(root, system)
+                self, by_system, system, self._gamelist_selections_at(root, system[1])
             ),
             read=read,
+            hole=catalogue_invalid,
         )
         # The marker this query already read builds the context too — asking
         # for a fresh one would read retrodeck.json twice inside one answer.
@@ -22653,15 +26994,12 @@ class RetroDeck(_FirmwareQueries, _CatalogueQueries):
             content_path=content_path,
         )
         # The catalogue-status statements ride only answers the catalogue
-        # informed: an own spelling is answered from the cores, so the
+        # informed: a cited system is answered from the cores, so the
         # resolver never looks at the catalogue for it. They land where the
         # resolver puts its own — right after the context's caveats (the
         # answer is (*context.caveats, *its own), per its contract).
-        status = (
-            *(() if catalogue_invalid is None else (catalogue_invalid,)),
-            *(self._catalogue_exclusive(root, system) if exclusive else ()),
-        )
-        if not status or system in SYSTEMS_WITHOUT_CATALOGUE_ID:
+        status = self._catalogue_exclusive(root, system) if exclusive else ()
+        if not status or system in context.naming.cited:
             return answer
         index = len(context.caveats)
         return _firmware_with_caveats(
@@ -22735,16 +27073,16 @@ class RetroDeck(_FirmwareQueries, _CatalogueQueries):
         by_system, read, exclusive, catalogue_invalid = self._read_catalogue(root)
         status = (
             *(() if catalogue_invalid is None else (catalogue_invalid,)),
-            *(self._catalogue_exclusive(root, spec.system) if exclusive else ()),
+            *(self._catalogue_exclusive(root, _spec_system(spec)) if exclusive else ()),
         )
         # A catalogue nobody could read declares nothing, which is not the
         # same fact as a catalogue that was read and declares no <path> for
         # this system — and handing the empty snapshot straight to the
         # resolution would spell the first as the second.
         anchor = (
-            self._esde_system_dir(by_system, spec.system)
+            self._esde_system_dir(by_system, _spec_system(spec), complete=catalogue_invalid is None)
             if read
-            else _RomDirectory(caveats=_catalogue_unread_caveat(spec.system))
+            else _RomDirectory(caveats=_catalogue_unread_caveat(_spec_system(spec)))
         )
         override_label = (
             None
@@ -22764,6 +27102,7 @@ class RetroDeck(_FirmwareQueries, _CatalogueQueries):
         content_path: str | None = None,
         cwd: str | None = None,
         appendconfig: tuple[str, ...] = (),
+        asked: tuple[AskedPair, ...] | None = None,
     ) -> SavefilePlacement | Unresolved:
         """The entry route behind :meth:`EmulatorEntry.savefile_location` — one marker read.
 
@@ -22810,7 +27149,9 @@ class RetroDeck(_FirmwareQueries, _CatalogueQueries):
             marker_issues,
             content_path=content_path,
             core_so=spec.core_so,
-            system=spec.system,
+            record_keys=self._record_keys(_spec_system(spec), asked or ()),
+            system_asked=True,
+            asked=_entry_asked(spec, asked),
             extra_caveats=entry_caveats,
             cwd=cwd,
             appendconfig=appendconfig,
@@ -23116,6 +27457,10 @@ class _EsdeSnapshot:
     complete: bool
     tail: tuple[Caveat, ...]
     exclusive: bool = False
+    # The invalid-layer finding where a layer does not parse: the catalogue in
+    # force is then empty and ``complete``, yet nothing it meant to declare
+    # was read, so the platform view claims nothing about undeclared names.
+    invalid: Caveat | None = None
     # The companion cfg's text, from the same single read whose status decided
     # the companion health finding — carried so the derived-enumeration branch
     # (issue #133) can resolve the cores without opening the file a second
@@ -23124,6 +27469,14 @@ class _EsdeSnapshot:
     # settings.sh as the same query read it, for the launch lookup's reading
     # of what EmuDeck's launcher would rewrite (its toolsPath).
     settings: Mapping[str, str] = field(default_factory=dict)
+    # Whether ES-DE is on this disk: without it no catalogue question is
+    # answered at all, a cited system's included (#784 D57).
+    frontend_present: bool = True
+
+    @property
+    def read_in_full(self) -> bool:
+        """Whether every layer in force was read and parsed, so a name it does not declare is not declared."""
+        return self.complete and self.invalid is None
 
 
 class EmuDeck(_FirmwareQueries, _CatalogueQueries):
@@ -23178,10 +27531,12 @@ class EmuDeck(_FirmwareQueries, _CatalogueQueries):
         self._home = home
         self._machine = machine
         # What this handle keeps between questions, each under the stat stamp
-        # of the file it came from: the find-rules parses, and the build
-        # stamp read out of the AppImage.
+        # of the file it came from: the find-rules parses, the build stamp
+        # read out of the AppImage, and the blob hashes of the files a
+        # launcher script is pinned by.
         self._find_rules_files = _FindRulesFiles(machine)
         self._build_held: tuple[FileStamp, AppImageStampResult] | None = None
+        self._blob_hashes = _BlobHashes(machine)
 
     def _marker_path(self) -> str:
         return os.path.join(self._home, EMUDECK_SETTINGS_SUFFIX)
@@ -23189,7 +27544,7 @@ class EmuDeck(_FirmwareQueries, _CatalogueQueries):
     def _read_marker(self) -> tuple[dict[str, str], tuple[Caveat, ...]]:
         """One live read of ``settings.sh`` → (settings, marker issues)."""
         path = self._marker_path()
-        result = self._machine.read_text(path)
+        result = _read_text_once(self._machine, path)
         if result.status == READ_MISSING:
             return {}, (Caveat(HEALTH_ISSUE_MARKER_MISSING, f"marker {path} does not exist", {"path": path}),)
         if result.text is None:
@@ -23206,7 +27561,8 @@ class EmuDeck(_FirmwareQueries, _CatalogueQueries):
     # backend to ``~/.config/EmuDeck/backend`` (upstream ``dragoonDorise/
     # EmuDeck`` @ ``863ab69``) — and that checkout's HEAD is the one version
     # statement the arrangement leaves on disk: ``settings.sh`` names none.
-    _BACKEND_GIT_SUFFIX = os.path.join(_XDG_CONFIG_DIRNAME, "EmuDeck", "backend", ".git")
+    _BACKEND_SUFFIX = os.path.join(_XDG_CONFIG_DIRNAME, "EmuDeck", "backend")
+    _BACKEND_GIT_SUFFIX = os.path.join(_BACKEND_SUFFIX, ".git")
 
     def _observed_backend_head(self) -> str | None:
         """The backend commit this machine runs — EmuDeck's version statement.
@@ -23224,7 +27580,7 @@ class EmuDeck(_FirmwareQueries, _CatalogueQueries):
         is a possible refinement; the two plain files are what is read today.
         """
         git_dir = os.path.join(self._home, self._BACKEND_GIT_SUFFIX)
-        head = self._machine.read_text(os.path.join(git_dir, "HEAD")).text
+        head = _read_text_once(self._machine, os.path.join(git_dir, "HEAD")).text
         if head is None:
             return None
         head = head.strip()
@@ -23232,7 +27588,7 @@ class EmuDeck(_FirmwareQueries, _CatalogueQueries):
             ref = head[len("ref:") :].strip()
             if not ref:
                 return None
-            resolved = self._machine.read_text(os.path.join(git_dir, ref)).text
+            resolved = _read_text_once(self._machine, os.path.join(git_dir, ref)).text
             if resolved is None:
                 return None
             return resolved.strip() or None
@@ -23277,7 +27633,7 @@ class EmuDeck(_FirmwareQueries, _CatalogueQueries):
         ``settings.sh``'s ES-DE record disagrees with the disk.
         """
         settings, marker_issues = self._read_marker()
-        companion_status = self._machine.read_text(self._companion_cfg_path()).status
+        companion_status = _read_text_once(self._machine, self._companion_cfg_path()).status
         marker = self._marker_path()
         installation = self._settings_root(
             settings, marker, ROOT_NAME_INSTALLATION, "romsPath", "roms", parent=True
@@ -23423,7 +27779,7 @@ class EmuDeck(_FirmwareQueries, _CatalogueQueries):
         this disk: without it there is no frontend ROM root to check.
         """
         settings, marker_issues = self._read_marker()
-        companion_status = self._machine.read_text(self._companion_cfg_path()).status
+        companion_status = _read_text_once(self._machine, self._companion_cfg_path()).status
         issues = self._health_from(settings, marker_issues, companion_status).issues
         rom_root_finding = self._rom_root_finding()
         if rom_root_finding is not None:
@@ -23539,7 +27895,7 @@ class EmuDeck(_FirmwareQueries, _CatalogueQueries):
             )
         ]
 
-    def _catalogue_sealed_caveat(self, system: str | None = None) -> Caveat:
+    def _catalogue_sealed_caveat(self, system: SystemPair | None = None) -> Caveat:
         # Reading the sealed layer itself (extracting the AppImage's squashfs)
         # is tracked as issue #65; until then the on-disk layers are the whole
         # readable catalogue and every catalogue answer says so.
@@ -23549,7 +27905,7 @@ class EmuDeck(_FirmwareQueries, _CatalogueQueries):
             "open — only the on-disk layers under ~/ES-DE were read, so this enumeration is "
             "incomplete: a system or emulator this answer does not name may still be declared by "
             "the frontend",
-            {"system": system} if system is not None else {},
+            {"source": system[0], "key": system[1]} if system is not None else {},
         )
 
     def _catalogue_provenance(self, exclusive: bool) -> str:
@@ -23583,7 +27939,7 @@ class EmuDeck(_FirmwareQueries, _CatalogueQueries):
         )
         return self._CATALOGUE_SOURCE.format(provider=f"; zstd images go through {through}")
 
-    def _catalogue_exclusive(self, system: str | None = None) -> tuple[Caveat, ...]:
+    def _catalogue_exclusive(self, system: SystemPair | None = None) -> tuple[Caveat, ...]:
         return _catalogue_exclusive_caveat(
             os.path.join(self._esde_appdata_dir(), self._ESDE_OVERLAY_SUFFIX), system
         )
@@ -23630,15 +27986,18 @@ class EmuDeck(_FirmwareQueries, _CatalogueQueries):
         deployed from ``configs/emulationstation/custom_systems/`` and
         path-rewritten at ``:144-145``): unlike RetroDECK's commented-out
         stub, it declares real systems, and per ES-DE's merge semantics a
-        system it declares is *exactly* the one the frontend uses — the
-        sealed layer cannot contradict a same-name overlay system. EmuDeck
+        system it declares in a form ES-DE loads is *exactly* the one the
+        frontend uses — the sealed layer cannot contradict such a same-name
+        overlay system. One ES-DE skips shadows nothing (#784 D59). EmuDeck
         never writes the tag; carrying one is a user's own edit, honored
         because the frontend honors it.
 
         ``invalid`` is the hardest state (issue #100), and it outranks
         ``shadow_broken``: a layer atlas **read** and ES-DE cannot load
         aborts the frontend's whole ``loadConfig``, so the catalogue in
-        force is empty — with the health finding naming the file. A shadow
+        force is empty — with the health finding naming the file — and atlas
+        claims nothing about a system it does not declare (#784 D53), since
+        nothing the layer meant to declare was read. A shadow
         atlas could not read stays ``shadow_broken``: ES-DE may load it
         fine, so what the catalogue says is unknown, never refused.
         """
@@ -23784,8 +28143,13 @@ class EmuDeck(_FirmwareQueries, _CatalogueQueries):
         ("RYUJINX", "launchers/ryujinx.sh", 'name="RYUJINX"'),
     )
 
-    def _launch_for(self, snapshot: _EsdeSnapshot) -> Callable[[EmulatorSpec], LaunchResolution]:
+    def _launch_for(
+        self, snapshot: _EsdeSnapshot, lookups: "list[tuple[LaunchLookup, _HostLaunchView]] | None" = None
+    ) -> Callable[[EmulatorSpec], LaunchResolution]:
         """Each entry's launch answer, the find rules and the host read once — and only once an entry asks.
+
+        *lookups* is where the one lookup and its view are kept, for a caller
+        that takes a command apart after the entries are built.
 
         A launcher-script row (``/bin/bash <script> …``, the shape EmuDeck's
         own custom catalogue writes) is ES-DE's answer first: the second
@@ -23797,7 +28161,7 @@ class EmuDeck(_FirmwareQueries, _CatalogueQueries):
         on a command the next start rewrites rides beside any verdict
         (:meth:`_systems_path_note`).
         """
-        held: list[tuple[LaunchLookup, _HostLaunchView]] = []
+        held: list[tuple[LaunchLookup, _HostLaunchView]] = [] if lookups is None else lookups
         resolve = _launch_for(lambda: self._lookup(snapshot), held)
 
         def launch_for(spec: EmulatorSpec) -> LaunchResolution:
@@ -23918,21 +28282,29 @@ class EmuDeck(_FirmwareQueries, _CatalogueQueries):
         )
 
     def _deployed_esde_build(self) -> str | None:
-        """The ES-DE build the AppImage states, ``None`` where it states none this read can take.
+        """The ES-DE build the AppImage states, ``None`` where it states none this read can take
+        (:meth:`_deployed_esde_build_read`).
+        """
+        return self._deployed_esde_build_read().stamp
+
+    def _deployed_esde_build_read(self) -> AppImageStampResult:
+        """The read of the ES-DE build the AppImage states — its status beside the stamp.
 
         Read off ``usr/bin/es-de`` with :data:`ESDE_VERSION_STAMP`, which
         needs the image's codec (a zstd provider, :mod:`atlas.squashfs`), and
         kept under the AppImage's stat stamp: a replaced image is read again.
+        The status keeps a runtime without that codec
+        (``capability-missing``) apart from an image that states no build.
         """
         path = self._esde_appimage_path()
         machine = self._machine
         stamp = machine.file_stamp(path) if isinstance(machine, StampingMachine) else None
         held = self._build_held
         if stamp is not None and held is not None and held[0] == stamp:
-            return held[1].stamp
+            return held[1]
         read = machine.read_appimage_stamp(path, self.ESDE_BINARY_ENTRY, self.ESDE_VERSION_STAMP)
         self._build_held = None if stamp is None else (stamp, read)
-        return read.stamp
+        return read
 
     def _gamelist_selections(self, system: str) -> GamelistSelections:
         """The gamelist's emulator selections — EmuDeck seeds these itself.
@@ -24003,7 +28375,7 @@ class EmuDeck(_FirmwareQueries, _CatalogueQueries):
     def _esde_system_dir(
         self,
         by_system: Mapping[str, SystemDeclaration],
-        system: str,
+        system: SystemPair,
         *,
         complete: bool,
     ) -> _RomDirectory:
@@ -24015,9 +28387,10 @@ class EmuDeck(_FirmwareQueries, _CatalogueQueries):
         for the bundled layer, or the custom layer excluded it) — in the
         sealed state the declaration may sit in the layer nobody could read,
         and the caller's answer-level sealed caveat is that statement, so this
-        branch adds nothing on top of it.
+        branch adds nothing on top of it; under a layer that does not parse,
+        the invalid-layer finding is the whole claim the same way (#784 D53).
         """
-        declaration = by_system.get(system)
+        declaration = loaded_declaration(by_system, system[1])
         if declaration is None or declaration.rom_path is None:
             if complete:
                 return _RomDirectory(caveats=_rom_path_undeclared_caveat(system, declaration))
@@ -24044,7 +28417,7 @@ class EmuDeck(_FirmwareQueries, _CatalogueQueries):
             )
         return _RomDirectory(directory=resolved, sources=root.sources)
 
-    def _esde_snapshot(self, system: str | None = None) -> _EsdeSnapshot:
+    def _esde_snapshot(self, system: SystemPair | None = None) -> _EsdeSnapshot:
         """One read of every ES-DE-side source, in the pinned caveat order.
 
         The findings an answer states, the presence it decided and the layers
@@ -24059,7 +28432,7 @@ class EmuDeck(_FirmwareQueries, _CatalogueQueries):
         template method appends closes the list.
         """
         settings, marker_issues = self._read_marker()
-        companion = self._machine.read_text(self._companion_cfg_path())
+        companion = _read_text_once(self._machine, self._companion_cfg_path())
         findings = self._health_from(settings, marker_issues, companion.status).issues
         present = self._esde_present()
         mismatch = self._frontend_marker_mismatch(settings, present)
@@ -24071,6 +28444,7 @@ class EmuDeck(_FirmwareQueries, _CatalogueQueries):
                 False,
                 (),
                 companion_text=companion.text,
+                frontend_present=False,
             )
         by_system, complete, shadow_broken, exclusive, catalogue_invalid = (
             self._read_esde_catalogue()
@@ -24097,6 +28471,7 @@ class EmuDeck(_FirmwareQueries, _CatalogueQueries):
             complete,
             (*status, *mismatch),
             exclusive,
+            invalid=catalogue_invalid,
             companion_text=companion.text,
             settings=settings,
         )
@@ -24120,19 +28495,12 @@ class EmuDeck(_FirmwareQueries, _CatalogueQueries):
         snapshot = self._esde_snapshot()
         if snapshot.refusal is not None:
             return SystemsAnswer(caveats=snapshot.refusal), version
-        systems = set(snapshot.by_system)
+        systems = {self._catalogue_system(name) for name in loaded_declarations(snapshot.by_system)}
         derived_mark: tuple[Caveat, ...] = ()
         sources: tuple[str, ...] = (self._catalogue_provenance(snapshot.exclusive),)
         if not snapshot.complete:
             context = self._derived_context(snapshot)
-            derived = {
-                core.system for core in context.cores if core.system != "_unknown"
-            } | {
-                declaration.system
-                for core in context.cores
-                for declaration in core.firmware
-                if declaration.system != "_unknown"
-            }
+            derived = _core_listed_systems(context.cores)
             if derived - systems:
                 systems |= derived
                 sources = (*sources, *context.sources)
@@ -24170,23 +28538,17 @@ class EmuDeck(_FirmwareQueries, _CatalogueQueries):
         if snapshot.refusal is not None:
             return _PlatformView({}, frozenset(), {}, (), snapshot.refusal), version
         declared = {
-            name: declaration.platforms for name, declaration in snapshot.by_system.items()
+            self._catalogue_system(name): declaration.platforms
+            for name, declaration in loaded_declarations(snapshot.by_system).items()
         }
-        vocabulary_backed: set[str] = set()
+        vocabulary_backed: set[SystemPair] = set()
         sources: tuple[str, ...] = (self._catalogue_provenance(snapshot.exclusive),)
         derived_mark: tuple[Caveat, ...] = ()
         if not snapshot.complete:
             context = self._derived_context(snapshot)
-            derived = {
-                core.system for core in context.cores if core.system != "_unknown"
-            } | {
-                declaration.system
-                for core in context.cores
-                for declaration in core.firmware
-                if declaration.system != "_unknown"
-            }
+            derived = _core_listed_systems(context.cores)
             for system in derived - set(declared):
-                declared[system] = vocabulary_platform_tags(system) or ()
+                declared[system] = _snapshot_tags(system)
                 vocabulary_backed.add(system)
             if vocabulary_backed:
                 sources = (*sources, *context.sources)
@@ -24205,11 +28567,25 @@ class EmuDeck(_FirmwareQueries, _CatalogueQueries):
             {},
             sources,
             (*snapshot.findings, *snapshot.tail, *derived_mark),
+            complete=snapshot.read_in_full,
+            skipped=self._skipped_systems(snapshot.by_system),
         )
         return view, version
 
+    def _catalogue_statements(self) -> tuple[Caveat, ...]:
+        """The catalogue-status statement and the marker cross-check, from this query's one snapshot.
+
+        The firmware question's catalogue-informed answers carry them beside
+        the system's; its unknown form carries them too (#784 D53). Where no
+        layer was read, the refusal states why instead, findings aside.
+        """
+        snapshot = self._esde_snapshot()
+        if snapshot.refusal is not None:
+            return tuple(caveat for caveat in snapshot.refusal if caveat not in snapshot.findings)
+        return snapshot.tail
+
     def _catalogue_answer(
-        self, system: str, *, content_path: str | None = None
+        self, system: SystemPair, *, content_path: str | None = None
     ) -> tuple[CatalogueAnswer, str | None]:
         """EmuDeck's own catalogue answer — one snapshot of the ES-DE sources.
 
@@ -24223,13 +28599,17 @@ class EmuDeck(_FirmwareQueries, _CatalogueQueries):
         #133): the installed cores' own declarations, stated as derived,
         because the sealed layer may declare a different list. The version
         travelling back is the backend checkout's HEAD, exactly as on
-        :meth:`_systems_answer`.
+        :meth:`_systems_answer`. Where ES-DE is on the disk, a system atlas
+        names by a cited pair is answered from the installed cores, sealed or
+        not (:meth:`_cited_catalogue_answer`).
         """
         version = self._observed_backend_head()
         snapshot = self._esde_snapshot(system)
+        if snapshot.frontend_present and system in self._naming().cited:
+            return self._cited_catalogue_answer(snapshot, system), version
         if snapshot.refusal is not None:
             return CatalogueAnswer(caveats=snapshot.refusal), version
-        if system not in snapshot.by_system and not snapshot.complete:
+        if loaded_declaration(snapshot.by_system, system[1]) is None and not snapshot.complete:
             context = self._derived_context(snapshot)
             entries, derived = _derived_catalogue_entries(self, context, system)
             return (
@@ -24241,7 +28621,7 @@ class EmuDeck(_FirmwareQueries, _CatalogueQueries):
                 version,
             )
         anchor = (
-            self._esde_system_dir(snapshot.by_system, system, complete=snapshot.complete)
+            self._esde_system_dir(snapshot.by_system, system, complete=snapshot.read_in_full)
             if content_path is not None
             else _NO_ANCHOR_NEEDED
         )
@@ -24250,16 +28630,36 @@ class EmuDeck(_FirmwareQueries, _CatalogueQueries):
                 _entries_from(
                     self,
                     _declared_entries(snapshot.by_system, system),
-                    self._gamelist_selections(system),
+                    self._gamelist_selections(system[1]),
                     system_roms_dir=anchor.directory,
                     content_path=content_path,
                     launch_for=self._launch_for(snapshot),
                 ),
                 (self._catalogue_provenance(snapshot.exclusive),),
-                (*snapshot.findings, *snapshot.tail, *anchor.caveats),
+                (
+                    *snapshot.findings,
+                    *snapshot.tail,
+                    *anchor.caveats,
+                    *_blank_commands(system, loaded_declaration(snapshot.by_system, system[1])),
+                ),
             ),
             version,
         )
+
+    def _cited_catalogue_answer(self, snapshot: _EsdeSnapshot, system: SystemPair) -> CatalogueAnswer:
+        """The entries of a system atlas names by a cited pair, derived from the installed cores (#784 D57).
+
+        No ES-DE catalogue declares an entry for such a system (#784 D50 b),
+        so the entries are the ones :func:`_derived_catalogue_entries` derives,
+        each without a command, beside ``emulator-list-derived``. The
+        catalogue is not consulted, as the firmware route does not consult it
+        for such a system, so neither its status — sealed, exclusive,
+        unreadable or invalid — nor the marker cross-check rides here: it can
+        neither enumerate nor deny these entries.
+        """
+        context = self._derived_context(snapshot)
+        entries, derived = _derived_catalogue_entries(self, context, system)
+        return CatalogueAnswer(entries, context.sources, (*snapshot.findings, *derived))
 
     def _derived_context(self, snapshot: _EsdeSnapshot) -> FirmwareContext:
         """The core enumeration behind a derived answer — from the snapshot's own cfg read.
@@ -24273,6 +28673,7 @@ class EmuDeck(_FirmwareQueries, _CatalogueQueries):
             sandbox=sandbox,
             global_text=snapshot.companion_text,
             cfg_label=RETROARCH_CFG,
+            naming=self._naming(),
             retroarch_config_dir=self._retroarch_config_dir(),
             findings=(),
             arrangement_version=None,
@@ -24281,18 +28682,26 @@ class EmuDeck(_FirmwareQueries, _CatalogueQueries):
 
 
     def _launchable_answer(
-        self, system: str, content_path: str
+        self, system: SystemPair, content_path: str, label: str | None
     ) -> tuple[LaunchabilityAnswer, str | None]:
         """EmuDeck's launchability answer — the same snapshot its catalogue answer takes.
 
-        ``complete`` is the snapshot's own flag: with the bundled layer sealed
-        inside the AppImage, a system the readable layers do not declare may
-        still exist, so the verdict stays unknown on the sealed statement
-        alone rather than claiming the frontend knows no such system. An
-        overlay-declared system answers fully — per ES-DE's merge semantics
-        the overlay replaces a same-name bundled system entirely, so its
-        accept-list is exactly what the frontend uses.
+        With the bundled layer sealed inside the AppImage, a system the
+        readable layers do not declare, or declare in a form ES-DE skips, may
+        still be declared there in a form ES-DE loads, so the verdict stays
+        unknown on the sealed statement alone rather than claiming the
+        frontend knows no such system. An overlay system ES-DE loads answers
+        fully — per ES-DE's merge semantics it replaces a same-name bundled
+        system entirely, so its entries and accept-list are exactly what the
+        frontend uses. A label on a system
+        only the installed cores declare is looked up among the entries
+        derived from them (:meth:`_derived_label_refusal`), where the launch
+        command looks it up. A system atlas names by a cited pair has its
+        entries derived from the installed cores (#784 D57), and is answered
+        from them as an arrangement without a catalogue answers.
         """
+        if system in self._naming().cited:
+            return super()._launchable_answer(system, content_path, label)
         extension = esde_extension(content_path)
         version = self._observed_backend_head()
         snapshot = self._esde_snapshot(system)
@@ -24303,26 +28712,51 @@ class EmuDeck(_FirmwareQueries, _CatalogueQueries):
                 ),
                 version,
             )
-        anchor = self._esde_system_dir(snapshot.by_system, system, complete=snapshot.complete)
+        anchor = self._esde_system_dir(snapshot.by_system, system, complete=snapshot.read_in_full)
+        lookups: list[tuple[LaunchLookup, _HostLaunchView]] = []
         entries = _entries_from(
             self,
             _declared_entries(snapshot.by_system, system),
-            self._gamelist_selections(system),
+            self._gamelist_selections(system[1]),
             system_roms_dir=anchor.directory,
             content_path=content_path,
-            launch_for=self._launch_for(snapshot),
+            launch_for=self._launch_for(snapshot, lookups),
         )
-        declaration = snapshot.by_system.get(system)
+        declaration = loaded_declaration(snapshot.by_system, system[1])
         core_reader = _EntryCoreReader(
-            self._machine, self._companion_cfg_path(), self._cfg_sandbox
+            self._machine,
+            self._companion_cfg_path(),
+            self._cfg_sandbox,
+            retroarch_config_dir=self._retroarch_config_dir(),
         )
-        verdict, entry, alternatives, sources, own = _launchability_verdict(
+
+        def view() -> CommandView:
+            if not lookups:
+                lookups.append(self._lookup(snapshot))
+            return lookups[0][1]
+
+        # The emulator runs on the host, as the frontend does, so the host's
+        # view is its own; its trees are the ones the variant gate settles.
+        target = _launch_target(content_path, view())
+        boot_reader = _EntryBootReader(
+            self._machine,
+            content_path,
+            view,
+            lambda entry: _rpcs3_boot_dirs(self._machine, self._launch_gate(entry.command).homes),
+        )
+        opens_reader = _EntryOpensReader(
+            self._machine, target.path, lambda entry: self._launch_gate(entry.command).homes, core_reader
+        )
+        verdict, entry, alternatives, installers, boots, opens, sources, own = _launchability_verdict(
             system=system,
             extension=extension,
+            target=target,
             declaration=declaration,
             entries=entries,
-            complete=snapshot.complete,
             core_info_for=core_reader,
+            label=label,
+            boot_reader=boot_reader,
+            opens_reader=opens_reader,
         )
         return (
             LaunchabilityAnswer(
@@ -24331,24 +28765,253 @@ class EmuDeck(_FirmwareQueries, _CatalogueQueries):
                 accepted=declaration.extensions if declaration is not None else (),
                 entry=entry,
                 alternatives=alternatives,
+                installers=installers,
+                boots=boots,
+                opens=opens,
                 sources=(
                     self._catalogue_provenance(snapshot.exclusive),
                     *core_reader.sources,
                     *sources,
                 ),
-                caveats=(*snapshot.findings, *snapshot.tail, *own, *anchor.caveats),
+                caveats=(
+                    *snapshot.findings,
+                    *snapshot.tail,
+                    *own,
+                    *self._derived_label_refusal(snapshot, system, label),
+                    *anchor.caveats,
+                ),
             ),
             version,
         )
 
-    def _rom_location_answer(self, system: str) -> tuple[RomPlacement, str | None]:
+    def _derived_label_refusal(
+        self, snapshot: _EsdeSnapshot, system: SystemPair, label: str | None
+    ) -> tuple[Caveat, ...]:
+        """The refusal of a label no core-derived entry carries, on a system only the installed cores declare.
+
+        The sealed snapshot's verdict on such a system is unknown with no entry
+        judged, and the launch command answers it from the derived entries
+        (:meth:`_derived_launch_command`) — so a label is looked up among them
+        here too, and one none of them carries is refused as there. Anywhere
+        else the verdict helper has already looked the label up.
+        """
+        if label is None or loaded_declaration(snapshot.by_system, system[1]) is not None or snapshot.complete:
+            return ()
+        entries, _ = _derived_catalogue_entries(self, self._derived_context(snapshot), system)
+        chosen = _chosen_entry(entries, label, system)
+        return (chosen,) if isinstance(chosen, Caveat) else ()
+
+    def _launch_command_answer(
+        self, system: SystemPair, content_path: str, label: str | None
+    ) -> tuple[LaunchCommandAnswer, str | None]:
+        """EmuDeck's launch command — the snapshot its launchability answer takes, the entry's own lookup.
+
+        The entry's verdict and the texts its command is built from come out of
+        one :class:`~atlas.launch.LaunchLookup` over one read of the find rules
+        and the host, as on RetroDECK. ES-DE runs on the host here, so the
+        program is the file ES-DE runs: ``native`` with its path — a Flatpak
+        export on the ``PATH`` among them, the wrapper a caller can start
+        unchanged — or ``appimage`` where the file is named as one. ``~`` is
+        the lookup's home, the user's own, and ``%ESPATH%``, ES-DE's directory
+        inside the AppImage's mount, is not established
+        (``launch-path-unestablished``). A command that runs one of EmuDeck's
+        launcher scripts (:meth:`_launcher_script_run`) carries the script
+        beside it — the build of the emulator it starts and the steps it runs
+        around it — read through the rule pinned for exactly that script and
+        the files it sources and executes (:meth:`_launcher_script_answer`);
+        where no rule is, the command is refused with
+        ``launcher-script-unpinned``, whatever the build. A command is taken
+        apart only for the ES-DE build the reading is pinned to
+        (:data:`ESDE_APPIMAGE_BUILD`, read off the image): a runtime without
+        the image's codec answers ``frontend-build-sealed``, and any other
+        build, or none the image states, ``frontend-build-unpinned``. A system
+        atlas names by a cited pair has its entries derived from the installed
+        cores (#784 D57), none of which carries a command.
+        """
+        if system in self._naming().cited:
+            return super()._launch_command_answer(system, content_path, label)
+        version = self._observed_backend_head()
+        snapshot = self._esde_snapshot(system)
+        if snapshot.refusal is not None:
+            return LaunchCommandAnswer(caveats=snapshot.refusal), version
+        if loaded_declaration(snapshot.by_system, system[1]) is None and not snapshot.complete:
+            return self._derived_launch_command(snapshot, system, label), version
+        anchor = self._esde_system_dir(snapshot.by_system, system, complete=snapshot.read_in_full)
+        lookups: list[tuple[LaunchLookup, _HostLaunchView]] = []
+        entries = _entries_from(
+            self,
+            _declared_entries(snapshot.by_system, system),
+            self._gamelist_selections(system[1]),
+            system_roms_dir=anchor.directory,
+            content_path=content_path,
+            launch_for=self._launch_for(snapshot, lookups),
+        )
+        sources = (self._catalogue_provenance(snapshot.exclusive),)
+        caveats = (*snapshot.findings, *snapshot.tail, *anchor.caveats)
+        chosen = _chosen_entry(entries, label, system)
+        if isinstance(chosen, Caveat):
+            return LaunchCommandAnswer(sources=sources, caveats=(*caveats, chosen)), version
+        if chosen is None:
+            blank = _blank_commands(system, loaded_declaration(snapshot.by_system, system[1]))
+            return LaunchCommandAnswer(sources=sources, caveats=(*caveats, *blank)), version
+        if chosen.availability != AVAILABILITY_STARTABLE or not lookups:
+            return LaunchCommandAnswer(chosen, sources=sources, caveats=caveats), version
+        lookup, view = lookups[0]
+        launcher = self._launcher_script_answer(chosen, snapshot.settings, view)
+        if isinstance(launcher, Caveat):
+            return LaunchCommandAnswer(chosen, sources=sources, caveats=(*caveats, launcher)), version
+        build = self._deployed_esde_build_read()
+        if build.status == APPIMAGE_CAPABILITY_MISSING:
+            return LaunchCommandAnswer(chosen, sources=sources, caveats=(*caveats, _build_sealed())), version
+        if build.stamp != self.ESDE_APPIMAGE_BUILD:
+            return (
+                LaunchCommandAnswer(chosen, sources=sources, caveats=(*caveats, _build_unpinned(build.stamp))),
+                version,
+            )
+        parts = lookup.command_parts(chosen.command, loads_core=chosen.kind == KIND_LIBRETRO)
+        if parts is None:
+            return LaunchCommandAnswer(chosen, sources=sources, caveats=caveats), version
+        inputs = CommandInputs(
+            content_path=content_path,
+            parts=parts,
+            home=view.home,
+            es_path=None,
+            rom_directory=self._launch_rom_directory(),
+        )
+        taken = take_apart(chosen.command, inputs, view)
+        command = taken.command
+        if command is not None:
+            # EmuDeck's builds and launcher scripts need nothing from a start of
+            # EmuDeck's own beyond the command and the user's session.
+            command = cast(LaunchCommand, _dc_replace(command, launcher_script=launcher, distribution_environment=()))
+        return LaunchCommandAnswer(chosen, command, sources, (*caveats, *taken.caveats)), version
+
+    def _launcher_script_answer(
+        self, entry: EmulatorEntry, settings: Mapping[str, str], view: _HostLaunchView
+    ) -> LauncherScript | Caveat | None:
+        """The launcher script *entry*'s command runs, read through the rule pinned for it — the refusal where none
+        is, ``None`` where the command runs no launcher script (:meth:`_launcher_script_run`).
+
+        The script is matched by the git blob hash of the file at its path
+        (``~`` read as ES-DE reads it); every file the rule's reading rests
+        on — the backend files every script sources and the ones this script
+        executes — must hash to its pin, or the first that does not is named.
+        A file that cannot be hashed fails its pin the same way.
+        """
+        script = self._launcher_script_run(entry, settings, view)
+        if script is None:
+            return None
+        rules = launcher_rules()
+        rule = rules.by_blob.get(self._blob_hashes.hash(expand_home_path(script, view.home)) or "")
+        if rule is None:
+            return _script_unpinned(script)
+        for pinned, blob in (*rules.sources.items(), *rule.executes.items()):
+            path = self._pinned_path(pinned, settings)
+            if self._blob_hashes.hash(path) != blob:
+                return _script_unpinned(script, path)
+        state = self._launcher_state(settings, view)
+        steps = tuple(
+            LauncherStep(step.code, step_runs(step.code, step.runs, state, rule.emulator)) for step in rule.steps
+        )
+        return LauncherScript(script, rule.variant, steps, rules.revision)
+
+    def _launcher_state(self, settings: Mapping[str, str], view: _HostLaunchView) -> LauncherState:
+        """What the steps of a launcher script turn on, read the way EmuDeck's own tests read it.
+
+        The settings come from ``settings.sh``; the files are tested as the
+        backend tests them: ``-f`` on the rclone and the gyro plugin binaries
+        (emuDeckCloudSync.sh:3, emuDeckRyujinx.sh:440), ``-e`` on Ryujinx's
+        binary (:281, under ``$emusFolder/publish``, ``~/Applications`` per
+        vars.sh:4-5), its configuration through the fix's ``jq`` filter
+        (:445-446, :7), and the device's product name as ``getProductName``
+        reads it (helperFunctions.sh:97-98) — a file that is not there reads as
+        no name, as ``cat`` leaves it, and one atlas cannot read as unknown.
+        """
+        tools = self._setting_path(dict(settings), "toolsPath", "tools")[0]
+        product = self._machine.read_text(self._PRODUCT_NAME)
+        config = self._machine.read_text(os.path.join(self._home, ".config", "Ryujinx", "Config.json"))
+        ryujinx = self._machine.path_kind(os.path.join(self._home, "Applications", "publish", "Ryujinx"))
+        return LauncherState(
+            rclone=_probe_bool(view.regular_file(os.path.join(tools, "rclone", "rclone"))),
+            status=settings.get("cloud_sync_status") or "",
+            provider=settings.get("cloud_sync_provider") or "",
+            net_play=settings.get("netPlay") or "",
+            auto_map=settings.get("autoMap") or "",
+            product=_read_line(product),
+            gyro=_probe_bool(view.regular_file(os.path.join(self._home, "sdgyrodsu", "sdgyrodsu"))),
+            ryujinx_installed=None if ryujinx == KIND_INACCESSIBLE else ryujinx != KIND_MISSING,
+            ryujinx_sdl2=_ryujinx_sdl2(config),
+        )
+
+    # Where EmuDeck reads the device's product name (helperFunctions.sh:97-98).
+    _PRODUCT_NAME = "/sys/devices/virtual/dmi/id/product_name"
+
+    def _pinned_path(self, pinned: str, settings: Mapping[str, str]) -> str:
+        """Where a pinned file's path points on this machine: the backend checkout, or a folder the settings name."""
+        if pinned.startswith(BACKEND_ROOT):
+            return os.path.join(self._home, self._BACKEND_SUFFIX, pinned[len(BACKEND_ROOT) :])
+        if pinned.startswith(TOOLS_ROOT):
+            return os.path.join(self._setting_path(dict(settings), "toolsPath", "tools")[0], pinned[len(TOOLS_ROOT) :])
+        emulation = settings.get("emulationPath") or os.path.join(self._home, "Emulation")
+        return os.path.join(emulation, pinned[len(EMULATION_ROOT) :])
+
+    def _derived_launch_command(
+        self, snapshot: _EsdeSnapshot, system: SystemPair, label: str | None
+    ) -> LaunchCommandAnswer:
+        """A system only the installed cores declare while the bundled layer is sealed: its entries are derived from
+        the cores, carry no command, and each answers its own ``launch-resolution-unsupported``.
+        """
+        context = self._derived_context(snapshot)
+        entries, derived = _derived_catalogue_entries(self, context, system)
+        caveats = (*snapshot.findings, *snapshot.tail, *derived)
+        chosen = _chosen_entry(entries, label, system)
+        if isinstance(chosen, Caveat):
+            return LaunchCommandAnswer(sources=context.sources, caveats=(*caveats, chosen))
+        return LaunchCommandAnswer(chosen, sources=context.sources, caveats=caveats)
+
+    def _launcher_script_run(
+        self, entry: EmulatorEntry, settings: Mapping[str, str], view: _HostLaunchView
+    ) -> str | None:
+        """The EmuDeck launcher script *entry*'s command runs, spelled as the command or the find rule spells it —
+        ``None`` where it runs none.
+
+        A launcher script is a file under ``<toolsPath>/launchers``, and the
+        comparison follows the links on the way to both
+        (:meth:`_HostLaunchView.beneath`): SteamOS mounts a card through
+        udisks as the deck user, under ``/run/media/deck/``, and links
+        ``/run/media/<label>`` to that mount point — ``/run/media/<device>``
+        for a card without a label (/usr/lib/hwsupport/steamos-automount.sh:88-113)
+        — and a find rule or a command may spell either. Two commands run one:
+        a ``/bin/bash <script> …`` row whose second word is such a file
+        (:func:`_launcher_script`, ``~`` read as ES-DE reads it in the
+        command), and an ``%EMULATOR_X%`` token whose find rule found one —
+        the entries EmuDeck's launcher writes into the custom find rules
+        (emuDeckESDE.sh:524-553 at 863ab69). Any other ``/bin/bash`` row, a
+        ``-c`` string or a script of the user's own elsewhere, is an ordinary
+        command.
+        """
+        launchers = os.path.join(self._setting_path(dict(settings), "toolsPath", "tools")[0], "launchers")
+        script = _launcher_script(entry.command)
+        if script is not None:
+            readable = not any(mark in script for mark in _SCRIPT_UNREADABLE)
+            if readable and view.beneath(expand_home_path(script, view.home), launchers):
+                return script
+            return None
+        launcher = entry.launcher
+        if launcher is not None and view.beneath(launcher.path, launchers):
+            return launcher.path
+        return None
+
+    def _rom_location_answer(self, system: SystemPair) -> tuple[RomPlacement, str | None]:
         """EmuDeck's ROM placement — the overlay's declaration, resolved ES-DE's way.
 
-        An overlay-declared system answers fully: per ES-DE's merge semantics
-        the overlay replaces a same-name bundled system entirely, so its
-        ``<path>`` and ``<extension>`` are exactly what the frontend uses. A
-        system the readable layers do not declare answers nothing *carrying
-        the sealed caveat* — the declaration may sit in the sealed layer,
+        An overlay system ES-DE loads answers fully: per ES-DE's merge
+        semantics the overlay replaces a same-name bundled system entirely, so
+        its ``<path>`` and ``<extension>`` are exactly what the frontend uses.
+        An overlay declaration ES-DE skips replaces nothing (#784 D59) and is
+        answered as none (:func:`atlas.esde.loaded_declaration`). A system the
+        readable layers do not declare answers nothing *carrying the sealed
+        caveat* — the declaration may sit in the sealed layer,
         which is a different claim from ``rom-path-undeclared``'s "the
         catalogue was read and declares none". The version travelling back is
         the backend checkout's HEAD, exactly as on :meth:`_systems_answer`.
@@ -24357,8 +29020,8 @@ class EmuDeck(_FirmwareQueries, _CatalogueQueries):
         snapshot = self._esde_snapshot(system)
         if snapshot.refusal is not None:
             return RomPlacement(caveats=snapshot.refusal), version
-        declaration = snapshot.by_system.get(system)
-        resolved = self._esde_system_dir(snapshot.by_system, system, complete=snapshot.complete)
+        declaration = loaded_declaration(snapshot.by_system, system[1])
+        resolved = self._esde_system_dir(snapshot.by_system, system, complete=snapshot.read_in_full)
         placement = RomPlacement(
             extensions=() if declaration is None else declaration.extensions,
             sources=(
@@ -24407,14 +29070,16 @@ class EmuDeck(_FirmwareQueries, _CatalogueQueries):
             self._read_esde_catalogue()
         )
         if shadow_broken:
-            return _catalogue_unread_caveat(spec.system)
+            return _catalogue_unread_caveat(_spec_system(spec))
         if exclusive:
-            status: tuple[Caveat, ...] = self._catalogue_exclusive(spec.system)
+            status: tuple[Caveat, ...] = self._catalogue_exclusive(_spec_system(spec))
         else:
-            status = () if complete else (self._catalogue_sealed_caveat(spec.system),)
+            status = () if complete else (self._catalogue_sealed_caveat(_spec_system(spec)),)
         if catalogue_invalid is not None:
             status = (catalogue_invalid, *status)
-        anchor = self._esde_system_dir(by_system, spec.system, complete=complete)
+        anchor = self._esde_system_dir(
+            by_system, _spec_system(spec), complete=complete and catalogue_invalid is None
+        )
         override_label = (
             None
             if anchor.directory is None
@@ -24435,6 +29100,7 @@ class EmuDeck(_FirmwareQueries, _CatalogueQueries):
         content_path: str | None = None,
         cwd: str | None = None,
         appendconfig: tuple[str, ...] = (),
+        asked: tuple[AskedPair, ...] | None = None,
     ) -> SavefilePlacement | Unresolved:
         """The entry route behind :meth:`EmulatorEntry.savefile_location` — EmuDeck's wiring.
 
@@ -24455,16 +29121,16 @@ class EmuDeck(_FirmwareQueries, _CatalogueQueries):
             return self._standalone_entry_savefile(
                 spec, entry_caveats, content_path=content_path, cwd=cwd
             )
+        query = self._query(
+            content_path=content_path,
+            core_so=spec.core_so,
+            extra_caveats=entry_caveats,
+            cwd=cwd,
+            appendconfig=appendconfig,
+        )
+        keys = self._record_keys(_spec_system(spec), asked or ())
         placement = _retroarch_savefile_location(
-            self._machine,
-            self._query(
-                content_path=content_path,
-                core_so=spec.core_so,
-                system=spec.system,
-                extra_caveats=entry_caveats,
-                cwd=cwd,
-                appendconfig=appendconfig,
-            ),
+            self._machine, _keyed(query, keys, system_asked=True, asked=_entry_asked(spec, asked))
         )
         if content_path is None:
             return placement
@@ -24702,7 +29368,11 @@ class EmuDeck(_FirmwareQueries, _CatalogueQueries):
         binary reads — or, where nothing is established, the refusal that
         names the variant instead of an invented tree.
         """
-        launch = self._standalone_launch_identity(spec.command)
+        return self._launch_gate(spec.command)
+
+    def _launch_gate(self, command: str) -> "_EmuDeckGate":
+        """:meth:`_standalone_launch_gate` over a command — all the gate reads of an entry."""
+        launch = self._standalone_launch_identity(command)
         if launch.token is None or launch.probe_name is None:
             return _EmuDeckGate(launch, None, None, None)
         if "-w" in launch.args:
@@ -25088,12 +29758,14 @@ class EmuDeck(_FirmwareQueries, _CatalogueQueries):
         """
         return _flatpak_cfg_sandbox(self._machine, self._home, self._RA_APP_ID)
 
+    def _portability_core_version(self, core_so: str) -> str | None:
+        return _core_library_version(self._machine, self._query(content_path=None, core_so=core_so), core_so)
+
     def _query(
         self,
         *,
         content_path: str | None,
         core_so: str | None,
-        system: str | None = None,
         extra_caveats: tuple[Caveat, ...] = (),
         cwd: str | None = None,
         appendconfig: tuple[str, ...] = (),
@@ -25113,7 +29785,7 @@ class EmuDeck(_FirmwareQueries, _CatalogueQueries):
         """
         settings, marker_issues = self._read_marker()
         global_cfg_path = self._companion_cfg_path()
-        cfg = self._machine.read_text(global_cfg_path)
+        cfg = _read_text_once(self._machine, global_cfg_path)
         health = self._health_from(settings, marker_issues, cfg.status)
         version = self._observed_backend_head()
         context = _flatpak_query_context(self._machine, self._home, self._RA_APP_ID)
@@ -25130,7 +29802,6 @@ class EmuDeck(_FirmwareQueries, _CatalogueQueries):
             core_path_resolver=lambda so: _core_path_from(sandbox, cfg.text, so),
             arrangement="emudeck",
             arrangement_version=version,
-            system=system,
             extra_sources=context.sources,
             extra_caveats=(
                 *extra_caveats,
@@ -25148,32 +29819,44 @@ class EmuDeck(_FirmwareQueries, _CatalogueQueries):
         *,
         content_path: str | None = None,
         core_so: str | None = None,
-        system: str | None = None,
+        system: SystemArgument | None = None,
         cwd: str | None = None,
         appendconfig: Sequence[str] = (),
     ) -> SavefilePlacement | Unresolved:
         """Where EmuDeck's RetroArch keeps the save — resolved from the bare Flatpak cfg.
 
-        *system* is the content's system in ES-DE's vocabulary
-        (:func:`atlas.known_systems`). It is what keys a core's recorded file
-        set: one core is not one behaviour, so without it the names stay
-        unstated unless every system the record covers agrees. Naming it is the
-        only way to get file names on an arrangement with no frontend
-        catalogue, and it is never guessed from the core — a core's own
-        metadata says which systems it *can* run, never which one this content
-        is. ``cwd`` is the working folder the launch will use, an absolute host
-        path: it fills the ``cwd`` hole of a core that saves relative to it and
-        completes a relative ``savefile_directory``, is ignored where the answer
-        does not depend on it, and a value that is not absolute raises
-        ``ValueError``. ``appendconfig`` names the files the launch appends
-        with ``--appendconfig``, as RetroDECK's question takes them.
+        *system* is the content's system, a name in this installation's own
+        catalogue source or (source, key) pairs, resolved as every system
+        question resolves it (#784 D44), and what resolving it says leads the
+        placement's caveats, a version the table does not hold included, since
+        the placement carries no resolution block (#784 D56); a refusal keeps
+        only its own reason. Pairs that name several systems answer the
+        placement every one of them keys alike, the resolution's statements,
+        ``system-unanimous`` among them, leading its caveats, and otherwise the
+        placement keyed by none, beside ``system-ambiguous`` (#784 D62); where
+        every candidate refuses alike, that refusal, which carries no
+        resolution statement (#784 D71). It is what
+        keys a core's recorded file set: one core is not one behaviour, so
+        without it the names stay unstated unless every system the record
+        covers agrees, and asked but keying no record they stay unstated and
+        ``save-record-unrecorded`` says so (#784 D55). Naming it is the only
+        way to get file names on an arrangement with no frontend catalogue,
+        and it is never guessed from the core — a core's own metadata says
+        which systems it *can* run, never which one this content is. ``cwd`` is the working folder the launch
+        will use, an absolute host path: it fills the ``cwd`` hole of a core
+        that saves relative to it and completes a relative
+        ``savefile_directory``, is ignored where the answer does not depend on
+        it, and a value that is not absolute raises ``ValueError``.
+        ``appendconfig`` names the files the launch appends with
+        ``--appendconfig``, as RetroDECK's question takes them.
         """
         checked_cwd(cwd)
         files = checked_appendconfig(appendconfig)
-        return _retroarch_savefile_location(
-            self._machine,
-            self._query(
-                content_path=content_path, core_so=core_so, system=system, cwd=cwd, appendconfig=files
+        query = self._query(content_path=content_path, core_so=core_so, cwd=cwd, appendconfig=files)
+        return self._save_placement(
+            system,
+            lambda keys, asked: _retroarch_savefile_location(
+                self._machine, _keyed(query, keys, system_asked=system is not None, asked=asked)
             ),
         )
 
@@ -25324,6 +30007,7 @@ class EmuDeck(_FirmwareQueries, _CatalogueQueries):
             sandbox=sandbox,
             global_text=cfg.text,
             cfg_label=RETROARCH_CFG,
+            naming=self._naming(),
             retroarch_config_dir=self._retroarch_config_dir(),
             findings=self._health_from(settings, marker_issues, cfg.status).issues,
             # ``settings.sh`` names no EmuDeck version — the backend
@@ -25337,13 +30021,13 @@ class EmuDeck(_FirmwareQueries, _CatalogueQueries):
 
     def _read_firmware_context(self) -> FirmwareContext:
         settings, marker_issues = self._read_marker()
-        cfg = self._machine.read_text(self._companion_cfg_path())
+        cfg = _read_text_once(self._machine, self._companion_cfg_path())
         return self._firmware_context_from(settings, marker_issues, cfg)
 
     @one_question
-    def firmware_for_system(
+    def _firmware_for_system(
         self,
-        system: str,
+        system: SystemPair,
         *,
         verify: bool = False,
         cwd: str | None = None,
@@ -25370,10 +30054,8 @@ class EmuDeck(_FirmwareQueries, _CatalogueQueries):
         then mismatch). ``cwd`` and ``content_path`` are taken as the shared
         firmware questions take them.
         """
-        checked_cwd(cwd)
-        checked_content_path(content_path)
         settings, marker_issues = self._read_marker()
-        cfg = self._machine.read_text(self._companion_cfg_path())
+        cfg = _read_text_once(self._machine, self._companion_cfg_path())
         context = self._stated(self._firmware_context_from(settings, marker_issues, cfg), cwd=cwd)
         present = self._esde_present()
         if not present or context.root is None:
@@ -25395,11 +30077,15 @@ class EmuDeck(_FirmwareQueries, _CatalogueQueries):
             # statement RetroDECK's unread bundled layer gets.
             catalogue = Catalogue(entries=(), read=False)
         else:
+            # A layer that does not parse was not read (#784 D53): where the
+            # rest of the catalogue was, its finding is the hole, so an empty
+            # answer is a look that failed and never "no emulator covers this
+            # system". A sealed catalogue's own hole says that already.
             catalogue = Catalogue(
                 entries=_firmware_catalogue_entries(
-                    self, by_system, system, self._gamelist_selections(system)
+                    self, by_system, system, self._gamelist_selections(system[1])
                 ),
-                hole=None if complete else self._catalogue_sealed_caveat(system),
+                hole=catalogue_invalid if complete else self._catalogue_sealed_caveat(system),
             )
         answer = _resolve_for_system(
             self._machine,
@@ -25410,7 +30096,7 @@ class EmuDeck(_FirmwareQueries, _CatalogueQueries):
             content_path=content_path,
         )
         # The catalogue-status statements and the cross-check ride only answers
-        # the catalogue informed: an own spelling is answered from the cores
+        # the catalogue informed: a cited system is answered from the cores
         # on every arrangement, so the resolver never looks at the catalogue
         # for it.
         inserted = (
@@ -25418,7 +30104,7 @@ class EmuDeck(_FirmwareQueries, _CatalogueQueries):
             *(self._catalogue_exclusive(system) if exclusive else ()),
             *mismatch,
         )
-        if not inserted or system in SYSTEMS_WITHOUT_CATALOGUE_ID:
+        if not inserted or system in context.naming.cited:
             return answer
         # Adjacent to the catalogue-status statement, which — when one exists
         # (the hole, or the unreadable statement of a broken shadow) — is the
@@ -25455,7 +30141,7 @@ class EmuDeck(_FirmwareQueries, _CatalogueQueries):
         """
         checked_cwd(cwd)
         settings, marker_issues = self._read_marker()
-        cfg = self._machine.read_text(self._companion_cfg_path())
+        cfg = _read_text_once(self._machine, self._companion_cfg_path())
         context = self._stated(self._firmware_context_from(settings, marker_issues, cfg), cwd=cwd)
         if not self._esde_present() or context.root is None:
             return _resolve_inventory(self._machine, context, verify=verify)
@@ -25489,6 +30175,52 @@ class _RetroArchInstall(_FirmwareQueries, _CatalogueQueries):
 
     kinds: tuple[str, ...] = ()
     _app_id: str | None = None
+    # A bare RetroArch's own source is libretro's (#784 D10): its systems are
+    # the database names its cores' .info files declare, and a core that
+    # declares none is named by the pair atlas packages for it (D46).
+    catalogue_columns: tuple[str, ...] = (LIBRETRO_SOURCE,)
+    cites_core_systems: bool = True
+
+    def _absent_systems(self, view: _PlatformView) -> tuple[tuple[SystemPair, tuple[str, ...]], ...]:
+        """The libretro column's keys no installed core declares — the own column a bare RetroArch has (#784 D50)."""
+        return tuple(
+            (pair, ())
+            for key in sorted(platform_table().keys.get(LIBRETRO_SOURCE, frozenset()))
+            if (pair := (LIBRETRO_SOURCE, key)) not in view.declared
+        )
+
+    def _own_system_unknown(self, system: SystemPair) -> Caveat | None:
+        """``system-unknown`` where no installed core declares *system*, read live in libretro's names; ``None``
+        otherwise.
+
+        A bare RetroArch's systems are the database names its cores declare
+        (#784 D50), so a name no installed core declares names no system here
+        (#784 D53) — a key of libretro's column as much as a name in no
+        column. Only :meth:`platform_ids`, asked about the name's standing,
+        reads a column key no core declares as absent.
+        """
+        if system in self._platform_view()[0].declared:
+            return None
+        held = system[1] in platform_table().keys.get(system[0], frozenset())
+        reason = (
+            f"{spelled(system)} is a name libretro's column holds, but no installed core declares it"
+            if held
+            else f"{spelled(system)} is neither a name its source's column holds nor one an installed emulator declares"
+        )
+        return system_unknown(
+            system,
+            f"{reason} — nothing here reads it back, so an empty answer says the system is unknown here, "
+            "not that it holds or needs nothing",
+        )
+
+    def _cited_held(self, target: SystemPair) -> bool:
+        """Whether an installed core is cited for *target*, read from the enumeration a derived answer uses."""
+        return _cited_core_installed(self._derived_context()[0], target)
+
+    def _catalogue_statements(self) -> tuple[Caveat, ...]:
+        """That there is no frontend catalogue, which a bare RetroArch's catalogue-informed answers state, and so
+        their unknown forms (#784 D53)."""
+        return (self._catalogue_absence(),)
 
     def _catalogue_absence(self) -> Caveat:
         # A settled fact about the arrangement, not a gap in atlas: RetroArch
@@ -25533,7 +30265,7 @@ class _RetroArchInstall(_FirmwareQueries, _CatalogueQueries):
     @one_question
     def health(self) -> Health:
         """Bare installs: the cfg is the marker — health is its read status."""
-        return self._health_from(self._machine.read_text(self._cfg_path()).status)
+        return self._health_from(_read_text_once(self._machine, self._cfg_path()).status)
 
     def _sandbox(self) -> _Sandbox:
         """This install's cfg spellings — a native install's are the host's own.
@@ -25558,12 +30290,14 @@ class _RetroArchInstall(_FirmwareQueries, _CatalogueQueries):
         """
         return self._sandbox(), ()
 
+    def _portability_core_version(self, core_so: str) -> str | None:
+        return _core_library_version(self._machine, self._query(content_path=None, core_so=core_so), core_so)
+
     def _query(
         self,
         *,
         content_path: str | None,
         core_so: str | None,
-        system: str | None = None,
         extra_caveats: tuple[Caveat, ...] = (),
         cwd: str | None = None,
         appendconfig: tuple[str, ...] = (),
@@ -25580,7 +30314,7 @@ class _RetroArchInstall(_FirmwareQueries, _CatalogueQueries):
         they are read as the host's, and a native install has no sandbox at
         all (issue #637).
         """
-        cfg = self._machine.read_text(self._cfg_path())
+        cfg = _read_text_once(self._machine, self._cfg_path())
         health = self._health_from(cfg.status)
         revocation = None
         if self._app_id is not None:
@@ -25598,7 +30332,6 @@ class _RetroArchInstall(_FirmwareQueries, _CatalogueQueries):
             defaults=UPSTREAM_DEFAULTS,
             content_path=content_path,
             core_so=core_so,
-            system=system,
             core_path_resolver=lambda so: _core_path_from(sandbox, cfg.text, so),
             arrangement="bare",
             arrangement_version=None,
@@ -25615,32 +30348,44 @@ class _RetroArchInstall(_FirmwareQueries, _CatalogueQueries):
         *,
         content_path: str | None = None,
         core_so: str | None = None,
-        system: str | None = None,
+        system: SystemArgument | None = None,
         cwd: str | None = None,
         appendconfig: Sequence[str] = (),
     ) -> SavefilePlacement | Unresolved:
         """Where this RetroArch install keeps the save for *content_path* under *core_so*.
 
-        *system* is the content's system in ES-DE's vocabulary
-        (:func:`atlas.known_systems`). It is what keys a core's recorded file
-        set: one core is not one behaviour, so without it the names stay
-        unstated unless every system the record covers agrees. Naming it is the
-        only way to get file names on an arrangement with no frontend
-        catalogue, and it is never guessed from the core — a core's own
-        metadata says which systems it *can* run, never which one this content
-        is. ``cwd`` is the working folder the launch will use, an absolute host
-        path: it fills the ``cwd`` hole of a core that saves relative to it and
-        completes a relative ``savefile_directory``, is ignored where the answer
-        does not depend on it, and a value that is not absolute raises
-        ``ValueError``. ``appendconfig`` names the files the launch appends
-        with ``--appendconfig``, as RetroDECK's question takes them.
+        *system* is the content's system, a name in this installation's own
+        catalogue source or (source, key) pairs, resolved as every system
+        question resolves it (#784 D44), and what resolving it says leads the
+        placement's caveats, a version the table does not hold included, since
+        the placement carries no resolution block (#784 D56); a refusal keeps
+        only its own reason. Pairs that name several systems answer the
+        placement every one of them keys alike, the resolution's statements,
+        ``system-unanimous`` among them, leading its caveats, and otherwise the
+        placement keyed by none, beside ``system-ambiguous`` (#784 D62); where
+        every candidate refuses alike, that refusal, which carries no
+        resolution statement (#784 D71). It is what
+        keys a core's recorded file set: one core is not one behaviour, so
+        without it the names stay unstated unless every system the record
+        covers agrees, and asked but keying no record they stay unstated and
+        ``save-record-unrecorded`` says so (#784 D55). Naming it is the only
+        way to get file names on an arrangement with no frontend catalogue,
+        and it is never guessed from the core — a core's own metadata says
+        which systems it *can* run, never which one this content is. ``cwd`` is the working folder the launch
+        will use, an absolute host path: it fills the ``cwd`` hole of a core
+        that saves relative to it and completes a relative
+        ``savefile_directory``, is ignored where the answer does not depend on
+        it, and a value that is not absolute raises ``ValueError``.
+        ``appendconfig`` names the files the launch appends with
+        ``--appendconfig``, as RetroDECK's question takes them.
         """
         checked_cwd(cwd)
         files = checked_appendconfig(appendconfig)
-        return _retroarch_savefile_location(
-            self._machine,
-            self._query(
-                content_path=content_path, core_so=core_so, system=system, cwd=cwd, appendconfig=files
+        query = self._query(content_path=content_path, core_so=core_so, cwd=cwd, appendconfig=files)
+        return self._save_placement(
+            system,
+            lambda keys, asked: _retroarch_savefile_location(
+                self._machine, _keyed(query, keys, system_asked=system is not None, asked=asked)
             ),
         )
 
@@ -25733,23 +30478,11 @@ class _RetroArchInstall(_FirmwareQueries, _CatalogueQueries):
         )
 
     def _read_firmware_context(self) -> FirmwareContext:
-        # One read of the cfg answers both: its text is the context, its status
-        # is the health of an installation whose cfg *is* the marker. The
-        # sandbox composes through _cfg_sandbox — on the Flatpak install this
-        # context's one read of the app's override files.
-        cfg = self._machine.read_text(self._cfg_path())
-        sandbox, environment_sources = self._cfg_sandbox()
-        return _retroarch_firmware_context(
-            sandbox=sandbox,
-            global_text=cfg.text,
-            cfg_label=RETROARCH_CFG,
-            retroarch_config_dir=self.root(),
-            findings=self._health_from(cfg.status).issues,
-            # A bare install states no version of anything but RetroArch, and
-            # this arrangement carries no verified pin to compare one against.
-            arrangement_version=None,
-            extra_sources=environment_sources,
-        )
+        # The derived catalogue's reading, with the health leading its caveats:
+        # an installation whose cfg *is* the marker states its cfg's status
+        # before anything the read could not resolve.
+        context, health = self._derived_context()
+        return cast(FirmwareContext, _dc_replace(context, caveats=(*health.issues, *context.caveats)))
 
     # ── The derived catalogue (issue #133) ─────────────────────────────
     # A bare RetroArch ships no frontend catalogue, and the machine still
@@ -25766,14 +30499,25 @@ class _RetroArchInstall(_FirmwareQueries, _CatalogueQueries):
         purpose: it is consumed for its cores, and the answer states its own
         health rather than fishing it back out of a mixed caveat list.
         """
-        cfg = self._machine.read_text(self._cfg_path())
+        return once(("bare-retroarch-context", id(self)), self._read_derived_context)
+
+    def _read_derived_context(self) -> tuple[FirmwareContext, Health]:
+        # One read of the cfg answers both: its text is the context, its status
+        # is the health of an installation whose cfg *is* the marker. The
+        # sandbox composes through _cfg_sandbox — on the Flatpak install this
+        # context's one read of the app's override files. The read is the
+        # question's one read of the cfg, which health() shares.
+        cfg = _read_text_once(self._machine, self._cfg_path())
         sandbox, environment_sources = self._cfg_sandbox()
         context = _retroarch_firmware_context(
             sandbox=sandbox,
             global_text=cfg.text,
             cfg_label=RETROARCH_CFG,
+            naming=self._naming(),
             retroarch_config_dir=self.root(),
             findings=(),
+            # A bare install states no version of anything but RetroArch, and
+            # this arrangement carries no verified pin to compare one against.
             arrangement_version=None,
             extra_sources=environment_sources,
         )
@@ -25786,15 +30530,7 @@ class _RetroArchInstall(_FirmwareQueries, _CatalogueQueries):
                 SystemsAnswer(caveats=(*health.issues, self._catalogue_absence())),
                 None,
             )
-        systems = sorted(
-            {core.system for core in context.cores if core.system != "_unknown"}
-            | {
-                declaration.system
-                for core in context.cores
-                for declaration in core.firmware
-                if declaration.system != "_unknown"
-            }
-        )
+        systems = sorted(_core_listed_systems(context.cores))
         return (
             SystemsAnswer(
                 tuple(systems),
@@ -25804,7 +30540,7 @@ class _RetroArchInstall(_FirmwareQueries, _CatalogueQueries):
                     Caveat(
                         CAVEAT_EMULATOR_LIST_DERIVED,
                         "this installation ships no emulator catalogue, so the systems listed "
-                        "are those the installed cores' own declarations file under — what a "
+                        "are those the installed cores' own declarations name — what a "
                         "catalogue would have declared is unknown",
                         {},
                     ),
@@ -25815,14 +30551,15 @@ class _RetroArchInstall(_FirmwareQueries, _CatalogueQueries):
         )
 
     def _platform_view(self) -> tuple[_PlatformView, str | None]:
-        """A bare RetroArch's platform reading — every tag vocabulary-backed.
+        """A bare RetroArch's platform reading — every system vocabulary-backed.
 
         No frontend catalogue exists here, so no system carries a live
         ``<platform>`` tag and nothing can be a commented block: the declared
-        list is the derived one (:meth:`_systems_answer`, issue #133), its
-        tags the snapshot column's, all of it named vocabulary-backed. The
-        caveats mirror the systems answer's exactly — the derived mark and
-        the enumeration statements ride here the same way.
+        list is the derived one (:meth:`_systems_answer`, issue #133), named
+        by libretro database names and cited pairs, which carry no tags of
+        their own — their translation states the table's keys instead. The
+        caveats mirror the systems answer's exactly — the derived mark and the
+        enumeration statements ride here the same way.
         """
         context, health = self._derived_context()
         if not context.cores_read:
@@ -25830,14 +30567,9 @@ class _RetroArchInstall(_FirmwareQueries, _CatalogueQueries):
                 {}, frozenset(), {}, (), (*health.issues, self._catalogue_absence())
             )
             return view, None
-        systems = {core.system for core in context.cores if core.system != "_unknown"} | {
-            declaration.system
-            for core in context.cores
-            for declaration in core.firmware
-            if declaration.system != "_unknown"
-        }
+        systems = _core_listed_systems(context.cores)
         view = _PlatformView(
-            {system: vocabulary_platform_tags(system) or () for system in systems},
+            {system: _snapshot_tags(system) for system in systems},
             frozenset(systems),
             {},
             context.sources,
@@ -25846,7 +30578,7 @@ class _RetroArchInstall(_FirmwareQueries, _CatalogueQueries):
                 Caveat(
                     CAVEAT_EMULATOR_LIST_DERIVED,
                     "this installation ships no emulator catalogue, so the systems listed "
-                    "are those the installed cores' own declarations file under — what a "
+                    "are those the installed cores' own declarations name — what a "
                     "catalogue would have declared is unknown",
                     {},
                 ),
@@ -25856,7 +30588,7 @@ class _RetroArchInstall(_FirmwareQueries, _CatalogueQueries):
         return view, None
 
     def _catalogue_answer(
-        self, system: str, *, content_path: str | None = None
+        self, system: SystemPair, *, content_path: str | None = None
     ) -> tuple[CatalogueAnswer, str | None]:
         context, health = self._derived_context()
         if not context.cores_read:
@@ -25875,18 +30607,27 @@ class _RetroArchInstall(_FirmwareQueries, _CatalogueQueries):
         )
 
     def _launchable_answer(
-        self, system: str, content_path: str
+        self, system: SystemPair, content_path: str, label: str | None
     ) -> tuple[LaunchabilityAnswer, str | None]:
-        # The derived entries do not change this refusal: the accept-list is
-        # catalogue knowledge, and no core's self-declaration states which
-        # files a frontend would scan — the verdict stays a statement about
-        # the look.
-        cfg_status = self._machine.read_text(self._cfg_path()).status
+        # The derived entries do not change this refusal: with no frontend
+        # there is no entry that decides which core runs, and choosing one
+        # needs a rule of its own (#776 D8, issue #783) — the verdict stays a
+        # statement about the look. A label is the one reason to enumerate them: the launch
+        # command looks a label up among the derived entries, so one none of
+        # them carries is refused here as there.
+        if label is None:
+            health = self._health_from(_read_text_once(self._machine, self._cfg_path()).status)
+            refusal: tuple[Caveat, ...] = ()
+        else:
+            context, health = self._derived_context()
+            entries = _derived_catalogue_entries(self, context, system)[0] if context.cores_read else ()
+            chosen = _chosen_entry(entries, label, system)
+            refusal = (chosen,) if isinstance(chosen, Caveat) else ()
         return (
             LaunchabilityAnswer(
                 verdict=VERDICT_UNKNOWN,
                 extension=esde_extension(content_path),
-                caveats=(*self._health_from(cfg_status).issues, self._catalogue_absence()),
+                caveats=(*health.issues, self._catalogue_absence(), *refusal),
             ),
             None,
         )
@@ -25900,6 +30641,7 @@ class _RetroArchInstall(_FirmwareQueries, _CatalogueQueries):
         content_path: str | None = None,
         cwd: str | None = None,
         appendconfig: tuple[str, ...] = (),
+        asked: tuple[AskedPair, ...] | None = None,
     ) -> SavefilePlacement | Unresolved:
         """The entry route behind a derived entry — the core question, asked by the entry.
 
@@ -25915,16 +30657,16 @@ class _RetroArchInstall(_FirmwareQueries, _CatalogueQueries):
             return _foreign_core_unresolved(spec, foreign, _READS_SAVE_FILES)
         if spec.kind != KIND_LIBRETRO:
             return _standalone_savefile_unresolved(spec)
+        query = self._query(
+            content_path=content_path,
+            core_so=spec.core_so,
+            extra_caveats=entry_caveats,
+            cwd=cwd,
+            appendconfig=appendconfig,
+        )
+        keys = self._record_keys(_spec_system(spec), asked or ())
         return _retroarch_savefile_location(
-            self._machine,
-            self._query(
-                content_path=content_path,
-                core_so=spec.core_so,
-                system=spec.system,
-                extra_caveats=entry_caveats,
-                cwd=cwd,
-                appendconfig=appendconfig,
-            ),
+            self._machine, _keyed(query, keys, system_asked=True, asked=_entry_asked(spec, asked))
         )
 
     @one_question
@@ -26073,7 +30815,7 @@ class Installation(Protocol):
         *,
         content_path: str | None = None,
         core_so: str | None = None,
-        system: str | None = None,
+        system: SystemArgument | None = None,
         cwd: str | None = None,
         appendconfig: Sequence[str] = (),
     ) -> SavefilePlacement | Unresolved: ...
@@ -26107,17 +30849,32 @@ class Installation(Protocol):
 
     def systems_for_platform(self, vocabulary: str, value: str) -> PlatformSystemsAnswer: ...
 
-    def platform_ids(self, system: str) -> SystemPlatformsAnswer: ...
+    def systems_for_platforms(self, pairs: Sequence[Sequence[str | None]]) -> PlatformSystemsAnswer: ...
 
-    def emulators_for(self, system: str, *, content_path: str | None = None) -> CatalogueAnswer: ...
+    def platform_ids(self, system: SystemArgument) -> SystemPlatformsAnswer: ...
 
-    def launchable(self, system: str, content_path: str) -> LaunchabilityAnswer: ...
+    def emulators_for(self, system: SystemArgument, *, content_path: str | None = None) -> CatalogueAnswer: ...
+
+    def launchable(
+        self, system: SystemArgument, content_path: str, *, label: str | None = None
+    ) -> LaunchabilityAnswer: ...
 
     def launch_command(
-        self, system: str, content_path: str, *, label: str | None = None
+        self, system: SystemArgument, content_path: str, *, label: str | None = None
     ) -> LaunchCommandAnswer: ...
 
-    def rom_location(self, system: str) -> RomPlacement: ...
+    def save_portability(
+        self,
+        system: SystemArgument,
+        *,
+        source: str,
+        target: str,
+        content_path: str | None = None,
+        cwd: str | None = None,
+        appendconfig: Sequence[str] = (),
+    ) -> SavePortabilityAnswer: ...
+
+    def rom_location(self, system: SystemArgument) -> RomPlacement: ...
 
     def rom_locations(self) -> RomLocationsAnswer: ...
 
@@ -26132,7 +30889,7 @@ class Installation(Protocol):
 
     def firmware_for_system(
         self,
-        system: str,
+        system: SystemArgument,
         *,
         verify: bool = False,
         cwd: str | None = None,

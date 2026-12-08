@@ -19,7 +19,8 @@ A cluster of domain objects treated as a single unit for data consistency. Per C
 - Has exactly one **identity**. Other aggregates reference it by ID only, never by holding a Python reference to its
   internals.
 - Mutation is **only via methods on the root**, named after the domain event that occurred (`adopt_baseline(...)`,
-  `confirm_slot(...)`, `mark_installed(...)`). Direct field assignment from services is forbidden.
+  `confirm_slot(...)`, `mark_installed(...)`). Direct field assignment from outside the aggregate's own methods is
+  forbidden.
 - Has exactly **one Repository** Protocol. The Repository's job is "give me this aggregate by ID, save this aggregate" —
   it may touch multiple tables under the hood.
 
@@ -27,8 +28,8 @@ What an aggregate is _not_: a DTO sent to the frontend, a query projection, or "
 file." Aggregate boundaries are **invariant boundaries**, not storage boundaries.
 
 Chapters 8+ of the CP book (domain events + message bus) are explicitly out of scope. Triggers for revisiting that scope
-are documented in `CLAUDE.md`. The concrete aggregate set, its tables, and the enforcement layers live in
-`docs/architecture/database-design.md` — this entry defines the term, not the inventory.
+are documented in `.claude/rules/adapters-domain.md`. The concrete aggregate set, its tables, and the enforcement layers
+live in `docs/architecture/database-design.md` — this entry defines the term, not the inventory.
 
 ### Value Object
 
@@ -135,8 +136,7 @@ installed, and the bin root is shared with every other program the user installe
 name of ours. The bin root has no XDG variable either: the basedir spec names the path, so its ladder is
 `TENDER_BIN_DIR` and then the built-in default. Every reader takes the seven off the one `AppDirectories` the entry
 point resolved, which reaches `bootstrap()` as an argument and the services as `WiringConfig.directories`; apart from
-Tender's folder, nothing composes a directory of its own from a home or a folder name. `resolve_directories` has exactly
-one caller (`main.py`), and `config_root` / `data_root` have none left.
+Tender's folder, nothing composes a directory of its own from a home or a folder name.
 
 One folder named after the program is written outside the seven: [Tender's folder](#tenders-folder), `~/Tender` unless
 the user chose another place. It is not a root resolved from the environment, and it sits where it does because it is
@@ -176,43 +176,63 @@ The question `frontend/src/boot/steamModules.ts` asks before anything mounts: di
 interface find something? Almost everything the panel renders is a search predicate over Steam's minified bundle, and
 one Steam has moved past returns `undefined` with nothing thrown.
 
-Each name checked states what its **absence costs**: the `panel`, which is every name's status quo, only its
-`appearance`, or — where the name is read by a `diagnostic` and nothing else — a debug line naming a class instead of
-the class. On a miss that costs the panel, the panel does not mount at all — the factory returns a **fallback page**
-instead and registers nothing. The page distinguishes SOME searches missing from ALL of them (the React bootstrap never
-ran, or Steam's registry was read before it was complete, neither of them `@decky/ui`'s doing), which is the first fact
-that leads to a repair.
+There are two checks. The first asks after the searches into Steam's module registry, in the panel's factory, before
+anything mounts. The second asks after the **Steam internals**, once Steam reports its services initialised, and never
+keeps the panel from mounting. Both word a miss in one shape (`boot/startupMiss.ts`).
 
-A **miss the panel survives** costs neither the panel nor anything the panel acts on: it mounts as usual and the log is
-the only place the miss is reported. That line answers the same question the page does — whose copy of `@decky/ui` ran
-the search — rather than naming a repair of its own, because the two costs below the panel do not all belong to the same
-program: `ControllerGlyph` is a search Tender runs itself, and `playSectionClasses` is a `@decky/ui` export whose search
-is Decky's in the coexistence bundle. _Avoid_ **cosmetic miss** for the pair: it is true of the glyph and false of
-`playSectionClasses`, whose absence nothing draws in the first place.
+Each name checked states what its **absence costs**: the `panel` — the status quo of every name the first check asks
+after, and never a Steam internal's —, a whole `feature` outside it, only its `appearance`, or — where the name is read
+by a `diagnostic` and nothing else — a debug line naming a class instead of the class. On a miss that costs the panel,
+the panel does not mount at all — the factory returns a **fallback page** instead and registers nothing. The page
+distinguishes SOME searches missing from ALL of them (the React bootstrap never ran, or Steam's registry was read before
+it was complete, neither of them `@decky/ui`'s doing), which is the first fact that leads to a repair.
 
-The second is the **searching copy**: which installed copy of `@decky/ui` ran the predicate that went stale, since the
-coexistence bundle runs Decky Loader's rather than ours. It is read ONCE per start and worded by both surfaces, which is
-what stops the page and the log line from answering it differently. It gives SOME four answers instead of one — Tender's
-own copy searched and missed (update Tender); Decky's copy searched and missed (update Decky Loader, whose own interface
-and other plugins are affected the same way); Decky's copy does not export a name Tender asks it for, which is two
-separately installed programs disagreeing about the package (bring both to current); or what missed spans both kinds,
-which still settles Decky's copy — it carries every name asked of it and its searches for them came back empty all the
-same — and leaves the rest to whichever kind of name that is. The **package disagreement** is asked before the mixed
-answer because a name Decky's copy does not export is a fact about the two installs, where a name it exports with an
-empty value is a search result whose cause is inferred.
+A **miss the panel survives** costs less than the panel: it mounts as usual, the backend log carries the missing names,
+and Main's notice ("Steam has changed") names what does not work. Every miss writes that warning, the fallback page's
+included. The log line answers the same question the page does — whose copy of `@decky/ui` ran the search — rather than
+naming a repair of its own, because the costs below the panel do not all belong to the same program: `ControllerGlyph`
+is a search Tender runs itself, and `playSectionClasses` is a `@decky/ui` export whose search is Decky's in the
+coexistence bundle. _Avoid_ **cosmetic miss** for the pair: it is true of the glyph and false of `playSectionClasses`,
+whose absence nothing draws in the first place.
 
-Asked before them all: four of the names checked are not `@decky/ui` lookups at all — the three `SP_*` React globals and
-`ControllerGlyph`, which Tender reaches with a predicate of its own — so a miss confined to those belongs to NO copy of
+The second fact that leads to a repair is the **searching copy**: which installed copy of `@decky/ui` ran the predicate
+that went stale, since the coexistence bundle runs Decky Loader's rather than ours. It is read ONCE per start and worded
+by both surfaces, which is what stops the page and the log line from answering it differently. It gives SOME four
+answers instead of one — Tender's own copy searched and missed (update Tender); Decky's copy searched and missed (update
+Decky Loader, whose own interface and other plugins are affected the same way); Decky's copy does not export a name
+Tender asks it for, which is two separately installed programs disagreeing about the package (bring both to current); or
+what missed spans both kinds, which still settles Decky's copy — it carries every name asked of it and its searches for
+them came back empty all the same — and leaves the rest to whichever kind of name that is. The **package disagreement**
+is asked before the mixed answer because a name Decky's copy does not export is a fact about the two installs, where a
+name it exports with an empty value is a search result whose cause is inferred.
+
+Asked before them all: some of the names checked are not `@decky/ui` lookups at all — every entry marked
+`deckyUiExport: false`: the three `SP_*` React globals, `NotificationStore`, a global Steam installs, and the searches
+Tender runs with predicates of its own, `ControllerGlyph` among them — so a miss confined to those belongs to NO copy of
 the package and names none. The **fallback page** then names no repair either, because a global can be among them and
 who installed it on a machine running both programs is not this page's to decide. The log line is not in that position:
-a global's absence costs the panel, so it never reaches one, and the names that do reach it in this answer are searches
-Tender runs itself — so there the repair is named, a newer Tender. (That is this answer's scope, not a universal:
-`playSectionClasses` reaches the log line too, and its search is the package's.)
+the globals whose absence costs the panel (the three `SP_*`) never reach it, and the names that do reach it in this
+answer are searches Tender runs itself or `NotificationStore`, which Tender reads itself — so there the repair is named,
+a newer Tender. (That is this answer's scope, not a universal: `playSectionClasses` reaches the log line too, and its
+search is the package's.)
 
 _Avoid_: **health check** — it asks one question at one moment and is not a recurring probe. Avoid **degraded mode**:
 the panel is whole or it is absent, and a half-mounted panel acting on what it cannot see is the thing the check exists
-to refuse. A miss the panel survives is not degraded mode: what is absent is a decoration the one place that draws it
-renders without, or a name only a debug line reads — never something a page acts on.
+to refuse. A miss the panel survives is not degraded mode: every page renders with every component it acts through, and
+what is lost — a function outside the panel, a decoration the one place that draws it renders without, a name only a
+debug line reads — is named on Main and in the log rather than left for a page to find.
+
+### Steam internal
+
+A name of Steam's client Tender depends on: a global or what it reaches through one (a `SteamClient` call, a store and
+its members, an overview object's field), a route of Steam's router or `steam://` URL, the `SharedJSContext` target
+title, the `steamloopback.host` origin. Valve promises none of them. Each is named in one list with two halves — the
+panel's in `frontend/src/boot/steamInternals.ts`, the backend's in `backend/domain/steam_internals.py` — and each of the
+panel's carries what its absence costs, on the **start-up check**'s scale but never the `panel`, since a second check
+asks after them once Steam has started and the panel mounts whatever it finds missing.
+
+Not a Steam internal in this sense: what a search into Steam's module registry finds, whether `@decky/ui` runs it or
+Tender does (the **start-up check**'s term), Steam's React tree and DOM, and Decky Loader's globals.
 
 ### Injection
 
@@ -296,9 +316,8 @@ Two objects the backend is made of, built in this order:
 - **Application** — the backend as `bootstrap/` builds it (`build_application()`): every wired service, plus what the
   process does with them as a whole — the start-up repairs and the shutdown. It runs none of them by itself; the entry
   point calls each at its moment.
-- **Endpoints** — the class in `main.py` that holds every Tender endpoint, over the Application and the host's status
-  record: each endpoint calls a use case on a service, except `get_host_status`, which answers from that record.
-  Endpoints answers a refusal the use case raises in the wire's failure shape.
+- **Endpoints** — the class in `main.py` that holds every Tender endpoint, over the Application: each endpoint calls a
+  use case on a service. Endpoints answers a refusal the use case raises in the wire's failure shape.
 
 _Avoid_: **plugin** for either — Tender is not a plugin ([What Tender is](#what-tender-is)).
 
@@ -348,18 +367,20 @@ key.
 
 Residents (per [ADR-0003](docs/adr/0003-json-sqlite-persistence-boundary.md)): the RetroDECK home path marker
 (`retrodeck_home_path` + its pending-migration `_previous`), `device_id` (server-issued identity), `platform_names`
-(platform_slug → name cache), `platform_ids` (each RomM platform's ids the resolver is asked with, beside its display
-name — see [Platform system](#platform-system)), `save_directories_recorded`, the marker that the one-time pass
-recording the installed ROMs' [answered save directories](#answered-save-directory) has finished over a detected
-emulator installation with no ROM failing, `update_check_last_seen`, what the release checks last established (see
-_Available release_ below), `update_available_toasted_version`, the release the user has been told about,
-`update_available_seen_version`, the release the user has seen in Settings › Updates, `last_run_version`, the version
-the previous start ran as (see _Rolled-back update_ below), and `update_failure_toasted_at` and
-`update_stopped_toasted_at`, the failed update and the stopped attempt whose toasts were raised (see _Failed-update
-toast_ below). The schema version is **not** a `kv_config` key — it lives in `PRAGMA user_version`.
+(`fs_slug` → name cache), `platform_ids` (each listed platform's record, keyed by its folder in RomM (`fs_slug`) — see
+[core-emulator-selection.md](docs/architecture/core-emulator-selection.md#a-platforms-system)),
+`save_directories_recorded`, the marker that the one-time pass recording the installed ROMs'
+[answered save directories](#answered-save-directory) has finished over a detected emulator installation with no ROM
+failing, `update_check_last_seen`, what the release checks last established (see _Available release_ below),
+`update_available_toasted_version`, the release the user has been told about, `update_available_seen_version`, the
+release the user has seen in Settings › Updates, `last_run_version`, the version the previous start ran as (see
+_Rolled-back update_ below), and `update_failure_toasted_at` and `update_stopped_toasted_at`, the failed update and the
+stopped attempt whose toasts were raised (see _Failed-update toast_ below). The schema version is **not** a `kv_config`
+key — it lives in `PRAGMA user_version`.
 
 A platform's name in `platform_names` is the `name` RomM's platform listing gives it, never its `custom_name` nor RomM's
-`display_name`.
+`display_name`, with the `fs_slug` beside it where
+[Steam Non-Steam Shortcuts](docs/architecture/steam-non-steam-shortcuts.md#collection-management) says.
 
 **Not** a dumping ground: anything with its own lifecycle, invariants, or repeat-row potential gets its own aggregate.
 `kv_config` is for the truly small, the truly singleton, and the truly miscellaneous.
@@ -412,15 +433,22 @@ solo groups). Key derivation: `domain/sibling_group.py`, persisted as `roms.sibl
   picker refuses a switch to one it knows is gone. Distinct from **bound**, which is the active version alone. A count
   of reachable ROMs is what a surface states about how much of a platform or of a collection arrived in Steam; a count
   of bindings is what it states about shortcuts (a platform states both, and they need not agree); a group with no
-  binding raises neither (`reachable_count` vs. `count`, `services/library/reporter.py`). The platform count
+  binding raises neither (`reachable_count` vs. `count`, `services/library/views.py`). The platform count
   (`reachable_count`) is the reachable versions less those the fetch the platform's completion stamp records did not
-  return and those carrying a gone-from-RomM mark, which it leaves out because RomM no longer serves them (the exact
-  rule: [qam-panel.md § Library](docs/architecture/qam-panel.md#library)); the collection count (`in_steam_count`) is
-  the reachable versions as the sync's collection filing resolves them, with no such exclusion. Both start from one
+  return and those carrying a gone-from-RomM mark (the exact rule, and why:
+  [qam-panel.md § Library](docs/architecture/qam-panel.md#library)); the collection count (`in_steam_count`) is the
+  reachable versions as the sync's collection filing resolves them, with no such exclusion. Both start from one
   computation, `domain/sibling_resolution.py`'s `reachable_rom_ids`.
 - **Stranded version** — an installed version whose local saves the stranding verdict answers `unsynced`, or `unchecked`
   where the check could not tell, so leaving it strands them: the active version a switch would leave, or an inactive
   one already left. Unrelated to a **stranded panel**.
+- **Convergence** — a sync taking a group that holds more than one bound shortcut down to one: the shortcut bound to the
+  version `domain/sync_diff.py::converge_bound_groups` keeps stays, every other one is removed and its row **unbound**
+  once the panel reports the shortcut gone, and every version's per-ROM state stays. A platform unit the sync fetched in
+  full converges its groups, and the run's collection deliveries converge the groups they bring in, over the versions
+  RomM lists as siblings of a delivered one; the preview counts the same removals, and a group one of whose shortcuts is
+  running waits for a later sync. Not a **stale** removal: the version it takes the shortcut off is still a version of a
+  game the sync syncs.
 
 **Region** and **Languages** are **attributes of a single version**, parsed from its filename tags: `(Spain)` → where
 that release shipped; `(En,Fr,De,Es)` → the languages contained in that one dump. A multi-language version is still one
@@ -432,18 +460,17 @@ list and never the switch mechanism.
 The two path fields on `RomInstall` (`domain/rom_install.py`) answer different questions and must not be conflated:
 
 - **`file_path`** — the **launch file**: the single file that is the ROM's launch identity. Present for every ROM;
-  save-path resolution, ES-DE core resolution, and the displayed filename all derive from it. It is the **default**
-  launch target baked into the Steam shortcut's `launch_options` (`flatpak run … '<file_path>'`, run by the
-  `tender-rom-launcher` exec wrapper per [ADR-0009](docs/adr/0009-launcher-pure-exec-wrapper-baked-launch-options.md),
-  which superseded the dynamic SQLite read of [ADR-0005](docs/adr/0005-launcher-resolves-path-from-sqlite.md)) — but the
-  baked launch **target** may be **overridden at bake time** without rewriting `file_path`: a multi-disc pin bakes the
-  selected disc's path
-  ([ADR-0014](docs/adr/0014-per-game-disc-selection-in-db-applied-as-bake-time-launch-path-override.md)), and a
-  folder-boot system (PS3/RPCS3) bakes the game **directory** rather than the nested launch file
+  save-path resolution, ES-DE core resolution, and the displayed filename all derive from it. It is the **default** path
+  a game's launch verdict is asked with — but the path asked with may differ without rewriting `file_path`: a multi-disc
+  pin asks with the selected disc's path
+  ([ADR-0014](docs/adr/0014-per-game-disc-selection-in-db-applied-as-bake-time-launch-path-override.md)). A game kept as
+  a folder (PS3/RPCS3) is asked about its launch file too; what its emulator gets is said under
+  [The start](docs/architecture/core-emulator-selection.md#the-start-one-command-handed-over-for-one-start)
   ([ADR-0019](docs/adr/0019-folder-as-launch-target.md)). `file_path` stays the launch **file** anchor in every case.
-- **`rom_dir`** — the **dedicated per-ROM directory**, present only for folder-backed ROMs: a multi-file ROM, or a
-  single `.zip` unpacked into a folder (**served shape**). **NULL for single-file ROMs** kept as they arrived, which
-  live as a bare file directly in the shared `<roms>/<system>/` directory and own no dedicated folder.
+- **`rom_dir`** — the **dedicated per-ROM directory**, set for every game that lands in a folder of its own: a game RomM
+  holds as a folder, whatever a download fetches of it, or a single `.zip` unpacked into a folder (**served shape**).
+  **NULL only for a game RomM holds as one file, kept as it arrived**, which lives as a bare file directly in the shared
+  `<roms>/<system>/` directory and owns no dedicated folder.
 
 Folder-backed vs bare file is **read from `rom_dir` presence** — never re-derived from the file's parent directory,
 never stored as a separate boolean ([ADR-0008](docs/adr/0008-rom-install-launch-file-and-rom-dir.md)). Migration moves
@@ -455,23 +482,31 @@ never stored as a separate boolean ([ADR-0008](docs/adr/0008-rom-install-launch-
 [#129](https://github.com/danielcopper/romm-tender/issues/129); it is an additive 1:N child of `rom_installs` (deferred
 until those land), and `file_path` + `rom_dir` are its forward-compatible projection.
 
-### Launchable install / no launch target
+### Launchability
 
-A downloaded ROM whose recorded **launch file** is something the system cannot act on — a PS3 `.pkg` installer (the game
-is still sealed inside the package), a bare disc track `.bin`. `detect_launch_file` ends in "largest file by size", so a
-download none of its format rules recognise still yields a `file_path`; `RomInstall.launchable` records whether that
-path is a real launch target, decided once at download-complete against the system's live ES-DE accept-list
-([#1652](https://github.com/danielcopper/romm-tender/issues/1652)).
+Whether an installed game's file starts with the entry Tender starts it through — the resolver's answer, asked with that
+entry's label when the game's page, its emulator menu or a press on Steam's own Play reads it, and stored nowhere
+([#2195](https://github.com/danielcopper/romm-tender/issues/2195) D2, D13, D26). It has four states, each with its own
+sentence: it **starts**; it **has to be installed first** in an emulator (a PS3 `.pkg`, a 3DS `.cia`), named by the
+system's entry for it where the system has one (D35); **this emulator does not start it**, with the resolver's reason
+where it states one (an encrypted PS3 image without its key file) and the other emulators of the system established to
+start it, where there are any; or whether it starts is **not established** — the resolver's reading of the file ended
+without a take or a refusal, or no verdict could be given — which keeps Play on, names what could not be established
+(RPCS3's own list of games not read, a disc image's key not checked, whether the entry reads its format at all) and
+never says the game can start (D40, D41). The resolver judges a file by what the emulator starts, not by what the
+frontend lists; a file the frontend would not list under its name gets a note saying so beside a start or a verdict not
+established. Which of them refuse a start is `frontend/src/utils/gameLaunch.ts`'s. The resolver compares the file's
+extension case-exactly, as ES-DE does, and Tender folds no case before it asks (D3).
 
-"No launch target" is a statement about the **launch command**, never about the download. The files stay on disk, the
-install row is written, and uninstall works normally — installing the package by hand in the emulator is the documented
-RetroDECK procedure and a refusal that discarded the download would leave the user worse off. What is withheld is the
-baked `launch_options`: an unlaunchable install resolves to the empty path in the `DiscLaunchResolver` seam, so every
-bake site emits the same empty launch command an **un-downloaded** ROM's shortcut carries.
+### Start command / start hand-over
 
-Unlaunchable is always a **proven** verdict, never the absence of one: an unreadable accept-list, an unknown system, and
-a pre-migration row all read as launchable. The foil is a **folder-boot** install, whose `file_path` extension is
-irrelevant because the baked target is the game directory.
+The **start command** is how a game starts with the entry in effect: the resolver's launch command for the game's own
+path, as Tender runs it ([#2221](https://github.com/danielcopper/romm-tender/issues/2221) D1, D2). It is asked at every
+start and stored nowhere (D7). An entry the resolver gives no **complete** command for is **not startable through Tender
+yet**, with the resolver's reason. The **start hand-over** is that command, given to `tender-rom-launcher` for one start
+only: a file in Tender's runtime directory the launcher claims, removes and runs; no hand-over, no start (D11, D15).
+_Avoid_: "bake" and "safely-bakeable" — they named writing a command into a shortcut and Tender's own rule for which
+commands could be written; Tender does neither (D7, D20).
 
 ### Missing download / forget a download
 
@@ -503,11 +538,12 @@ but the rule does not: the recorded state derives from what was found, not from 
 
 ### Adopted install
 
-A `rom_installs` row for content Tender did not download. Indistinguishable from a downloaded one in every respect,
-**including deletion authority**: uninstall and removed-game cleanup delete an adopted ROM's files exactly as they would
-a downloaded ROM's. The protection therefore sits at the moment of adoption — proving the content is the ROM the row
-will claim — never in a downstream exemption, because a second class of install row would need a second branch in every
-consumer (uninstall, cleanup, home migration, version switch).
+A `rom_installs` row for content Tender did not download. The row records its origin, **recognised**, as every install
+made before Tender recorded one does; a download records **downloaded**. In every other respect an adopted install is
+treated as a downloaded one, **including deletion authority** — uninstall and removed-game cleanup delete an adopted
+ROM's files exactly as they would a downloaded ROM's. The rule under **Origin: downloaded / recognised** that a
+recognised file outside the library changes only on the user's request is built in #2224. Until then the protection sits
+at the moment of adoption — proving the content is the ROM the row will claim — never in a downstream exemption.
 
 ### Adoption candidate
 
@@ -532,26 +568,27 @@ single-file-vs-folder question the server answers, and the two are different jud
 
 ### Served shape
 
-What a download of a ROM becomes on disk: a **file**, a **folder**, or both. A ROM RomM stores as several files is a
-folder (it arrives as a zip and is unpacked), and one stored as a single file is a file — except a single `.zip` that
-may hold a disc image at its top level (or, for a zip that holds nothing but one folder, at that folder's top level;
-macOS Finder's `__MACOSX/` folder is ignored), which is both: the file it arrives as and the folder it is unpacked into
-once the zip's own directory has been read. It is a file only when RomM lists its members (`archive_members`) and none
-at that top level is a disc image. Decided by `served_shapes` (`domain/served_shape.py`); which sites ask it is
+What a download of a ROM becomes on disk: a **file**, a **folder**, or both. It follows how RomM holds the game, not
+what a download fetches of it: a game RomM holds as a folder is a folder, one with a single file in it included, and a
+game RomM holds as one file is a file — except, for such a game only, a single `.zip` that may hold a disc image at its
+top level (or, for a zip that holds nothing but one folder, at that folder's top level; macOS Finder's `__MACOSX/`
+folder is ignored), which is both: the file it arrives as and the folder it is unpacked into once the zip's own
+directory has been read. It is a file only when RomM lists its members (`archive_members`) and none at that top level is
+a disc image. Decided by `served_shapes` (`domain/served_shape.py`); which sites ask it is
 [backend-architecture.md](docs/architecture/backend-architecture.md#downloadservice-notes)'s.
 
 ### Unusable namesake
 
 An entry whose **normalized name** equals the ROM's but which cannot become its install: the other **shape** — a
-directory where RomM serves a single file, or a loose file where it serves a folder — or any `link`. A single `.zip`
-that may be unpacked has both shapes (**served shape**), so for it only a `link` is unusable. It is deliberately **not**
-an adoption candidate: nothing about it can be taken over, so it is never offered, ranked or renamed. It is still
-reported, because the alternative is a download that silently produces a second copy of the game beside it. The dialog's
-two exits are download-anyway (the server's copy lands beside it, under the server's name) and cancel; neither touches
-the entry. The two reasons are not one reason: a wrong shape is wrong only against what the server sends, so that
-refusal names the served shape, while a `link` is unusable on its own terms and naming a shape beside it would suggest
-the other shape would have taken it. _Avoid_: mismatched candidate, unusable candidate — the whole point is that it is
-not one.
+directory where RomM holds the game as one file, or a loose file where it holds the game as a folder (one with a single
+file in it included) — or any `link`. A game RomM holds as one `.zip` that may be unpacked has both shapes (**served
+shape**), so for it only a `link` is unusable. It is deliberately **not** an adoption candidate: nothing about it can be
+taken over, so it is never offered, ranked or renamed. It is still reported, because the alternative is a download that
+silently produces a second copy of the game beside it. The dialog's two exits are download-anyway (the server's copy
+lands beside it, under the server's name) and cancel; neither touches the entry. The two reasons are not one reason: a
+wrong shape is wrong only against what the server sends, so that refusal names the served shape, while a `link` is
+unusable on its own terms and naming a shape beside it would suggest the other shape would have taken it. _Avoid_:
+mismatched candidate, unusable candidate — the whole point is that it is not one.
 
 ### Library
 
@@ -569,8 +606,8 @@ Tender records; only such a link is ever removed by Tender. One switch per front
 ### Origin: downloaded / recognised
 
 Where a game's file came from. **Downloaded**: Tender fetched it into its library, and Tender may move or delete it.
-**Recognised**: the user placed it in an emulator source; Tender starts it where it lies and never deletes, moves or
-renames it, nor its saves.
+**Recognised**: the user placed it in an emulator source; Tender starts it where it lies and changes it only on the
+user's request, and never deletes its saves.
 
 ### Normalized name
 
@@ -583,22 +620,65 @@ and no edit distance or token scoring is involved.
 
 ### platform_slug (denormalized)
 
-The RomM platform identifier (e.g. `gba`, `psx`) carried as a plain string on the rows that need it (`roms`,
-`rom_installs`, `downloaded_bios`, `firmware_cache`). There is **no local `Platform` aggregate** — that was proposed in
-ADR-0001 and **dropped by [ADR-0003](docs/adr/0003-json-sqlite-persistence-boundary.md)** on YAGNI grounds. Platform
-display names resolve live from RomM; sync exclusion is the user-intent `enabled_platforms` config in `settings.json`,
-not per-platform local state. A `Platform` aggregate is reintroduced only when a concrete need lands (the
-standalone-emulator roadmap), not speculatively.
+RomM's slug for a platform's console (e.g. `gba`, `psx`), carried as a plain string on the rows that need it (`roms`,
+`rom_installs`, `firmware_store`, `firmware_cache`). Two RomM platforms can share one — RomM's built-in `gc` and
+`gamecube` are both `ngc` — so a slug does not name one platform; the **platform folder** does. There is **no local
+`Platform` aggregate** — that was proposed in ADR-0001 and **dropped by
+[ADR-0003](docs/adr/0003-json-sqlite-persistence-boundary.md)** on YAGNI grounds. Platform display names resolve live
+from RomM; sync exclusion is the user-intent `enabled_platforms` config in `settings.json`, not per-platform local
+state. A `Platform` aggregate is reintroduced only when a concrete need lands (the standalone-emulator roadmap), not
+speculatively.
+
+### Platform folder (fs_slug)
+
+The folder RomM keeps a platform's games and firmware in, its `fs_slug` (e.g. `gc`, `gamecube`). Unlike the
+**platform_slug** it names one platform, so what Tender keeps per platform rather than per console is keyed by it: the
+**firmware store**'s folders and records (`platform_folder`), the folder a game's platform is in
+(`roms.platform_fs_slug`), the per-platform sync stamp (`platform_sync_state.platform_folder`), the platforms a sync run
+lists, reads and processes, the `platform_names` cache, the rows of the Platforms tab, the per-platform emulator pick
+(`platform_cores`), the older BIOS download records (`downloaded_bios.platform_folder`) and the per-platform sync
+toggles (`enabled_platforms`) (#2452 D1, D6, D7, D8). It is never replaced by the slug where it is not known (#2223
+D45): a game with none recorded counts as on a platform the run did not read (#2452 D5). Such a game's per-platform pick
+is the exception: it is read, in turn, under its slug and from the one platform kept for that slug (#2452 D15). One
+older download record is an exception too: kept under a slug that is no listed platform's own folder, it stays there
+while nothing places it — several platforms share the slug, or its place records another file of that name — and each
+page of that slug offers it (#2452 D6). _Avoid_: calling a system's ROM folder on this machine the platform folder; that
+folder is the resolver's answer.
 
 ### Platform system
 
-The system a RomM platform's games belong to in one emulator source — `snes`, `psx` — as that source answers it for the
-ids RomM holds for the platform (IGDB, libretro, ScreenScraper, TheGamesDB). Never RomM's slug, which only sometimes
-equals a system's name, and never Tender's own table; a platform can be one system in RetroDECK and another in EmuDeck.
-Only a switched-on system is taken; where there is none, the platform has **no system** or only a **switched-off** one,
-and nothing of it is downloaded. An installed game keeps the system its install record holds. Rules:
+The system a RomM platform's games belong to in one emulator source — `snes`, `psx` — as that source answers the
+resolver's platform question asked with RomM's slug and the platform's folder in RomM as two (source, key) pairs — the
+folder a game lies in, or the one a page is about, never another folder of the same slug
+([#2217](https://github.com/danielcopper/romm-tender/issues/2217) D16). Never RomM's slug or folder taken as a system's
+name, and never Tender's own table; a platform can be one system in RetroDECK and another in EmuDeck, and every later
+question names it as the answer named it. Only one switched-on system is taken; where the pairs leave **several**,
+Tender picks none, asks every later question with the pairs, and links the games into no frontend folder; where those
+systems answer alike (**unanimous**) the platform's emulator list and BIOS answer are their shared ones, and no game is
+started through the shared answer yet ([#2225](https://github.com/danielcopper/romm-tender/issues/2225) D8,
+[#2751](https://github.com/danielcopper/romm-tender/issues/2751) D3, D4). Where there is none, the platform is one
+Tender **cannot match**, one whose slug and folder in RomM **contradict** each other, one the source has **no system**
+for, one whose system is **not set up** on this machine, or one with none switched on and a **switched-off** one
+([#2751](https://github.com/danielcopper/romm-tender/issues/2751) D2), and nothing of it is downloaded. An installed
+game keeps the system its install record holds. Rules:
 [core-emulator-selection.md](docs/architecture/core-emulator-selection.md#a-platforms-system). _Avoid_: platform map,
 mapped system — there is no map.
+
+### Core / program / foreign core (what an emulator entry launches)
+
+What a catalogue entry launches, as the resolver states it (its `kind`), in Tender's words — `EmulatorOption.kind` and
+the picker payload's `kind`. Tender reads none of it off the command text.
+
+- **Core** — RetroArch loads a core of this machine. `core_so` names it (bare, no `.so`), and `core_path` is the file
+  ES-DE's own core lookup finds, which the resolver's command names. A command that passes RetroArch more than its core
+  (FinalBurn Neo's `--subsystem neocd` on Neo Geo CD) is a core all the same.
+- **Program** — an emulator program of its own (PCSX2, RPCS3, Dolphin); no `core_so`.
+- **Foreign core** — a RetroArch launch naming a core file this machine cannot load (EmuDeck's `n3ds` overlay names
+  Windows `.dll` cores). Marked and nothing more (#2195 D17).
+
+_Avoid_: `libretro` and `standalone` as values of this — they are the resolver's words, read only where its answer is
+read, and standalone is also the panel bundle's name (**standalone bundle**). Not **entry kind**, which is a filesystem
+entry's `file` / `dir` / `link`.
 
 ### Emulator override vs default core vs launching emulator
 
@@ -612,29 +692,27 @@ Three distinct notions in core selection, kept separate because they have differ
   default." A core the user picks inside ES-DE's own UI is _not_ an emulator override in this sense — it is ES-DE's
   state, which Tender does not own.
 - **Launching emulator** — the one emulator a ROM actually launches with: the per-game **emulator override** when one
-  exists, else the **platform pick**, else the **default core** — and **whatever kind it is**, a RetroArch core or a
-  standalone emulator, which is why it is not named after either. One resolver answers it for both the launch and every
-  read consumer (BIOS requirement, save path, game-detail badge), so the launched emulator never diverges from what
-  those reads assume. On the wire the pair is still spelled `active_core` / `active_core_label`, and `active_core` there
-  is the **emulator identity** rather than a core file: `core_so` is absent for every standalone emulator, so a reader
-  reaching for it answers `None` for one and treats a standalone pick as an emulator nothing identified — the
-  degradation the identity work removed. A launch with no identity is answered as not established (#2190 D26). _Avoid_:
-  **active core** for this, and "required by active core" for the row axis, which is **required by the launching
-  emulator** — the field it expands is spelled `required_by_active` and carries no "core" at all, so the expansion added
-  the one word that is wrong over a standalone pick. The identifiers `active_core`, `active_core_label` and
-  `required_by_active` keep their spellings; the prose around them does not expand them into a core.
+  exists, else the **platform pick**, else the **default core** — and **whatever kind it is**, a core entry or a
+  program, which is why it is not named after either. One resolver answers it for both the launch and every read
+  consumer (BIOS requirement, save path, game-detail badge), so the launched emulator never diverges from what those
+  reads assume. On the wire the pair is still spelled `active_core` / `active_core_label`, and `active_core` there is
+  the **emulator identity** rather than a core file: `core_so` is absent for every program, so a reader reaching for it
+  answers `None` for one and treats a program pick as an emulator nothing identified — the degradation the identity work
+  removed. A launch with no identity is answered as not established (#2190 D26). _Avoid_: **active core** for this, and
+  "required by active core" for the row axis, which is **required by the launching emulator** — the field it expands is
+  spelled `required_by_active` and carries no "core" at all, so the expansion added the one word that is wrong over a
+  program pick. The identifiers `active_core`, `active_core_label` and `required_by_active` keep their spellings; the
+  prose around them does not expand them into a core.
 - **Platform pick** — the same resolution asked of a PLATFORM rather than a ROM, so with no per-game layer to apply: the
-  per-platform override when its label still names a bakeable emulator, else the default emulator. A platform's BIOS
-  answers go one rung further: where nothing is bakeable they are about the emulator RetroDECK declares first, installed
-  or not (#2190 D26). It is one pick with two projections — the name a surface displays, and the **emulator identity**
-  its BIOS answers key on — and resolving those separately is what let one pane name an emulator and judge by another.
-- **Emulator identity** — which emulator an answer is about, in the spelling its own launch command uses: a libretro
-  entry's core file basename (`dolphin_libretro.so`), a standalone entry's own command name (`DUCKSTATION`, `PCSX2`).
-  The resolver states it on both the emulator catalogue and the firmware answer, which is what lets a pick be matched
-  against the firmware answer it should be judged by. It is not the **label** — ES-DE lists one `pcsx2_libretro.so` as
-  both `LRPS2` and `PCSX2`, so a label names a launch row and two rows can be one emulator — and it is not `core_so`,
-  which no standalone emulator has. Absent where the resolver could not identify the emulator behind a row, and nothing
-  may be scoped to it then.
+  per-platform override while its label still names an entry, whatever that entry's state, else the default emulator
+  (#2195 D23). It is one pick with two projections — the name a surface displays, and the **emulator identity** its BIOS
+  answers key on — and resolving those separately is what let one pane name an emulator and judge by another.
+- **Emulator identity** — which emulator an answer is about, in the spelling its own launch command uses: a core entry's
+  core file basename (`dolphin_libretro.so`), a program's own command name (`DUCKSTATION`, `PCSX2`). The resolver states
+  it on both the emulator catalogue and the firmware answer, which is what lets a pick be matched against the firmware
+  answer it should be judged by. It is not the **label** — ES-DE lists one `pcsx2_libretro.so` as both `LRPS2` and
+  `PCSX2`, so a label names a launch row and two rows can be one emulator — and it is not `core_so`, which no program
+  has. Absent where the resolver could not identify the emulator behind a row, and nothing may be scoped to it then.
 
 ### Emulator source
 
@@ -867,38 +945,41 @@ counting every row the library holds.
 
 ### Firmware store
 
-Tender's own store of the BIOS files it downloads from RomM, in `Tender/bios/<platform>/` under each file's name in
-RomM, reaching each emulator source through a link at the place emu-atlas names
+Tender's own store of the BIOS files it downloads from RomM, in `Tender/bios/<the platform's folder in RomM>/` under
+each file's name in RomM, reaching each emulator source through a link at the place emu-atlas names
 ([ADR-0042](docs/adr/0042-tender-takes-emulator-answers-starts-emulators-and-keeps-its-own-store.md)). A file is held
 once per platform it was downloaded for, never once for the whole machine (#2191 D3). A **link** of Tender's is an
 absolute symlink at such a place, pointing at a store file; it is Tender's own when it points at a store file Tender has
 recorded. _Avoid_: placement for the link itself (a placement is the resolver's answer about where an emulator opens a
 file).
 
-### Safely-bakeable
-
-An ES-DE `<command>` Tender can bake into a Steam shortcut's `-e` override: a real emulator invocation that **ends in
-`%ROM%`** and carries none of the forms the bake can't carry — no `%INJECT%` form (that is _needs-setup_: the command
-injects a file's contents, and Tender cannot start it), no `%ENABLESHORTCUTS%` / `%EMULATOR_OS-SHELL%` shortcut-script
-form, no embedded quoting (`"` or `\;`), no `%STARTDIR%` (RetroDECK's `run_game.sh` parses-but-drops it), and no
-placeholder outside the known whitelist. The classifier `domain/emulator_commands.py` decides this per command; anything
-not safely-bakeable is surfaced in the picker as **disabled** with a reason, never silently offered
-([ADR-0020](docs/adr/0020-live-es-systems-emulator-resolution.md)). The foil to **default emulator** (the first
-safely-bakeable command a system falls back to).
-
 ### Default emulator
 
-The emulator a ROM launches with absent any per-game or per-platform **emulator override**: the **first
-_safely-bakeable_ command in a system's `es_systems.xml` document order**. ES-DE lists a system's emulators in
-preference order, so ES-DE's own preference picks it — Tender adds no curation. It may be a **RetroArch core** or a
-**standalone emulator** (PCSX2, RPCS3, Dolphin, …), whichever ES-DE lists first that Tender can bake. Resolved live from
-the sole source (`es_systems.xml`) — there is no bundled snapshot (the curated `core_defaults.json` was deleted in
-\#1210). **Document order** here is the order the file DECLARES, never the order ES-DE would run: a gamelist
-`<altemulator>` / `<alternativeEmulator>` promotes an entry for ES-DE and moves nothing here
-([ADR-0030](docs/adr/0030-the-emulator-catalogue-is-read-by-the-vendored-resolver.md)). When no command is
-safely-bakeable (or the catalogue can't be read) there is no default emulator and the ROM plain-launches, letting
-RetroDECK resolve its own command ([ADR-0020](docs/adr/0020-live-es-systems-emulator-resolution.md)). The foil to
-**emulator override** (a user deviation from this default).
+The emulator a ROM launches with absent any per-game or per-platform **emulator override**: the **shipped default** —
+the entry a source ships first for a system, the lowest `declared_index` the resolver states — whatever its state (#2195
+D7). An entry the resolver gives no complete command for, or one that is not installed, stays the default; only one
+whose installation could not be established is never the default by itself, and then there is none until the user picks
+(D9). It may be a **RetroArch core** or a **standalone emulator**. A choice made inside ES-DE never becomes it (see
+**chosen in ES-DE**). _Avoid_: "the first bakeable entry", the rule it replaced
+([ADR-0020](docs/adr/0020-live-es-systems-emulator-resolution.md), as amended).
+
+**Tender's default** is the default emulator of the first switched-on source in the **emulator source order** that
+offers one for the platform (D4) — EmuDeck's where EmuDeck stands first. Each source's own default is that source's
+shipped default.
+
+### Chosen in ES-DE
+
+An emulator the user chose for a system or a game inside ES-DE (`alternativeEmulator`, a per-game `altemulator`), which
+the resolver states and Tender shows beside its own choice. It is ES-DE's state: it never becomes the **default
+emulator** and never decides which emulator Tender starts (#2195 D7,
+[ADR-0012](docs/adr/0012-plugin-owns-core-selection-always-e-no-gamelist.md)).
+
+### Stored pick
+
+A per-game or per-platform **emulator override** as Tender stores it: the entry's label, with the kind of the **emulator
+source** it was chosen from (#2195 D20). It stands while its label names an entry, whatever that entry's state (D23). A
+**vanished pick** is a stored pick whose label no longer names an entry in its source: Tender takes the next layer and
+says so — "Your choice '…' no longer exists in …" — rather than switching silently (D5).
 
 ### Disc
 
@@ -928,9 +1009,9 @@ A user's per-game pick of **which disc launches** for a multi-disc ROM, stored a
 `roms.selected_disc` (nullable). It mirrors the per-game **emulator override** exactly: NULL means "follow the default"
 (the install's `.m3u` when `file_path` is one, else the first enumerated disc), only `pin_selected_disc` /
 `clear_selected_disc` write it, it is **excluded from the sync UPSERT** so a re-sync never resets it, and it anchors on
-`roms` so it survives uninstall/reinstall and home migration. Applied as a **bake-time launch-path override** — it
-changes only the path baked into the shortcut's `launch_options`, never `RomInstall.file_path`, structurally identical
-to how the override changes the invocation without touching `file_path`
+`roms` so it survives uninstall/reinstall and home migration. Applied as a **launch-path override** — it changes only
+the path a start is asked with, never `RomInstall.file_path`, structurally identical to how the override changes the
+entry without touching `file_path`
 ([ADR-0014](docs/adr/0014-per-game-disc-selection-in-db-applied-as-bake-time-launch-path-override.md)). A stale pin (the
 disc no longer present) degrades to the default with a WARNING, never fatal.
 
@@ -1004,7 +1085,7 @@ never an acceptable stand-in, because it answers a different question in a shape
 So a save state is never reported for a platform, and whatever carries one names the emulator it is about.
 
 This is why the question goes to the **catalogue entry** Tender resolved for this ROM (the label `ActiveCoreResolver`
-produced, which is the label the launch bakes) rather than to a bare core: a standalone emulator answers for itself.
+produced, which is the entry the start asks for) rather than to a bare core: a standalone emulator answers for itself.
 
 ### Answered save directory
 
@@ -1094,11 +1175,13 @@ Three deliberately-distinct ROM-removal notions (see [ADR-0007](docs/adr/0007-ro
 - **Unbind** — drop a ROM's Steam-shortcut binding (`shortcut_app_id` → NULL, via `Rom.unbind_shortcut()`) while keeping
   its `roms` row and all per-ROM state (install, metadata, playtime, saves). What removing a shortcut does.
 - **Stale** — a **bound** ROM that no unit of a sync returned, judged only when the sync was not stopped (→ SyncRun); a
-  unit the sync skipped as unchanged counts as returning every ROM it held. Triggers an **unbind** only for a ROM
-  outside what the sync syncs — its platform turned off, or RomM still serving it outside every synced collection — and
-  never a delete: a ROM RomM no longer serves keeps its binding until the user switches versions or runs a **Prune**, or
-  until the same dump comes back under a new id, which the binding then moves onto. Local playtime/saves must survive
-  either way.
+  unit the sync skipped as unchanged counts as returning every ROM it held, except a platform's ROM the user hid in RomM
+  whose game the platform's last fetch holds no version of. Triggers the removal of its shortcut — the row is
+  **unbound** once the panel reports the shortcut gone — only for a ROM outside what the sync syncs — its platform
+  turned off, or RomM still serving it outside every synced collection — or a ROM the user hid in RomM whose game the
+  sync did not sync, and never a delete: a ROM RomM no longer serves keeps its binding until the user switches versions
+  or runs a **Prune**, until the same dump comes back under a new id, which the binding then moves onto, or until its
+  group holds another bound shortcut and converges (→ Convergence). Local playtime/saves must survive either way.
 - **Prune** — an explicit, opt-in purge that `DELETE`s the `roms` row, cascading every per-ROM child away atomically.
   The **only** thing that deletes rows. **Clean Up Removed RomM Games** performs it only after fresh exact-ID 404s,
   explicit options, and any enabled recovery bundle have passed their final guards.
@@ -1231,7 +1314,7 @@ label** appended to the name, so collections that share a name but not a type la
 Standard one under its bare name; the rule and the labels are in `docs/architecture/steam-non-steam-shortcuts.md` §
 Collection naming mode. For a virtual collection the type label names its virtual type rather than the kind — franchise
 and IGDB-collection are both `kind="virtual"`, distinguished by `virtual_type` (see the **Collection kind** entry above)
-— except one of no known type, which gets a fallback label. Computed backend-side at the reporter's union key
+— except one of no known type, which gets a fallback label. Computed backend-side at the run finalizer's union key
 (`domain/collection_label.py`), so the wire payload stays name→appIds; the mode flip is applied by the ordinary
 complete-set reconcile on the next normal sync (no Force Full Sync). Collections whose Steam names come out the same
 still union.
@@ -1295,10 +1378,10 @@ direction.
 The word predates the directories and the older use is still current: `docs/architecture/qam-panel.md` and
 `frontend/src/utils/gameDetailStore.ts` call the components subscribed to one game page's **game-detail store** that
 page's **surfaces** — an open-ended set ("however many surfaces are mounted"), never a fixed number (see **Game-detail
-store**). Every one of them lives inside `bigpicture/`, so in the sense above they are viewers of one surface, and only
-the scope tells the readings apart: a surface of Tender is a directory, a surface of a game page is a component
-subscribed to that page's game-detail store. _Avoid_: platform, target; _frontend_ (the whole of `frontend/src/` — both
-surfaces and everything below them).
+store**). Every one of them lives inside one surface's directory — `bigpicture/` on Big Picture's game page, `desktop/`
+on the desktop client's — so in the sense above they are viewers of one surface, and only the scope tells the readings
+apart: a surface of Tender is a directory, a surface of a game page is a component subscribed to that page's game-detail
+store. _Avoid_: platform, target; _frontend_ (the whole of `frontend/src/` — both surfaces and everything below them).
 
 ### Desktop client
 
@@ -1306,23 +1389,45 @@ Steam's own window outside Big Picture: the library window a keyboard and mouse 
 under a name starting with `SP Desktop`. It is Steam's, not Tender's; what Tender draws into it is the **desktop
 surface** (see **Surface**). _Avoid_: _Desktop Mode_, which on a Steam Deck is the KDE session, not Steam's client.
 
+### Desktop Mode / Gaming Mode
+
+The two kinds of session Steam runs in. **Desktop Mode** is a desktop session — on a Steam Deck the KDE Plasma one — in
+which Steam is an ordinary program. **Gaming Mode**, Valve's word, is the gamescope session, where Steam is the whole
+interface; _Game Mode_ means the same. The words name the session, never Steam's window: Steam's own window outside Big
+Picture is the **desktop client**, and it can be open in either session.
+
+### 64-bit client / 32-bit client
+
+Steam's two builds of its own program: the **64-bit client** runs from `<Steam>/steamrt64/` inside a pressure-vessel
+container, the **32-bit client** from `ubuntu12_32/` on the host. _Avoid_: _SteamRT3 client_ and _new client_ in
+Tender's own text.
+
+### Focus watcher / pin (forced input id)
+
+The **focus watcher** (`services/controller_focus.py`) tells Steam which controller layout to load for a focused window
+Steam cannot attribute itself, because Steam's **64-bit client** cannot attribute a Flatpak's window to its game in
+**Desktop Mode**, and hands the choice back once focus leaves it. A **pin** is what `steam://forceinputappid/<id>`
+leaves: Steam forces the layout of `<id>` onto every window until another id replaces it. A **release** is `0`, which
+hands the choice back to Steam. Detail: [Controller focus in Desktop Mode](docs/architecture/controller-focus.md).
+_Avoid_: _input lock_, _controller override_.
+
 ### Navigation watcher / restoration ledger
 
 The **navigation watcher** (`frontend/src/desktop/navigationWatcher.ts`) is what the desktop surface adapts Steam's game
 page with: it finds the **desktop client**'s window, follows its route to a RomM shortcut's game page, and adapts that
-page in passes. The **restoration ledger** (`DomRestorationLedger`) is the record of every change it makes to Steam's
-page, so that leaving the page gives each one back. Detail:
+page in passes. The **restoration ledger** (`DomRestorationLedger`) is the record of every change the desktop surface
+makes to Steam's desktop window, so each can be given back. Detail:
 [How the desktop surface adapts Steam's game page](docs/architecture/desktop-dom-architecture.md). _Avoid_: _DOM
 coordinator_, _desktop supervisor_ (earlier names for the watcher).
 
 ### Shared (UI layer)
 
 UI that belongs to both surfaces, in `frontend/src/shared/` — today the launch prompts (sync conflict, offline drift,
-core change, fallback launch), which appear over Big Picture and over Steam's desktop client alike. It sits **below**
-the surfaces: the surfaces and `index.tsx` import it; it imports `api/`, `utils/` and `types/`; `utils/` and `api/` may
-not import it. Not to be confused with the **shared** save state, where one card or file holds many games' progress (see
-**Save state**), or with the shared state a module store holds for everything subscribed to it (see **Game-detail
-store**).
+core change, fallback launch, unchecked source, sync wait), which appear over Big Picture, and over Steam's desktop
+client wherever the desktop surface does not draw its own. It sits **below** the surfaces: the surfaces and `index.tsx`
+import it; it imports `api/`, `utils/` and `types/`; `utils/` and `api/` may not import it. Not to be confused with the
+**shared** save state, where one card or file holds many games' progress (see **Save state**), or with the shared state
+a module store holds for everything subscribed to it (see **Game-detail store**).
 
 ### Quick Access entry / entry marker / tab glyph
 
@@ -1412,6 +1517,13 @@ user picks between named outcomes, and answering ends the condition for good —
 a modal opened from the notice; that modal _is_ the home, not an exception to the rule. A condition with no home in the
 panel stays a notice without a jump, with Dismiss where there is a sensible end to it. _Avoid_: banner (component names
 only), warning, alert.
+
+### Throbber
+
+The spinning ring the panel shows at every wait, left of the label that says what is under way — the ring Play shows
+while it checks saves. Which waits show it and which do not is `docs/architecture/qam-panel.md`'s, "Waiting". New code
+and architecture prose say **throbber**, Steam's own name for it; older text and the user-facing docs say **spinner**,
+which means the same ring. _Avoid_: loader.
 
 ### Available release / installed program
 

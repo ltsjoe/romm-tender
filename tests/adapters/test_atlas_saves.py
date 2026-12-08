@@ -18,8 +18,8 @@ reason the domain may hold those literals at all.
 over whatever RetroDECK this machine has, because no fabricated tree can reach a
 rule-card answer — atlas loads the core's own ``.so`` to ask it, so a seeded
 placeholder answers ``core-unqueryable``. Those cases skip where no installation
-is detected, which means CI does not run them and a developer's pre-push gate
-does.
+is detected, or the resolver finds it not set up, which means CI does not run
+them and a developer's pre-push gate on a machine with RetroDECK set up does.
 """
 
 from __future__ import annotations
@@ -37,6 +37,8 @@ from _vendor.atlas import (
     CAVEAT_EMULATOR_CONFIG_UNREADABLE,
     CAVEAT_FILE_NAMES_UNESTABLISHED,
     CAVEAT_FILENAMES_CONTENT_CONDITIONAL,
+    CAVEAT_REDIRECT_OUTRANKED,
+    CAVEAT_SAVE_FILES_SHARED_WITH_CORE,
     CAVEAT_SAVE_INSIDE_CONTENT,
     CAVEAT_SAVE_INSIDE_IMAGE,
     CAVEAT_SORTED_DIR_MISSING,
@@ -58,6 +60,7 @@ from _vendor.atlas import (
     PLACE_NOT_READ_CODES,
     PROVENANCE_ASSUMED,
     PROVENANCE_READ,
+    RESOLUTION_UNKNOWN,
     ROLE_BATTERY,
     ROLE_HIGH_SCORE,
     ROLE_NOTES,
@@ -70,6 +73,7 @@ from _vendor.atlas import (
     STATE_ROOT_CONTENT_DIRECTORY,
     SavestateAbsence,
     SavestatePlacement,
+    SystemResolution,
     Unresolved,
     detect,
 )
@@ -211,6 +215,7 @@ class _Catalogue:
     def __init__(self, entries: tuple[_Entry, ...], caveats: tuple[str, ...] = ()) -> None:
         self.entries = entries
         self.caveats = tuple(_caveat(code) for code in caveats)
+        self.resolution = None
 
 
 class _Installation:
@@ -225,8 +230,10 @@ class _Installation:
         kind: str = "retrodeck",
         health: tuple[str | Caveat, ...] | Exception = (),
         roots: RootsAnswer | Exception | None = None,
+        resolution: Any = None,
     ) -> None:
         self.kind = kind
+        self._resolution = resolution
         self._entries = entries
         self._raises = raises
         self._caveats = caveats
@@ -248,7 +255,9 @@ class _Installation:
         self.asked.append((system, content_path))
         if self._raises is not None:
             raise self._raises
-        return _Catalogue(self._entries, self._caveats)
+        catalogue = _Catalogue(self._entries, self._caveats)
+        catalogue.resolution = self._resolution
+        return catalogue
 
 
 _SAVES_ROOT = "/run/media/sd/saves"
@@ -375,6 +384,55 @@ class TestTheFiveStates:
         )
 
         assert answer.state == SAVE_STATE_HOLE
+
+
+class TestNotesThatChangeNothing:
+    """Two notes the resolver states on a save answer, which leave Tender's answer as it was (#2644 D2)."""
+
+    def test_a_redirect_that_does_not_hold_here_leaves_the_files_synced(self, traces):
+        # Dolphin's ``-C`` key for a slot that holds no GCI folder, as the
+        # resolver's recorded machines state it.
+        outranked = Caveat(
+            code=CAVEAT_REDIRECT_OUTRANKED,
+            message="prose that may change freely",
+            data={
+                "token": "DOLPHIN",
+                "via": "flag",
+                "name": "-C",
+                "argument": "Dolphin.Core.GCIFolderBPathOverride=<dir>",
+                "file": "Dolphin.ini",
+                "key": "[Core] SlotB",
+            },
+        )
+
+        answer = _ask(_placement(files=("Game Title.srm",), stated=(outranked,)), traces)
+
+        assert answer.state == SAVE_STATE_PER_GAME_FILES
+        assert answer.syncable is True
+        assert answer.synced_names == ("Game Title.srm",)
+
+    def test_a_card_folder_another_core_writes_is_refused_as_shared(self, traces):
+        shared_with = Caveat(
+            code=CAVEAT_SAVE_FILES_SHARED_WITH_CORE,
+            message="prose that may change freely",
+            data={"core": "pcsx2", "dir": "/bios/pcsx2/memcards"},
+        )
+
+        answer = _ask(
+            _placement(
+                files=("Mcd001.ps2",),
+                granularity=GRANULARITY_SHARED_CARD,
+                stated=(shared_with,),
+                directory="/bios/pcsx2/memcards",
+            ),
+            traces,
+            label="PCEE2",
+            emulator="PCEE2",
+        )
+
+        assert answer.state == SAVE_STATE_SHARED
+        assert answer.syncable is False
+        assert answer.synced_names == ()
 
 
 def _retrodeck_tree(
@@ -1118,6 +1176,39 @@ class TestHowTheQuestionIsPut:
         assert machines == [held, held, held]
 
 
+class TestASystemThatResolvedToNoOneSystem:
+    """An entry beside a resolution other than resolved is asked nothing: its system is not established (#2751).
+
+    The resolver was asked and established nothing — not "never asked".
+    """
+
+    def test_no_save_place_is_asked_of_any_entry(self, traces):
+        entry = _Entry("mGBA", _placement(files=("Game Title.srm",)))
+        installation = _Installation((entry,), resolution=SystemResolution(RESOLUTION_UNKNOWN, None, None))
+
+        answer = _adapter(installation, traces).resolve_save_answer(
+            system="gba", content_path=_CONTENT, emulator_label="mGBA", content_installed=True
+        )
+
+        assert answer.unestablished == UNESTABLISHED_NOTHING
+        assert entry.asked == []
+
+    def test_no_savestate_place_is_asked_of_any_entry(self, traces):
+        entry = _Entry(
+            "mGBA",
+            _placement(files=("Game Title.srm",)),
+            states=SavestateAbsence(token="mgba", citation="none", sources=()),
+        )
+        installation = _Installation((entry,), resolution=SystemResolution(RESOLUTION_UNKNOWN, None, None))
+
+        states = _adapter(installation, traces).resolve_savestate_location(
+            system="gba", content_path=_CONTENT, emulator_label="mGBA"
+        )
+
+        assert states is None
+        assert entry.states_asked == []
+
+
 class TestWhichSourceAnswers:
     """A game's save answer comes from the source it starts through."""
 
@@ -1300,6 +1391,49 @@ class TestTheSizeClaim:
         answer = _ask(_placement(groups=(self._group("Game Title.srm"),)), traces)
 
         assert [component.size_fixed for component in answer.synced_files] == [None]
+
+
+class TestTheResolverStatesEachFileOnce:
+    """The resolver refuses a save answer that states one directory and file name twice.
+
+    Each component takes its own group's size claim, with nothing merged
+    across groups, because of this guarantee (#2565 D1, D2). A release that
+    loosens it fails here, at the bump.
+    """
+
+    @staticmethod
+    def _group(directory: str, name: str) -> FileGroup:
+        return FileGroup(dir=directory, files=(name,), granularity=GRANULARITY_PER_GAME_FILE, role=ROLE_BATTERY)
+
+    def test_a_name_repeated_in_the_answers_own_directory_is_refused(self):
+        files = ("Game Title.srm", "Game Title.srm")
+        groups = (self._group(_SAVES, "Game Title.srm"), self._group(_SAVES, "Game Title.srm"))
+
+        with pytest.raises(ValueError, match="more than one entry of groups"):
+            _placement(files=files, groups=groups)
+
+    def test_a_name_repeated_in_another_directory_is_refused(self):
+        # Groups outside the answer's own directory are not held to its file
+        # list, so only the one-entry rule can refuse this repeat.
+        groups = (
+            self._group(_SAVES, "Game Title.srm"),
+            self._group("/elsewhere", "Game Title.ram"),
+            self._group("/elsewhere", "Game Title.ram"),
+        )
+
+        with pytest.raises(ValueError, match="more than one entry of groups"):
+            _placement(groups=groups)
+
+    def test_one_name_in_two_directories_is_two_files(self, traces):
+        answer = _ask(
+            _placement(groups=(self._group(_SAVES, "Game Title.srm"), self._group("/elsewhere", "Game Title.srm"))),
+            traces,
+        )
+
+        assert [(c.directory, c.name) for c in answer.components] == [
+            (_SAVES, "Game Title.srm"),
+            ("/elsewhere", "Game Title.srm"),
+        ]
 
 
 class TestTheStandardRulesGroupsChangeNoSyncedFile:
@@ -1567,25 +1701,34 @@ def machine() -> Any:
     installations = detect(pwd.getpwuid(os.getuid()).pw_dir)
     if not installations:
         pytest.skip("no emulator installation on this machine — the real-resolver tier cannot run")
-    return installations[0]
+    installation = installations[0]
+    # The resolver's own finding decides, never a path of Tender's: an
+    # installation never set up answers every question "not set up".
+    if any(issue.code == HEALTH_ISSUE_NOT_SET_UP for issue in installation.health().issues):
+        pytest.skip(
+            f"{installation.kind} is installed here but not set up (the resolver's {HEALTH_ISSUE_NOT_SET_UP} finding)"
+            " — the real-resolver tier cannot run"
+        )
+    return installation
 
 
 class TestTheRealMachineAnswers:
     """The pinned per-system answers.
 
-    Skipped where no RetroDECK is installed, so CI does not run this and a
-    developer's pre-push gate does. No fabricated tree can stand in: atlas loads
+    Skipped where no RetroDECK is installed, or one is installed but not set
+    up, so CI does not run this and a developer's pre-push gate on a machine
+    with RetroDECK set up does. No fabricated tree can stand in: atlas loads
     a core's own ``.so`` to ask it what it writes, and a seeded placeholder
     answers ``core-unqueryable``.
     """
 
     def _answer(self, machine: Any, system: str, extension: str, traces: list[str]):
-        from adapters.atlas_catalogue import _declared_order
-        from domain.emulator_commands import classify_command, select_default_option
+        from adapters.atlas_catalogue import _entry_option
+        from domain.emulator_commands import default_option
 
         content_path = f"/tmp/Games/{system}/Game Title{extension}"
-        entries = _declared_order(machine.emulators_for(system, content_path=content_path).entries)
-        default = select_default_option([classify_command(entry.label, entry.command) for entry in entries])
+        entries = machine.emulators_for(system, content_path=content_path).entries
+        default = default_option([_entry_option(entry, chosen_in_frontend=False) for entry in entries])
         adapter = AtlasSaveLocationAdapter(
             sources=_sources(lambda home, held: [machine], traces), log_debug=traces.append
         )

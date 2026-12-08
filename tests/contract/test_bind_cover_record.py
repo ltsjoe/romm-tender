@@ -65,9 +65,9 @@ async def _sync_acking(harness, bindings) -> None:
         return {str(rom_id): app_id for rom_id, app_id in bindings(harness).items()}
 
     service = harness.app.services.sync_service
-    service._chunk_dispatcher._wait_for_unit_complete = ack
+    service._orchestrator._unit_applier._chunk_dispatcher._wait_for_unit_complete = ack
     assert service._box.try_begin_run("run-1", kind=SyncRunKind.APPLY) is True
-    await service._orchestrator._do_sync_per_unit()
+    await service._orchestrator._do_sync_per_unit(preferred_region="auto")
 
 
 async def _cover_row(harness, rom_id: int, app_id: int):
@@ -89,7 +89,7 @@ async def test_a_shortcut_created_anew_does_not_read_its_old_steamgriddb_cover_a
         "path_cover_large": _COVER,
     }
     harness.romm.download_payloads[f"cover:{_COVER}"] = b"romm's cover"
-    harness.settings["enabled_platforms"] = {"1": True}
+    harness.settings["enabled_platforms"] = {"saturn": True}
     # The shortcut was removed: the row stays unbound, with the record of the SteamGridDB cover it showed.
     _row(harness, 2, app_id=None, fs_name="game.chd")
     _stand_in_record(harness, 2)
@@ -128,7 +128,7 @@ async def test_a_sync_rebinding_the_shortcut_does_not_read_the_versions_old_cove
         "path_cover_large": _COVER,
     }
     harness.romm.download_payloads[f"cover:{_COVER}"] = b"romm's cover"
-    harness.settings["enabled_platforms"] = {"1": True}
+    harness.settings["enabled_platforms"] = {"saturn": True}
     _row(harness, 1, app_id=5000, fs_name="Game (USA).zip", sibling_group_key="igdb:100:1")
     # Version 2 was bound once and showed Tender's SteamGridDB cover then.
     _row(harness, 2, app_id=None, fs_name="Game (USA)", sibling_group_key="igdb:100:1")

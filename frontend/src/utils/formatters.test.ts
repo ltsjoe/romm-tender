@@ -4,9 +4,9 @@ import {
   formatCheevoDate,
   formatLastPlayed,
   formatPlaytime,
+  formatSteamPlaytime,
   formatReleaseDate,
   formatTimestamp,
-  formatTimestampWithYear,
   formatTimeAgo,
   formatUninstallStatus,
   lastPathSegment,
@@ -57,25 +57,6 @@ describe("formatTimestamp", () => {
     // fallback. This documents that branch; if behavior changes we want to know.
     const out = formatTimestamp("not-a-date");
     expect(out).toBe("Invalid Date");
-  });
-});
-
-describe("formatTimestampWithYear", () => {
-  it("returns 'unknown' for null", () => {
-    expect(formatTimestampWithYear(null)).toBe("unknown");
-  });
-
-  it("carries the year its sibling drops, and drops the seconds", () => {
-    // The one caller shows two folders that can be a year apart and differ in
-    // nothing else a reader can see; seconds tell them apart in neither case.
-    const out = formatTimestampWithYear("2025-06-15T12:34:56Z");
-    expect(out).toContain("2025");
-    expect(out).toContain("Jun");
-    expect(formatTimestamp("2025-06-15T12:34:56Z")).not.toContain("2025");
-  });
-
-  it("returns 'Invalid Date' for an unparseable string, like its sibling", () => {
-    expect(formatTimestampWithYear("not-a-date")).toBe("Invalid Date");
   });
 });
 
@@ -183,6 +164,40 @@ describe("formatLastPlayed", () => {
     expect(formatLastPlayed(twentiethOfAugust)).toBe("20 Aug 2024");
     formatDatesIn("en-US");
     expect(formatLastPlayed(twentiethOfAugust)).toBe("Aug 20, 2024");
+  });
+});
+
+describe("formatSteamPlaytime", () => {
+  it.each([0, -5])("has no words for %s", (minutes) => {
+    expect(formatSteamPlaytime(minutes)).toBe("");
+  });
+
+  it.each([
+    [1, "1 minute"],
+    [42, "42 minutes"],
+    [60, "60 minutes"],
+    [119, "119 minutes"],
+  ])("counts %s in minutes, below two hours", (minutes, words) => {
+    expect(formatSteamPlaytime(minutes)).toBe(words);
+  });
+
+  it.each([
+    [120, 2],
+    [122, 2],
+    [125, 2.1],
+    [150, 2.5],
+    [1584, 26.4],
+    [74070, 1234.5],
+  ])("counts %s in hours to one place, from two hours", (minutes, hours) => {
+    const inRuntimeLocale = hours.toLocaleString(undefined, { maximumFractionDigits: 1 });
+    expect(formatSteamPlaytime(minutes)).toBe(`${inRuntimeLocale} hours`);
+  });
+
+  it("writes the number in the runtime's locale", () => {
+    const toLocaleString = vi.spyOn(Number.prototype, "toLocaleString");
+    formatSteamPlaytime(150);
+    expect(toLocaleString.mock.calls[0]?.[0]).toBeUndefined();
+    toLocaleString.mockRestore();
   });
 });
 

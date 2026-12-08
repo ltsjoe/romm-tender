@@ -11,7 +11,7 @@ import {
   type WizardRetryDeps,
   type WizardSetupDeps,
 } from "../utils/saveSetup";
-import type { SaveSetupInfo } from "../types";
+import type { SaveSetupInfo, SaveSyncAvailability } from "../types";
 import { detach } from "../utils/detach";
 import {
   beginServerLoad,
@@ -30,6 +30,7 @@ import {
 type AnyProps = Record<string, unknown> & { children?: unknown };
 interface ConfirmModalProps {
   onOK?: () => void | Promise<void>;
+  bOKDisabled?: boolean;
   strTitle?: string;
   strDescription?: string;
   children?: unknown;
@@ -47,7 +48,7 @@ vi.mock("@decky/ui", () => {
   // slot modal (CustomSlotModal owns its own state and is mounted via RTL).
   // Modals passed *through* showModal still expose their onOK via the captured
   // showModal mock-call element — confirmModalPropsAt(...) handles that path.
-  const ConfirmModal = (p: AnyProps & { onOK?: () => void | Promise<void> }) =>
+  const ConfirmModal = (p: AnyProps & { onOK?: () => void | Promise<void>; bOKDisabled?: boolean }) =>
     createElement(
       "div",
       { "data-testid": "confirm-modal" },
@@ -55,6 +56,7 @@ vi.mock("@decky/ui", () => {
         "button",
         {
           "data-testid": "confirm-modal-ok",
+          disabled: p.bOKDisabled === true,
           onClick: () => {
             detach(Promise.resolve(p.onOK?.()));
           },
@@ -203,6 +205,172 @@ describe("SlotSetupWizard", () => {
       expect(typeof deps.isCancelled).toBe("function");
       // isCancelled is false on the mount path — only flips after unmount.
       expect(deps.isCancelled()).toBe(false);
+    });
+  });
+
+  describe("a game whose saves no sync carries (#2153 D2)", () => {
+    const message =
+      "Save sync is unavailable: this emulator keeps one save card that all games share. (PCSX2 (Standalone))";
+
+    it("shows the sentence its sync is refused with and no slot buttons, and confirms nothing", async () => {
+      const actual = await vi.importActual<typeof import("../utils/saveSetup")>("../utils/saveSetup");
+      vi.mocked(applyWizardInitialSetupResult).mockImplementation(actual.applyWizardInitialSetupResult);
+      vi.mocked(backend.getSaveSetupInfo).mockResolvedValue(
+        makeSetupInfo({ recommended_action: "sync_unavailable", reason: "save_shape_unsupported", message }),
+      );
+      setRommConnectionState("checking");
+
+      const { container } = render(<SlotSetupWizard {...defaultProps()} />);
+      await flushAsync();
+
+      expect(container.textContent).toContain(message);
+      expect(container.querySelectorAll("button")).toHaveLength(0);
+      expect(backend.confirmSlotChoice).not.toHaveBeenCalled();
+      // Nothing was asked of RomM, so the answer says nothing about whether it is reachable.
+      expect(getRommConnectionState()).toBe("checking");
+    });
+  });
+
+  describe("a game whose saves no sync carries, while RomM is held unreachable (#2153 D6, D7)", () => {
+    const message = "Save sync is unavailable: saves are written to the game's content directory.";
+
+    it("shows its reason under 'Save Sync', with no buttons, asking only whether it can sync", async () => {
+      setRommConnectionState("offline");
+      vi.mocked(backend.getSaveSyncAvailability).mockResolvedValue({
+        available: false,
+        installed: true,
+        established: true,
+        emulator_label: null,
+        reason: "savefiles_in_content_dir",
+        message,
+      });
+
+      const { container } = render(<SlotSetupWizard {...defaultProps({ romId: 8 })} />);
+      await flushAsync();
+
+      expect(vi.mocked(backend.getSaveSyncAvailability)).toHaveBeenCalledWith(8);
+      expect(vi.mocked(backend.getSaveSetupInfo)).not.toHaveBeenCalled();
+      expect(container.textContent).toContain(message);
+      expect(container.querySelector(".romm-panel-section-title")?.textContent).toBe("Save Sync");
+      expect(container.querySelectorAll("button")).toHaveLength(0);
+    });
+
+    it("keeps the unreachable notice and Retry for a game that can sync", async () => {
+      setRommConnectionState("offline");
+      vi.mocked(backend.getSaveSyncAvailability).mockResolvedValue({
+        available: true,
+        installed: true,
+        established: true,
+        emulator_label: null,
+      });
+
+      const { container, getByText } = render(<SlotSetupWizard {...defaultProps()} />);
+      await flushAsync();
+
+      expect(vi.mocked(backend.getSaveSetupInfo)).not.toHaveBeenCalled();
+      expect(container.textContent).toContain("RomM server is not reachable");
+      expect(getByText("Retry")).not.toBeNull();
+    });
+
+    it("keeps the unreachable notice and Retry where the question itself fails", async () => {
+      setRommConnectionState("offline");
+      vi.mocked(backend.getSaveSyncAvailability).mockRejectedValue(new Error("bridge down"));
+
+      const { container, getByText } = render(<SlotSetupWizard {...defaultProps()} />);
+      await flushAsync();
+
+      expect(container.textContent).toContain("RomM server is not reachable");
+      expect(getByText("Retry")).not.toBeNull();
+    });
+
+    it("loads online when RomM comes back while the question is still being answered", async () => {
+      setRommConnectionState("offline");
+      let answerAvailability!: (availability: SaveSyncAvailability) => void;
+      vi.mocked(backend.getSaveSyncAvailability).mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            answerAvailability = resolve;
+          }),
+      );
+      vi.mocked(backend.getSaveSetupInfo).mockResolvedValue(makeSetupInfo());
+
+      const { container } = render(<SlotSetupWizard {...defaultProps({ romId: 6 })} />);
+      await flushAsync();
+      await act(async () => {
+        reportServerReachable(true);
+        await Promise.resolve();
+      });
+      await act(async () => {
+        answerAvailability({ available: true, installed: true, established: true, emulator_label: null });
+        await Promise.resolve();
+      });
+      await flushAsync();
+
+      expect(vi.mocked(backend.getSaveSetupInfo)).toHaveBeenCalledWith(6);
+      expect(container.textContent).not.toContain("RomM server is not reachable");
+    });
+
+    it("reads 'Save Sync' above the reason online too (D7)", async () => {
+      const actual = await vi.importActual<typeof import("../utils/saveSetup")>("../utils/saveSetup");
+      vi.mocked(applyWizardInitialSetupResult).mockImplementation(actual.applyWizardInitialSetupResult);
+      vi.mocked(backend.getSaveSetupInfo).mockResolvedValue(
+        makeSetupInfo({ recommended_action: "sync_unavailable", reason: "savefiles_in_content_dir", message }),
+      );
+
+      const { container } = render(<SlotSetupWizard {...defaultProps()} />);
+      await flushAsync();
+
+      expect(container.querySelector(".romm-panel-section-title")?.textContent).toBe("Save Sync");
+      expect(container.textContent).not.toContain("Save Slot Setup");
+    });
+
+    it("stands RetroArch's setting under the sentence online (#2149 D2)", async () => {
+      const actual = await vi.importActual<typeof import("../utils/saveSetup")>("../utils/saveSetup");
+      vi.mocked(applyWizardInitialSetupResult).mockImplementation(actual.applyWizardInitialSetupResult);
+      vi.mocked(backend.getSaveSetupInfo).mockResolvedValue(
+        makeSetupInfo({ recommended_action: "sync_unavailable", reason: "savefiles_in_content_dir", message }),
+      );
+
+      const { getByTestId } = render(<SlotSetupWizard {...defaultProps()} />);
+      await flushAsync();
+
+      expect(getByTestId("save-sync-refusal-hint").textContent).toContain("Write Saves to Content Directory");
+    });
+
+    it("stands RetroArch's setting under the sentence while RomM is held unreachable (#2149 D2)", async () => {
+      setRommConnectionState("offline");
+      vi.mocked(backend.getSaveSyncAvailability).mockResolvedValue({
+        available: false,
+        installed: true,
+        established: true,
+        emulator_label: null,
+        reason: "savefiles_in_content_dir",
+        message,
+      });
+
+      const { getByTestId } = render(<SlotSetupWizard {...defaultProps()} />);
+      await flushAsync();
+
+      expect(getByTestId("save-sync-refusal-hint").textContent).toContain("Write Saves to Content Directory");
+    });
+
+    it("keeps the setup as it is for a game not downloaded, whatever its would-be saves (#2149 D4)", async () => {
+      setRommConnectionState("offline");
+      vi.mocked(backend.getSaveSyncAvailability).mockResolvedValue({
+        available: false,
+        installed: false,
+        established: true,
+        emulator_label: null,
+        reason: "save_shape_unsupported",
+        message,
+      });
+
+      const { container, getByText } = render(<SlotSetupWizard {...defaultProps()} />);
+      await flushAsync();
+
+      expect(container.textContent).not.toContain(message);
+      expect(container.textContent).toContain("RomM server is not reachable");
+      expect(getByText("Retry")).not.toBeNull();
     });
   });
 
@@ -952,8 +1120,7 @@ describe("SlotSetupWizard", () => {
       if (!modal) throw new Error("CustomSlotModal element not captured");
 
       const sub = render(<>{modal}</>);
-      // Don't type anything — a blank Enter must be a no-op (unlike the OK button,
-      // which sends "" straight to the backend guard).
+      // Don't type anything — a blank Enter must be a no-op, as the disabled OK is.
       await act(async () => {
         fireEvent.keyDown(sub.getByTestId("text-field"), { key: "Enter" });
         await Promise.resolve();
@@ -988,63 +1155,48 @@ describe("SlotSetupWizard", () => {
       sub.unmount();
     });
 
-    it("sends an empty custom name straight to the backend guard (no legacy-mode modal)", async () => {
-      // #1276: an empty custom name is passed to the backend, which rejects it
-      // via invalid_slot_name — it is NEVER reinterpreted as the retired legacy
-      // no-slot mode, so no second modal opens.
+    async function openCustomSlotModal(romId: number) {
       const info = makeSetupInfo({ server_slots: [] });
       vi.mocked(applyWizardInitialSetupResult).mockImplementation(async (_r, deps) => {
         deps.setInfo(info);
       });
-      const { getByText } = render(<SlotSetupWizard {...defaultProps({ romId: 8 })} />);
+      const { getByText } = render(<SlotSetupWizard {...defaultProps({ romId })} />);
       await flushAsync();
-
       fireEvent.click(getByText("Custom slot..."));
       const modal = modalElementAt(0);
       if (!modal) throw new Error("CustomSlotModal element not captured");
+      return render(<>{modal}</>);
+    }
 
-      const sub = render(<>{modal}</>);
-      // Don't type anything — value stays "".
+    it.each([
+      ["empty", ""],
+      ["whitespace-only", "   "],
+    ])("disables OK for a name that is %s and confirms nothing (#2776)", async (_kind, typed) => {
+      const sub = await openCustomSlotModal(8);
       await act(async () => {
-        fireEvent.click(sub.getByTestId("confirm-modal-ok"));
+        fireEvent.change(sub.getByTestId("text-field"), { target: { value: typed } });
+      });
+      const ok = sub.getByTestId("confirm-modal-ok") as HTMLButtonElement;
+      expect(ok.disabled).toBe(true);
+
+      await act(async () => {
+        fireEvent.click(ok);
         await Promise.resolve();
       });
 
-      // The empty name goes straight to the backend guard; only the one modal opened.
-      expect(vi.mocked(backend.confirmSlotChoice)).toHaveBeenCalledWith(8, "", false, null, false);
+      expect(vi.mocked(backend.confirmSlotChoice)).not.toHaveBeenCalled();
+      // The retired legacy no-slot mode is never offered (#1276): no second modal opens.
       expect(vi.mocked(showModal)).toHaveBeenCalledTimes(1);
       sub.unmount();
     });
 
-    it("sends a whitespace-only custom name as '' to the backend guard (no legacy modal)", async () => {
-      // #1276: whitespace trims to "" and is handed to the backend, which
-      // rejects it — the retired legacy no-slot mode is never offered, and no
-      // second modal opens.
-      const info = makeSetupInfo({ server_slots: [] });
-      vi.mocked(applyWizardInitialSetupResult).mockImplementation(async (_r, deps) => {
-        deps.setInfo(info);
-      });
-      const { getByText } = render(<SlotSetupWizard {...defaultProps({ romId: 7 })} />);
-      await flushAsync();
-
-      fireEvent.click(getByText("Custom slot..."));
-      const modal = modalElementAt(0);
-      if (!modal) throw new Error("CustomSlotModal element not captured");
-
-      const sub = render(<>{modal}</>);
-      // Type whitespace — trims to empty, handed straight to the backend guard.
+    it("enables OK once a real name is typed (#2776)", async () => {
+      const sub = await openCustomSlotModal(8);
       await act(async () => {
-        fireEvent.change(sub.getByTestId("text-field"), { target: { value: "   " } });
-      });
-      await act(async () => {
-        fireEvent.click(sub.getByTestId("confirm-modal-ok"));
-        await Promise.resolve();
+        fireEvent.change(sub.getByTestId("text-field"), { target: { value: " myslot " } });
       });
 
-      expect(vi.mocked(backend.confirmSlotChoice)).toHaveBeenCalledWith(7, "", false, null, false);
-      // Never confirms the retired legacy null slot, and no second modal opens.
-      expect(vi.mocked(backend.confirmSlotChoice)).not.toHaveBeenCalledWith(7, null, false, null, false);
-      expect(vi.mocked(showModal)).toHaveBeenCalledTimes(1);
+      expect((sub.getByTestId("confirm-modal-ok") as HTMLButtonElement).disabled).toBe(false);
       sub.unmount();
     });
   });

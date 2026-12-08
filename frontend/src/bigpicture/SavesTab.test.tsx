@@ -4,6 +4,7 @@ import { createElement, type ComponentProps, type ReactElement } from "react";
 import { SavesTab } from "./SavesTab";
 import * as backend from "../api/backend";
 import { showModal } from "@decky/ui";
+import { toaster } from "../api/host";
 import * as connectionState from "../utils/connectionState";
 import { setRommConnectionState } from "../utils/connectionState";
 import type { SaveStatus, SaveSlotSummary, SaveFileStatus, LastKnownSlots } from "../types";
@@ -12,7 +13,7 @@ import type { SaveStatus, SaveSlotSummary, SaveFileStatus, LastKnownSlots } from
 // captured-prop assertions stay in sync as SlotPanel evolves.
 import type { SlotPanel } from "./saves/SlotPanel";
 import { installDomEventListenerSpy, uninstallDomEventListenerSpy } from "../test-utils/dom-event-listener-spy";
-import { switchSlotFailureMessage } from "../utils/saveSlotWording";
+import { createSlotFailureMessage, switchSlotFailureMessage } from "../utils/saveSlotWording";
 import { LOCAL_CALL_LIMIT_MS } from "../utils/launchGate";
 
 // showModal from the global @decky/ui mock receives the <NewSlotModal> element.
@@ -103,6 +104,9 @@ function makeSaveFile(overrides: Partial<SaveFileStatus> = {}): SaveFileStatus {
   };
 }
 
+/** The line the panel hands the tab for an active slot with no save. */
+const NO_SAVE_LINE = "the no-save line the panel hands the tab";
+
 function defaultProps(
   overrides: Partial<React.ComponentProps<typeof SavesTab>> = {},
 ): React.ComponentProps<typeof SavesTab> {
@@ -116,6 +120,7 @@ function defaultProps(
     availableSlots: [],
     lastKnownSlots: null,
     slotsLoading: false,
+    noSaveLine: NO_SAVE_LINE,
     onSlotSwitched: vi.fn(),
     ...overrides,
   };
@@ -247,7 +252,7 @@ describe("SavesTab", () => {
       await flushAsync();
     });
 
-    it("renders the 'No save files tracked yet' empty state when activeSlot is null and no files", async () => {
+    it("renders the no-save line when activeSlot is null and no files", async () => {
       const { container } = render(
         <SavesTab
           {...defaultProps({
@@ -256,13 +261,14 @@ describe("SavesTab", () => {
           })}
         />,
       );
-      expect(container.textContent).toContain("No save files tracked yet");
+      expect(container.textContent).toContain(NO_SAVE_LINE);
       await flushAsync();
     });
 
-    it("renders the empty state when activeSlot is null and saveStatus is null", async () => {
+    it("renders no line when activeSlot is null and saveStatus is null", async () => {
       const { container } = render(<SavesTab {...defaultProps({ activeSlot: null, saveStatus: null })} />);
-      expect(container.textContent).toContain("No save files tracked yet");
+      expect(container.textContent).not.toContain(NO_SAVE_LINE);
+      expect(container.textContent).not.toContain("No save on this device.");
       await flushAsync();
     });
 
@@ -423,9 +429,10 @@ describe("SavesTab", () => {
       await flushAsync();
     });
 
-    it("shows the tracked-files empty state while no slot answer has landed", async () => {
+    it("shows no line while no slot answer and no status have landed", async () => {
       const { container } = render(<SavesTab {...defaultProps({ activeSlotKnown: false, saveStatus: null })} />);
-      expect(container.textContent).toContain("No save files tracked yet");
+      expect(container.textContent).not.toContain(NO_SAVE_LINE);
+      expect(container.textContent).not.toContain("No save on this device.");
       await flushAsync();
     });
 
@@ -527,10 +534,12 @@ describe("SavesTab", () => {
     it("falls back to #1747's slot-less view when there is no snapshot", async () => {
       setRommConnectionState("offline");
       const { queryByTestId, container } = render(
-        <SavesTab {...defaultProps({ activeSlotKnown: false, lastKnownSlots: null })} />,
+        <SavesTab
+          {...defaultProps({ activeSlotKnown: false, lastKnownSlots: null, saveStatus: makeSaveStatus({ files: [] }) })}
+        />,
       );
       expect(queryByTestId("last-known-slots")).toBeNull();
-      expect(container.textContent).toContain("No save files tracked yet");
+      expect(container.textContent).toContain(NO_SAVE_LINE);
       expect(capturedSlotPanelProps).toEqual([]);
       await flushAsync();
     });
@@ -738,8 +747,8 @@ describe("SavesTab", () => {
           await newSlotModalSubmit()?.("offline");
           await vi.advanceTimersByTimeAsync(0);
         });
-        expect(container.textContent).toContain("Can't switch — RomM server is not reachable");
-        expect(container.textContent).toContain(switchSlotFailureMessage("server_unreachable"));
+        expect(container.textContent).toContain("Can't create a slot — RomM server is not reachable");
+        expect(container.textContent).toContain(createSlotFailureMessage("server_unreachable"));
       } finally {
         vi.useRealTimers();
       }
@@ -888,6 +897,38 @@ describe("SavesTab", () => {
       } finally {
         vi.useRealTimers();
       }
+    });
+  });
+
+  describe("new-slot submit — a switch that stopped partway", () => {
+    it("toasts the switch_stopped sentence instead of the inline error and reloads the SAVES tab", async () => {
+      vi.mocked(backend.switchSlot).mockResolvedValue({
+        success: false,
+        reason: "switch_stopped",
+        message: "Could not move pokemon.rtc into .romm-backup.",
+        set_aside: ["pokemon.srm"],
+      });
+      const shown =
+        "The slot wasn't created: a save couldn't be moved to .romm-backup. Already moved there: pokemon.srm.";
+      const details: unknown[] = [];
+      const listener = (e: Event) => details.push((e as CustomEvent).detail);
+      globalThis.addEventListener("romm_data_changed", listener);
+      try {
+        const onSlotSwitched = vi.fn();
+        const { container, getByText } = render(<SavesTab {...defaultProps({ onSlotSwitched })} />);
+        fireEvent.click(getByText("+ New Slot"));
+        await act(async () => {
+          await newSlotModalSubmit()?.("named");
+        });
+
+        expect(vi.mocked(toaster.toast)).toHaveBeenCalledWith(expect.objectContaining({ body: shown }));
+        expect(container.textContent).not.toContain(shown);
+        expect(container.textContent).not.toContain("Failed to create slot");
+        expect(onSlotSwitched).not.toHaveBeenCalled();
+      } finally {
+        globalThis.removeEventListener("romm_data_changed", listener);
+      }
+      expect(details).toEqual([{ type: "save_sync", rom_id: 1 }]);
     });
   });
 
@@ -1282,6 +1323,48 @@ describe("SavesTab", () => {
       } finally {
         logWarnSpy.mockRestore();
       }
+    });
+  });
+
+  describe("a game with no save yet (#2149 D3)", () => {
+    const line = "No save yet — mGBA's saves for this game sync with RomM once it writes one.";
+
+    it("reads the line it is handed where no slot panel stands", async () => {
+      const { container } = render(
+        <SavesTab
+          {...defaultProps({ activeSlot: null, saveStatus: makeSaveStatus({ files: [] }) })}
+          noSaveLine={line}
+        />,
+      );
+
+      expect(container.textContent).toContain(line);
+      expect(container.textContent).not.toContain("No save files tracked yet");
+      await flushAsync();
+    });
+
+    it("speaks only for this device where RomM could not be asked (#2149 D10)", async () => {
+      const { container } = render(
+        <SavesTab
+          {...defaultProps({ activeSlot: null, saveStatus: makeSaveStatus({ files: [], server_query_failed: true }) })}
+          noSaveLine={line}
+        />,
+      );
+
+      expect(container.textContent).toContain("No save on this device.");
+      expect(container.textContent).not.toContain(line);
+      await flushAsync();
+    });
+
+    it("hands the line to each slot panel", async () => {
+      render(
+        <SavesTab
+          {...defaultProps({ availableSlots: [makeSlot({ slot: "default" }), makeSlot({ slot: "other" })] })}
+          noSaveLine={line}
+        />,
+      );
+
+      expect(capturedSlotPanelProps.map((p) => p.noSaveLine)).toEqual([line, line]);
+      await flushAsync();
     });
   });
 });

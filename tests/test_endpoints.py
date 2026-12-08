@@ -9,7 +9,6 @@ from fakes.fake_settings_persister import FakeSettingsPersister
 from fakes.fake_unit_of_work import FakeUnitOfWorkFactory
 
 from adapters.steam_config import SteamConfigAdapter
-from host import HostStatus
 from host.dispatch import route_names
 from main import Endpoints
 from services.settings import SettingsService, SettingsServiceConfig
@@ -37,7 +36,7 @@ def services(logger, home, settings):
 
 @pytest.fixture
 def endpoints(services):
-    return Endpoints(_make_application(services), HostStatus())
+    return Endpoints(_make_application(services))
 
 
 class TestLogLevel:
@@ -99,7 +98,7 @@ _MIGRATION_RULE_WHITELIST: set[str] = {
     # RetroDECK state; takes effect on the next sync's work-queue build.
     "set_collection_owner_scope",
     # Collection naming mode (#1539) — a settings.json-only write, never touches
-    # RetroDECK state; takes effect on the next sync's reporter-key build.
+    # RetroDECK state; takes effect on the next sync's run-finalizer key build.
     "set_collection_naming_mode",
     # Quick Access entry position — a settings.json-only write, never touches
     # RetroDECK state; the panel reads it on the next render pass of the menu.
@@ -171,14 +170,6 @@ _MIGRATION_RULE_WHITELIST: set[str] = {
     "get_update_attempt_toast",
     "acknowledge_update_attempt_toast",
     "get_update_output",
-    # What the hosting process knows about its own run — the port it bound, the
-    # start-up repairs that failed, the protocol messages it could not act on.
-    # Touches no RetroDECK state and reads nothing from disk. It has to answer
-    # while a migration is pending for the strongest reason on this list: a
-    # blocked panel is exactly when a reader needs to see that a start-up repair
-    # has been failing, and blocking the call would hide the diagnosis behind
-    # the condition it might explain.
-    "get_host_status",
     # Cancel / pause operations — must not be refused mid-operation when
     # migration marker fires so the user can stop in-flight work. (Resume,
     # which re-begins a filesystem transfer, IS migration-blocked.)
@@ -186,6 +177,7 @@ _MIGRATION_RULE_WHITELIST: set[str] = {
     "sync_cancel_preview",
     "cancel_download",
     "pause_download",
+    "stop_pre_launch_sync",
     # Read-only content check: hashes files already on disk and compares them
     # against RomM's checksums. Writes nothing, so a pending migration has
     # nothing to protect from it — and the adopt dialog it answers for is
@@ -208,6 +200,7 @@ _MIGRATION_RULE_WHITELIST: set[str] = {
     # Read-only library / sync state queries.
     "get_cached_game_detail",
     "get_platform_core_info",
+    "get_emulator_launches",
     "get_system_core_info",
     "count_platform_saves",
     # What the resolver knows a library file's content as: a read of its tables
@@ -237,6 +230,10 @@ _MIGRATION_RULE_WHITELIST: set[str] = {
     "report_unit_results",
     "get_registry_platforms",
     "report_removal_results",
+    # The report after the shortcuts a sync removed were seen gone from Steam:
+    # an unbind, and for a converged one a Steam Input reset and a grid sweep,
+    # none of them a RetroDECK path.
+    "report_sync_removals",
     "stage_prune_installed_selection",
     "release_prune_conflict_lease",
     "renew_prune_conflict_lease",
@@ -279,14 +276,22 @@ _MIGRATION_RULE_WHITELIST: set[str] = {
     "get_pending_preview",
     "get_download_queue",
     "get_installed_rom",
+    # Reads RomM's ROM detail and answers the size a download would fetch.
+    "get_download_size",
     # Probes that change no RetroDECK state: a local-only drift hash check, a
-    # version-free reachability heartbeat, a fire-and-forget save-status refresh,
-    # and the pre-launch relaunch re-confirm read. None mutate RetroDECK state, so
-    # they are never refused during a migration.
+    # version-free reachability heartbeat and a fire-and-forget save-status
+    # refresh. None mutate RetroDECK state, so they are never refused during a
+    # migration.
     "check_local_drift",
+    # The SAVES tab's read with save sync off lists local save files and changes no
+    # RetroDECK state; its directory follow checks a pending migration itself.
+    "get_local_save_files",
     "probe_reachability",
     "refresh_save_status",
-    "get_rom_relaunch_options",
+    # The start check's hand-over of one start's command to the launcher: it
+    # writes into the runtime directory and changes no RetroDECK state; the
+    # start's own gate refuses during a pending migration.
+    "prepare_game_start",
     # End-of-session orchestration — composes the playtime session-end record,
     # the post-exit save sync, the fire-and-forget achievement refresh and the
     # migration-state refresh. Only the save sync writes to a RetroDECK path,
@@ -296,7 +301,6 @@ _MIGRATION_RULE_WHITELIST: set[str] = {
     # Firmware / BIOS read-only checks.
     "get_firmware_status",
     "get_platform_firmware_status",
-    "check_platform_bios",
     "get_bios_status",
     # Save sync read-only / device queries.
     "ensure_device_registered",
@@ -308,8 +312,10 @@ _MIGRATION_RULE_WHITELIST: set[str] = {
     "get_slot_delete_info",
     "is_save_tracking_configured",
     "get_save_setup_info",
+    "get_save_sync_availability",
     "get_save_sync_settings",
     "saves_list_file_versions",
+    "pre_launch_sync_state",
     # Playtime queries.
     "record_session_start",
     "get_all_playtime",
@@ -338,7 +344,7 @@ _MIGRATION_RULE_WHITELIST: set[str] = {
     "get_app_id_rom_id_map",
     # Read-only startup launch-options reconcile pull (#1043) — heals drifted
     # shortcut launch commands; pure read, never gated.
-    "get_installed_relaunch_options",
+    "get_bound_launch_options",
     # Achievements queries (server-side).
     "get_achievements",
     "get_achievement_progress",

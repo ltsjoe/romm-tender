@@ -17,26 +17,23 @@ decision and its dispatch live in :mod:`services.saves.sync_engine.matrix`,
 and the file and server transfers it dispatches to in
 :class:`services.saves.save_transfer.SaveTransfer`; device registration lives in
 :mod:`services.saves.sync_engine.devices`; conflict-resolution rollback
-lives in :mod:`services.saves.sync_engine.rollback`. SyncEngine wires
-those sub-modules together and exposes the surface peer save services
-(status, versions, slots) consume.
+lives in :mod:`services.saves.sync_engine.rollback`; RomM's ``negotiate``
+session around a sync lives in :mod:`services.saves.sync_engine.negotiate`.
+SyncEngine runs the matrix executor it is handed and exposes the surface peer
+save services (status, versions, slots) consume.
 
 There is a single sync code path (ADR-0017, superseding ADR-0016's
 routing fork): every ROM decides via the local ``compute_sync_action``
-matrix (driven by ``list_saves``), the sole detection authority. RomM's
-``negotiate`` operation is kept only as a session **transport** for a
-confirmed non-legacy ROM — its planned ``operations`` are ignored; the run
-opens a session for the play-session/telemetry envelope, keeps just the
-``session_id``, runs the bare matrix, then completes the session in a
-``finally``. A legacy or unconfirmed ROM runs the same matrix without a
-session wrapper. Any failure opening the session degrades to a bare
-matrix run — the session is an envelope, never a gate on sync.
+matrix (driven by ``list_saves``), the sole detection authority. A confirmed
+non-legacy ROM's run is wrapped in a ``negotiate`` session; a legacy or
+unconfirmed ROM runs the same matrix without one.
 """
 
 from __future__ import annotations
 
 import asyncio
 import functools
+from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -61,7 +58,7 @@ from services.saves._messages import (
     SAVE_SYNC_DISABLED,
     SAVE_SYNC_IN_CONTENT_DIR,
 )
-from services.saves._refusals import SavefilesInContentDir
+from services.saves._refusals import SavefilesInContentDir, game_running
 from services.saves._save_state import read_save_state_or_new, write_save_state
 from services.saves._settings import (
     autocleanup_limit,
@@ -70,104 +67,53 @@ from services.saves._settings import (
     sync_after_exit,
     sync_before_launch,
 )
+from services.saves._sync_stop import SyncStopped
 from services.saves.save_directory import SaveDirectoryFollower
 from services.saves.sync_engine._gate import (
     POST_EXIT_GATE_TIMEOUT,
-    PRE_LAUNCH_GATE_TIMEOUT,
     SYNC_ALL_GATE_TIMEOUT,
     SYNC_ROM_GATE_TIMEOUT,
+    GateHolder,
     SaveSyncGate,
     SaveSyncTimeoutError,
 )
-from services.saves.sync_engine._shape_refusal import ContentDirTally, live_save_answer, refuse_unsyncable
+from services.saves.sync_engine._gone_from_romm import GoneRoms
+from services.saves.sync_engine._pre_launch import PreLaunchRuns, PreLaunchState, completed_answer, stopped_refusal
+from services.saves.sync_engine._result_message import summarize_sync_result
+from services.saves.sync_engine._running_game import RomSyncStops, RunningGameGuard, RunningSkips
+from services.saves.sync_engine._shape_refusal import SweepTally, live_save_answer, refuse_unsyncable
+from services.saves.sync_engine._sweep_step import sweep_reading, sweep_rom
 from services.saves.sync_engine._sweep_stop import SaveSweepIncomplete
-from services.saves.sync_engine.matrix import MatrixExecutor, MatrixOutcome
+from services.saves.sync_engine.matrix import MatrixOutcome
+from services.saves.sync_engine.negotiate import NegotiateEnvelope, NegotiateEnvelopeConfig
 from services.saves.sync_engine.rollback import RollbackOrchestrator
 
 if TYPE_CHECKING:
     import logging
-    from collections.abc import Callable, Iterator
+    from collections.abc import Awaitable, Callable
 
-    from domain.rom_save_sync_state import RomSaveSyncState
-    from domain.save_answer import SaveAnswer, SaveComponent
+    from domain.save_answer import SaveAnswer
     from services.protocols import (
         ActiveCoreReader,
-        Clock,
-        ComputeSyncActionFn,
         DebugLogger,
-        HostnameReader,
-        MachineIdReader,
+        EventEmitter,
         MigrationPendingFn,
-        ResolveUploadConflictFn,
         RetryStrategy,
         RommSyncApi,
+        RunningRomIdsFn,
         SaveFileStore,
-        SaveInventoryBuilderFn,
         UnitOfWorkFactory,
         UpdateInProgressFn,
     )
+    from services.saves._sync_stop import SyncStop
     from services.saves.rom_info import RomInfoService
     from services.saves.save_backup import SaveBackup
     from services.saves.save_transfer import SaveTransfer
     from services.saves.sync_engine.devices import DeviceRegistry
+    from services.saves.sync_engine.matrix import MatrixExecutor
 
 
 __all__ = ["MatrixOutcome", "SyncEngine", "SyncEngineConfig"]
-
-# RomM 5.3.0's ``POST /api/sync/negotiate`` takes at most this many ``rom_ids``
-# and answers a longer list with 422 (rommapp/romm#4304).
-NEGOTIATE_ROM_IDS_CAP = 500
-
-
-def _first_error_reason(errors: list[str]) -> str:
-    """Return the classified reason of the first sync error, stripped of its source.
-
-    Per-file dispatch records each failure as ``"<source>: <reason>"`` where
-    ``<source>`` is the save filename (or a fixed label like ``"Failed to fetch
-    saves"``) and ``<reason>`` is the :func:`lib.errors.classify_error` message.
-    Split on the LAST ``": "`` (``rpartition``): the source can itself contain a
-    colon — a save filename derives from the ROM name, which may include one
-    (e.g. ``"Grand Theft Auto: San Andreas.srm"``) — so splitting on the last
-    separator keeps that colon on the source side and isolates the reason.
-
-    Tradeoff, stated honestly: a ``<reason>`` that itself contained ``": "``
-    would be truncated to its final segment. Every classified ``classify_error``
-    message (auth, forbidden, SSL, timeout, connection, rate limit, server,
-    refused request, not-found, unsupported) uses an em-dash separator or none
-    and never contains ``": "`` of its own, and the fixed dispatch labels don't
-    either — so the common cases are exact; only the ``detail`` RomM reports
-    with its own 5xx and the rare ``str(exc)`` fallback (UNKNOWN / status-less
-    ``RommApiError``) can carry an internal ``": "`` and lose their head. Falls
-    back to the whole entry when there is no ``": "`` separator. *errors* must
-    be non-empty.
-    """
-    _source, sep, reason = errors[0].rpartition(": ")
-    return reason if sep and reason else errors[0]
-
-
-def _summarize_sync_result(base: str, *, synced: int, errors: list[str], conflicts: int) -> str:
-    """Compose a sync use case's result ``message``, surfacing the failure reason (#1334).
-
-    A total failure (``synced == 0`` with errors) leads with the first error's
-    classified reason — never the "Uploaded 0 save(s), 1 error(s)" count summary
-    that buries it in ``errors[0]`` — and appends ``"(+N more)"`` when other files
-    also failed. A partial run (some transferred, some failed) keeps the ``base``
-    count summary and appends the first reason after an em-dash. A clean run
-    returns ``base`` unchanged. A surfaced-conflict count is appended after the
-    error clause in every case, preserving the pre-#1334 conflict suffix.
-    """
-    if errors:
-        reason = _first_error_reason(errors)
-        if synced == 0:
-            extra = len(errors) - 1
-            msg = f"{reason} (+{extra} more)" if extra else reason
-        else:
-            msg = f"{base}, {len(errors)} error(s) — {reason}"
-    else:
-        msg = base
-    if conflicts:
-        msg += f", {conflicts} conflict(s)"
-    return msg
 
 
 @dataclass(frozen=True)
@@ -178,77 +124,69 @@ class SyncEngineConfig:
     toggles), the Unit-of-Work factory (the transactional seam over the
     SQLite repositories), the peer save sub-service rom_info, the
     :class:`DeviceRegistry` that owns the server device id and that no other
-    save service holds, the
-    Protocol-typed RomM adapter and retry strategy, the two save-sync
-    decision kernels (``compute_sync_action`` and its upload-409 backstop
-    ``resolve_upload_conflict``), runtime infrastructure (loop, logger,
-    clock), the Protocol-typed filesystem adapter, the ``DebugLogger`` seam,
-    the per-ROM active-core resolver, the hostname and machine-id providers
-    passed through to device registration, the update-in-progress and
-    migration-pending callbacks its sync backstops and follow ask, and the
-    save backup and save transfer the save service built for every peer.
+    save service holds, the matrix executor that decides and carries out each
+    file's sync, the Protocol-typed RomM adapter and retry strategy, runtime
+    infrastructure (loop, logger), the Protocol-typed filesystem adapter, the
+    ``DebugLogger`` seam, the per-ROM active-core resolver, the
+    update-in-progress and migration-pending callbacks its sync backstops and
+    follow ask, the reading of which ROMs' games are running, the save backup
+    and save transfer built once for every peer, and the event emitter that
+    tells the panel a sync before a start has begun.
     """
 
     settings: dict[str, Any]
     uow_factory: UnitOfWorkFactory
     rom_info: RomInfoService
     device_registry: DeviceRegistry
+    matrix: MatrixExecutor
     romm_api: RommSyncApi
     retry: RetryStrategy
-    resolve_upload_conflict: ResolveUploadConflictFn
-    compute_sync_action: ComputeSyncActionFn
     loop: asyncio.AbstractEventLoop
     logger: logging.Logger
-    clock: Clock
     save_file_store: SaveFileStore
     log_debug: DebugLogger
     active_core: ActiveCoreReader
-    hostname_provider: HostnameReader
-    machine_id_provider: MachineIdReader
     is_update_in_progress: UpdateInProgressFn
     is_retrodeck_migration_pending: MigrationPendingFn
-    build_inventory: SaveInventoryBuilderFn
+    running_rom_ids: RunningRomIdsFn
     save_backup: SaveBackup
     save_transfer: SaveTransfer
+    emit: EventEmitter
 
 
 class SyncEngine:
-    """Newest-wins matrix executor, sync orchestration use cases, and rom-level lock dispatch."""
+    """Sync orchestration use cases around the matrix executor, and rom-level lock dispatch."""
 
     def __init__(self, *, config: SyncEngineConfig) -> None:
-        self._config = config
         self._settings = config.settings
         self._uow_factory = config.uow_factory
         self._rom_info = config.rom_info
         self._devices = config.device_registry
+        self._matrix = config.matrix
         self._romm_api = config.romm_api
-        self._retry = config.retry
         self._loop = config.loop
         self._logger = config.logger
-        self._clock = config.clock
         self._save_file_store = config.save_file_store
         self._log_debug = config.log_debug
         self._active_core = config.active_core
-        self._hostname_provider = config.hostname_provider
-        self._machine_id_provider = config.machine_id_provider
         self._is_update_in_progress = config.is_update_in_progress
         self._is_retrodeck_migration_pending = config.is_retrodeck_migration_pending
-        self._build_inventory = config.build_inventory
+        self._emit = config.emit
         # Per-rom lock dict — serializes concurrent sync operations on the
         # same rom_id (pre_launch_sync, post_exit_sync, manual sync, resolve).
         self._rom_sync_locks: dict[int, asyncio.Lock] = {}
 
-        self._matrix = MatrixExecutor(
-            rom_info=config.rom_info,
-            romm_api=config.romm_api,
-            retry=config.retry,
-            resolve_upload_conflict=config.resolve_upload_conflict,
-            compute_sync_action=config.compute_sync_action,
-            logger=config.logger,
-            clock=config.clock,
-            save_file_store=config.save_file_store,
-            log_debug=config.log_debug,
-            transfer=config.save_transfer,
+        self._negotiate = NegotiateEnvelope(
+            config=NegotiateEnvelopeConfig(
+                uow_factory=config.uow_factory,
+                rom_info=config.rom_info,
+                save_file_store=config.save_file_store,
+                romm_api=config.romm_api,
+                retry=config.retry,
+                loop=config.loop,
+                logger=config.logger,
+                log_debug=config.log_debug,
+            )
         )
         self._rollback = RollbackOrchestrator(
             uow_factory=config.uow_factory,
@@ -262,6 +200,7 @@ class SyncEngine:
             log_debug=config.log_debug,
             resolve_core=self.resolve_core,
             settings=config.settings,
+            loop=config.loop,
         )
         self._follower = SaveDirectoryFollower(
             uow_factory=config.uow_factory,
@@ -273,9 +212,14 @@ class SyncEngine:
         )
         # Device-level single-owner serialization gate: only one save-sync run
         # in flight at a time per device. A second trigger queues behind the
-        # in-flight one, bounded so a stuck run never traps the launch path.
-        # Sits OUTSIDE the per-ROM ``rom_lock`` — wraps the whole run body.
+        # in-flight one. Sits OUTSIDE the per-ROM ``rom_lock`` — wraps the whole
+        # run body.
         self._device_gate = SaveSyncGate()
+        self._pre_launch_runs = PreLaunchRuns()
+        self._rom_stops = RomSyncStops()
+        self._running = RunningGameGuard(
+            running_rom_ids=config.running_rom_ids, uow_factory=config.uow_factory, loop=config.loop
+        )
         # Innermost: nothing is taken under it, so a holder of ``rom_lock`` or
         # the device gate may wait for it.
         self._registration_lock = asyncio.Lock()
@@ -335,66 +279,6 @@ class SyncEngine:
         return core_so
 
     # ------------------------------------------------------------------
-    # Matrix-executor delegates — consumed by tests, peer services, and
-    # internal orchestration. Kept on SyncEngine so monkey-patching
-    # `svc._sync_engine.do_sync_rom_saves = stub` continues to short-circuit
-    # the public use cases that drive `do_sync_rom_saves` through
-    # `self.do_sync_rom_saves`.
-    # ------------------------------------------------------------------
-
-    def do_sync_rom_saves(
-        self,
-        rom_id: int,
-        save_state: RomSaveSyncState,
-        device_id: LiveDeviceId,
-        core_so: str | None,
-        default_slot: str | None = None,
-        autocleanup_limit: int | None = None,
-        save_answer: SaveAnswer | None = None,
-    ) -> tuple[int, int, list[str], list[dict[str, Any]]]:
-        """Sync saves for a single ROM (delegate to :class:`MatrixExecutor`).
-
-        Returns ``(uploaded, downloaded, errors, conflicts)`` — the per-direction
-        transfer counts (#250). *save_answer* is this operation's own live
-        reading, passed down so it is taken once rather than once per layer;
-        absent it, the matrix takes its own.
-        """
-        return self._matrix.sync_rom_saves(
-            rom_id, save_state, device_id, core_so, default_slot, autocleanup_limit, save_answer=save_answer
-        )
-
-    def iter_matrix_outcomes(
-        self,
-        server_in_slot: list[dict[str, Any]],
-        *,
-        save_state: RomSaveSyncState | None,
-        device_id: str | None,
-        info: dict[str, Any],
-        synced_files: tuple[SaveComponent, ...],
-        saves_dir: str | None,
-    ) -> Iterator[MatrixOutcome]:
-        """Yield one :class:`MatrixOutcome` per save file in the ROM's active slot."""
-        return self._matrix.iter_matrix_outcomes(
-            server_in_slot,
-            save_state=save_state,
-            device_id=device_id,
-            info=info,
-            synced_files=synced_files,
-            saves_dir=saves_dir,
-        )
-
-    def build_sync_conflict_entry(
-        self,
-        rom_id: int,
-        filename: str,
-        server: dict[str, Any],
-        local_path: str | None,
-        local_hash: str | None,
-    ) -> dict[str, Any]:
-        """Build a Phase-2 ``sync_conflict`` descriptor for the frontend."""
-        return self._matrix.build_sync_conflict_entry(rom_id, filename, server, local_path, local_hash)
-
-    # ------------------------------------------------------------------
     # Device registration
     # ------------------------------------------------------------------
 
@@ -407,16 +291,9 @@ class SyncEngine:
         :meth:`live_device_id`.
         """
         async with self._registration_lock:
-            return await self._register_device()
+            return await self._devices.ensure_device_registered()
 
-    async def _register_device(self) -> dict[str, Any]:
-        return await self._devices.ensure_device_registered(
-            loop=self._loop,
-            hostname_provider=self._hostname_provider,
-            machine_id_provider=self._machine_id_provider,
-        )
-
-    async def live_device_id(self) -> LiveDeviceId:
+    async def live_device_id(self, **refusal_details: Any) -> LiveDeviceId:
         """The device id a save operation sends to RomM, registered or healed a moment before.
 
         The one entry every save operation calls once, before its first request
@@ -432,48 +309,58 @@ class SyncEngine:
         reach RomM (an error :func:`classify_error` calls unreachable), and with
         ``device_not_registered`` when it failed any other way: RomM, or a proxy
         in front of it, answered without registering the device (the id-less
-        answer included), or the stored token could not be sent.
+        answer included), or the stored token could not be sent. Both refusals
+        carry *refusal_details*, so a caller whose own refusals carry details —
+        a sync's, ``.claude/rules/endpoints.md`` names them — answers this one
+        with them too.
 
         Takes only the registration lock, and nothing under it, so a caller
         may hold ``rom_lock`` or the device gate.
         """
         async with self._registration_lock:
             try:
-                await self._register_device()
+                await self._devices.ensure_device_registered()
             except RommApiError as e:
                 reason, message = classify_error(e)
                 if reason == ErrorCode.SERVER_UNREACHABLE.value:
-                    raise ServerUnreachable(message) from e
-                raise Refused("device_not_registered", DEVICE_NOT_REGISTERED) from e
+                    raise ServerUnreachable(message, **refusal_details) from e
+                raise Refused("device_not_registered", DEVICE_NOT_REGISTERED, **refusal_details) from e
             except Refused as e:
-                raise Refused("device_not_registered", DEVICE_NOT_REGISTERED) from e
+                raise Refused("device_not_registered", DEVICE_NOT_REGISTERED, **refusal_details) from e
             device_id = await self._loop.run_in_executor(None, self._devices.get_device_id)
         if not device_id:
-            raise Refused("device_not_registered", DEVICE_NOT_REGISTERED)
+            raise Refused("device_not_registered", DEVICE_NOT_REGISTERED, **refusal_details)
         return LiveDeviceId(device_id)
 
     async def list_devices(self) -> dict[str, Any]:
         """List all devices registered with the RomM server for this user."""
-        return await self._devices.list_devices(loop=self._loop)
+        return await self._devices.list_devices()
 
     # ------------------------------------------------------------------
     # Public sync orchestration use cases
     # ------------------------------------------------------------------
 
-    async def follow_save_directory(self, rom_id: int, answer: SaveAnswer | None) -> None:
+    async def follow_save_directory(
+        self, rom_id: int, answer: SaveAnswer | None, *, while_running: bool = False
+    ) -> None:
         """Carry this ROM's save files to the directory *answer* names, where it moved.
 
         The caller holds ``rom_lock``, hands over the reading it already took,
         and calls this before it looks at any local file. Public (peer-called):
-        the peer services' write, delete, count and status paths and the
-        local-save check follow first as well; ``resolve_sync_conflict`` does
-        so here. It does nothing while
-        save sync is off, an update is being installed, or a RetroDECK home
-        migration is pending or still running — why is
+        who calls it is the list under "Following a Moved Save Directory" in
+        ``docs/architecture/save-file-sync-architecture.md``. It does nothing
+        while save sync is off, an update is being installed, a RetroDECK home
+        migration is pending or still running, or the ROM's game is running —
+        unless *while_running*: the sync before a start, the one after a game
+        and a conflict resolved before a start follow while the game is listed,
+        and the sweep asked under the same lock a moment before — why is
         ``docs/architecture/save-file-sync-architecture.md``'s. A failure is
         logged and leaves the record as it was, so the next caller tries again.
         """
         if answer is None or not self.is_save_sync_enabled():
+            return
+        if not while_running and await self._running.is_running(rom_id):
+            self._log_debug(f"follow_save_directory: rom {rom_id}: its game is running; not following")
             return
         if self._is_update_in_progress():
             self._log_debug(f"follow_save_directory: rom {rom_id}: an update is being installed; not following")
@@ -529,6 +416,22 @@ class SyncEngine:
                     self._logger.exception("Recording the save directory of rom %d failed", rom_id)
         return all_recorded
 
+    async def is_game_running(self, rom_id: int) -> bool:
+        """Whether Steam lists this ROM's game as running, read afresh. Public (peer-called)."""
+        return await self._running.is_running(rom_id)
+
+    async def game_name(self, rom_id: int) -> str:
+        """The name a sentence calls this ROM's game by. Public (peer-called)."""
+        return await self._running.name_of(rom_id)
+
+    async def refuse_while_running(self, rom_id: int, **details: Any) -> None:
+        """Raise ``game_running`` with *details* while this ROM's game runs. Public (peer-called).
+
+        A press that would change the game's saves calls it under ``rom_lock``,
+        before it follows a moved save directory.
+        """
+        await self._running.refuse_if_running(rom_id, **details)
+
     async def read_save_answer(self, rom_id: int) -> SaveAnswer | None:
         """This ROM's save answer, read live, or ``None`` when it is not installed.
 
@@ -537,12 +440,11 @@ class SyncEngine:
         """
         return await self._loop.run_in_executor(None, live_save_answer, self._rom_info, rom_id)
 
-    def content_dir_blocked(self, rom_id: int, answer: SaveAnswer | None, where: str) -> bool:
+    def _content_dir_blocked(self, rom_id: int, answer: SaveAnswer | None, where: str) -> bool:
         """Whether *answer* places this ROM's save beside the game's content.
 
-        The entry gate of the conflict resolution and the slot-choice migration,
-        so neither writes into a directory the sync leaves alone. Public
-        (peer-called by the slot setup). An uninstalled ROM (``None``) is not
+        The entry gate of the conflict resolution, so it does not write into a
+        directory the sync leaves alone. An uninstalled ROM (``None``) is not
         blocked here; its caller's not-installed branch owns that case.
         """
         blocked = answer is not None and answer.in_content_directory
@@ -572,7 +474,10 @@ class SyncEngine:
         session_id: int | None = None,
         session_counts: list[int] | None = None,
         save_answer: SaveAnswer | None = None,
-        content_dir_tally: ContentDirTally | None = None,
+        sweep_tally: SweepTally | None = None,
+        running_skips: RunningSkips | None = None,
+        stop: SyncStop | None = None,
+        on_sync_begins: Callable[[], Awaitable[object]] | None = None,
     ) -> tuple[int, int, list[str], list[dict[str, Any]]]:
         """Read inputs → sync in executor → persist, for one ROM under its lock.
 
@@ -590,46 +495,63 @@ class SyncEngine:
         to anchor a ``rom_save_sync_states`` write against (ADR-0007 FK) — so we
         short-circuit before touching the aggregate. A ROM whose emulator keeps
         no per-game save file set is short-circuited one level down, inside
-        ``do_sync_rom_saves``, which is where the answer is already resolved: the
+        ``MatrixExecutor.sync_rom_saves``, which is where the answer is already resolved: the
         single-ROM entry points check it themselves so they can name the skip in
-        their result, and that backstop is what makes the rule hold for the
-        whole-library sweep, whose one result has no room to say which ROM was
-        passed over. It does count the ROMs held back because their save sits
-        beside their content, into *content_dir_tally*, so that result can still
-        say that much.
+        their result, and the whole-library sweep passes such a ROM over before
+        the matrix, counting it by the refusal's reason into *sweep_tally*, so
+        its one result can say how many it held back and why. The backstop
+        keeps the rule for any path that reaches the matrix without either.
 
         When *require_confirmed* is set (the bulk ``sync_all_saves`` sweep), a ROM
         whose slot the user has not confirmed is skipped entirely — no transfer,
         no write — so a never-configured ROM's possibly-stale local save can't be
         auto-uploaded into the default slot and overwrite another device's newer
-        progress (#1055). The single-ROM entry points leave it unset.
+        progress (#1055); its answer is still read, so *sweep_tally* can tell a
+        game not set up from one that cannot be. The single-ROM entry points
+        leave it unset. The sweep also passes over a ROM whose game is running,
+        into *running_skips*, ends one whose *stop* was asked before it follows
+        a moved save directory with :class:`SyncStopped`, and counts each ROM it
+        compared with RomM into *sweep_tally*.
 
         Detection is always the local ``compute_sync_action`` matrix
-        (``do_sync_rom_saves``); ADR-0017 collapsed the old routing fork. A
-        confirmed non-legacy ROM (``slot_confirmed`` + a named ``active_slot``)
-        additionally opens a transport-only ``negotiate`` session around the run —
-        its planned ``operations`` are ignored, only the ``session_id`` is kept —
-        so the session envelope (play-session / telemetry) still gets recorded.
+        (``MatrixExecutor.sync_rom_saves``); ADR-0017 collapsed the old routing
+        fork. A confirmed non-legacy ROM (``slot_confirmed`` + a named
+        ``active_slot``) additionally opens a transport-only ``negotiate``
+        session around the run (:meth:`NegotiateEnvelope.open_rom_session`), so
+        the session envelope (play-session / telemetry) still gets recorded.
         A legacy/unconfirmed ROM runs the bare matrix without a session. When the
         bulk sweep already opened one whole-device session, its *session_id* is
         threaded in (this call does not open its own) and *session_counts* (the
         shared ``[completed, failed]`` accumulator) collects the run's tallies;
         the bulk run completes that session once after the loop.
+
+        *on_sync_begins* is awaited once the sync's first request that RomM can
+        refuse for this device has passed without that refusal: once the
+        ``negotiate`` request has answered without RomM refusing the sync,
+        whether or not it opened a session, and where this call sends none,
+        just before the matrix runs. A ``negotiate`` that
+        raises :class:`RommSyncDisabledError` never reaches it, and neither does
+        a ROM not installed or passed over. Only the sync before a start passes
+        it.
         """
         if not await self._loop.run_in_executor(None, self._rom_info.is_content_installed, rom_id):
             self._log_debug(f"_run_rom_sync({rom_id}): ROM not installed, skipping")
             return 0, 0, [], []
         save_state = await self._loop.run_in_executor(None, read_save_state_or_new, self._uow_factory, rom_id)
-        if require_confirmed and not save_state.slot_confirmed:
-            self._log_debug(f"_run_rom_sync({rom_id}): slot not confirmed, skipping bulk sync")
-            return 0, 0, [], []
         if save_answer is None:
-            # The whole-library sweep's per-ROM step: its one reading follows a
-            # moved directory and is then handed down.
-            save_answer = await self._loop.run_in_executor(None, live_save_answer, self._rom_info, rom_id)
-            await self.follow_save_directory(rom_id, save_answer)
-            if content_dir_tally is not None:
-                content_dir_tally.count(save_answer)
+            passed_over, save_answer = await sweep_reading(
+                rom_id,
+                confirmed=save_state.slot_confirmed or not require_confirmed,
+                running=self._running,
+                read_answer=functools.partial(self.read_save_answer, rom_id),
+                follow=functools.partial(self.follow_save_directory, rom_id, while_running=True),
+                running_skips=running_skips,
+                stop=stop,
+                tally=sweep_tally,
+                log_debug=self._log_debug,
+            )
+            if passed_over:
+                return 0, 0, [], []
         core_so = await self._loop.run_in_executor(None, self.resolve_core, rom_id)
         default_slot = resolve_default_slot(self._settings)
         cleanup_limit = autocleanup_limit(self._settings)
@@ -642,17 +564,19 @@ class SyncEngine:
         # hash the same files (#1457). Reentrant with the bulk-sweep scope.
         with self._save_file_store.hash_memo_scope():
             if session_id is None and save_state.slot_confirmed and save_state.active_slot:
-                own_session_id = await self._open_negotiate_session(rom_id, device_id, save_answer)
+                own_session_id = await self._negotiate.open_rom_session(rom_id, device_id, save_answer)
 
             uploaded = 0
             downloaded = 0
             errors: list[str] = []
             conflicts: list[dict[str, Any]] = []
             try:
+                if on_sync_begins is not None:
+                    await on_sync_begins()
                 uploaded, downloaded, errors, conflicts = await self._loop.run_in_executor(
                     None,
                     functools.partial(
-                        self.do_sync_rom_saves,
+                        self._matrix.sync_rom_saves,
                         rom_id,
                         save_state,
                         device_id,
@@ -660,141 +584,120 @@ class SyncEngine:
                         default_slot,
                         cleanup_limit,
                         save_answer=save_answer,
+                        stop=stop,
                     ),
                 )
                 await self._loop.run_in_executor(None, write_save_state, self._uow_factory, rom_id, save_state)
+                if sweep_tally is not None:
+                    sweep_tally.count_compared(stop)
             finally:
                 synced = uploaded + downloaded
                 if own_session_id is not None:
-                    await self._close_negotiate_session(own_session_id, synced, len(errors))
+                    await self._negotiate.close_session(own_session_id, synced, len(errors))
                 elif session_counts is not None:
                     session_counts[0] += synced
                     session_counts[1] += len(errors)
             return uploaded, downloaded, errors, conflicts
 
-    async def _open_negotiate_session(
-        self, rom_id: int, device_id: LiveDeviceId, save_answer: SaveAnswer | None = None
-    ) -> int | None:
-        """Open a transport-only negotiate session for a confirmed ROM; ``None`` on failure.
-
-        POSTs the ROM-scoped inventory to ``negotiate``, with that one ROM as its
-        ``rom_ids`` scope, and keeps only the ``session_id`` — the planned
-        ``operations`` are intentionally discarded because the local
-        ``compute_sync_action`` matrix is the sole detection
-        authority (ADR-0017). Any failure degrades to ``None`` — the sync run
-        proceeds without a session envelope rather than aborting — EXCEPT the
-        server-side sync-disabled 400 (:class:`RommSyncDisabledError`), which is
-        re-raised so the run aborts with a visible policy reason (#1489). An
-        unclosed session lingers harmlessly until this device's next
-        ``negotiate`` cancels it, so a missed close is harmless.
-
-        *save_answer* is the reading the run already took, handed on so the
-        inventory does not take a second one. Without it a ROM whose slot the
-        user has confirmed costs two live readings of the machine per sync
-        rather than one.
-        """
-        try:
-            inventory = await self._loop.run_in_executor(
-                None, functools.partial(self._build_inventory, rom_id, save_answer=save_answer)
-            )
-            response = await self._loop.run_in_executor(
-                None,
-                lambda: self._retry.with_retry(
-                    lambda: self._romm_api.negotiate_sync(device_id, inventory, rom_ids=[rom_id])
-                ),
-            )
-            return response["session_id"]
-        except RommSyncDisabledError:
-            raise
-        except Exception as e:
-            self._log_debug(f"_run_rom_sync({rom_id}): negotiate session open failed ({e}) — syncing without a session")
-            return None
-
-    async def _close_negotiate_session(self, session_id: int, completed: int, failed: int) -> None:
-        """Close a negotiate session, reporting op counts (non-fatal).
-
-        Invoked off-loop like :func:`write_save_state` and swallows any failure:
-        a session the server never hears closed lingers until it is cancelled by
-        this device's next ``negotiate``, so a failed close must never fail the
-        sync run.
-        """
-        try:
-            await self._loop.run_in_executor(
-                None,
-                lambda: self._romm_api.complete_sync_session(
-                    session_id, operations_completed=completed, operations_failed=failed
-                ),
-            )
-        except Exception as e:
-            self._log_debug(f"complete_sync_session({session_id}) failed (non-fatal): {e}")
-
     async def pre_launch_sync(self, rom_id: int) -> dict[str, Any]:
-        """Download newer saves from server before game launch."""
+        """Sync this ROM's saves with the server before the game starts.
+
+        Waits for the device gate and the ROM's lock without a limit of its
+        own: :meth:`pre_launch_sync_state` answers what it waits for, and
+        :meth:`stop_pre_launch_sync` stops it, which this refuses with
+        ``PreLaunchSyncStopped`` — at once while it waits, and with what it
+        moved before the stop once it syncs.
+        """
         rom_id = int(rom_id)
         # Cheap stateless early-out before the device gate — never queue behind
         # an in-flight run just to report the feature is disabled.
         if not self.is_save_sync_enabled():
             return {"success": True, "message": SAVE_SYNC_DISABLED, "synced": 0}
 
+        with self._pre_launch_runs.track(rom_id) as run:
+            try:
+                async with AsyncExitStack() as held:
+                    gate = self._device_gate.held_by(GateHolder.PRE_LAUNCH, max_wait=None)
+                    await run.wait(PreLaunchState.WAITING_FOR_SYNC, lambda: held.enter_async_context(gate))
+                    await run.wait(
+                        PreLaunchState.WAITING_FOR_ROM, lambda: held.enter_async_context(self.rom_lock(rom_id))
+                    )
+                    run.state = PreLaunchState.SYNCING
+                    # Defense in depth: SaveService.pre_launch_sync checks the migration
+                    # rule before this call waits for the device gate and the ROM lock,
+                    # and a caller could reach the engine without it. saves_dir would
+                    # otherwise resolve under the new home and silently desync from
+                    # files still living at the old home. Every other path into
+                    # MatrixExecutor.sync_rom_saves either checks the migration rule
+                    # at its use case's entry or carries a guard of its own; this one
+                    # is pre_launch_sync's. The update rule is backstopped the same way.
+                    if self._is_update_in_progress():
+                        raise Refused("blocked_by_update", UPDATE_MESSAGE, synced=0)
+                    if self._is_retrodeck_migration_pending():
+                        raise Refused("blocked_by_migration", MIGRATION_MESSAGE, synced=0)
+                    return await self._pre_launch_sync_held(rom_id, run.stop)
+            except SyncStopped as e:
+                raise stopped_refusal() from e
+            except RommSyncDisabledError:
+                # RomM has save sync disabled for this device server-side. Mirror the
+                # LOCAL toggle-off silent skip (a success-shaped result, no ``offline``
+                # and no failure ``reason``) so the launch proceeds and the result
+                # never routes into the offline/launch-gate flow (#1489).
+                return {"success": True, "message": DEVICE_SYNC_DISABLED, "synced": 0}
+
+    async def _pre_launch_sync_held(self, rom_id: int, stop: SyncStop) -> dict[str, Any]:
+        """The sync before a start, run while it holds the device gate and the ROM's lock."""
+        save_answer = await self.read_save_answer(rom_id)
+        if stop.stops_here():
+            raise SyncStopped
+        await self.follow_save_directory(rom_id, save_answer, while_running=True)
+        # Before the refusal: a launch is never asked about a sync the
+        # user switched off, as the post-exit sync is never toasted for one.
+        if not sync_before_launch(self._settings):
+            return {"success": True, "message": "Pre-launch sync disabled", "synced": 0}
+        refuse_unsyncable(save_answer)
+
+        # Pre-probe reachability before any sync work — mirror post_exit_sync.
         try:
-            async with self._device_gate.bounded_run(max_wait=PRE_LAUNCH_GATE_TIMEOUT), self.rom_lock(rom_id):
-                # Defense in depth: SaveService.pre_launch_sync checks the migration
-                # rule before this call waits for the device gate and the ROM lock,
-                # and a caller could reach the engine without it. saves_dir would
-                # otherwise resolve under the new home and silently desync from
-                # files still living at the old home. Every other path into
-                # do_sync_rom_saves either checks the migration rule at its use
-                # case's entry or carries a guard of its own; this one is
-                # pre_launch_sync's. The update rule is backstopped the same way.
-                if self._is_update_in_progress():
-                    raise Refused("blocked_by_update", UPDATE_MESSAGE, synced=0)
-                if self._is_retrodeck_migration_pending():
-                    raise Refused("blocked_by_migration", MIGRATION_MESSAGE, synced=0)
+            await self._loop.run_in_executor(None, self._romm_api.heartbeat)
+        except (RommConnectionError, RommTimeoutError) as e:
+            raise self._server_offline("pre_launch_sync", e) from e
 
-                save_answer = await self._loop.run_in_executor(None, live_save_answer, self._rom_info, rom_id)
-                await self.follow_save_directory(rom_id, save_answer)
-                # Before the refusal: a launch is never asked about a sync the
-                # user switched off, as the post-exit sync is never toasted for one.
-                if not sync_before_launch(self._settings):
-                    return {"success": True, "message": "Pre-launch sync disabled", "synced": 0}
-                refuse_unsyncable(save_answer)
+        device_id = await self.live_device_id(synced=0)
 
-                # Pre-probe reachability before any sync work — mirror post_exit_sync.
-                try:
-                    await self._loop.run_in_executor(None, self._romm_api.heartbeat)
-                except (RommConnectionError, RommTimeoutError) as e:
-                    raise self._server_offline("pre_launch_sync", e) from e
+        # The panel reads this event as a sync of the game having begun;
+        # _run_rom_sync says when it is sent.
+        uploaded, downloaded, errors, conflicts = await self._run_rom_sync(
+            rom_id,
+            device_id=device_id,
+            save_answer=save_answer,
+            stop=stop,
+            on_sync_begins=lambda: self._emit("pre_launch_sync_started", {"rom_id": rom_id}),
+        )
+        if stop.stopped_the_sync():
+            self._logger.info(
+                "pre_launch_sync of rom %d stopped: uploaded=%d, downloaded=%d", rom_id, uploaded, downloaded
+            )
+            raise stopped_refusal(uploaded=uploaded, downloaded=downloaded)
+        return completed_answer(uploaded, downloaded, errors, conflicts)
 
-                device_id = await self.live_device_id()
+    def pre_launch_sync_state(self, rom_id: int) -> dict[str, Any]:
+        """What the sync before a start of *rom_id* is doing (``PreLaunchState``), and whom it waits for."""
+        return self._pre_launch_runs.state(int(rom_id), self._device_gate.holder())
 
-                uploaded, downloaded, errors, conflicts = await self._run_rom_sync(
-                    rom_id, device_id=device_id, save_answer=save_answer
-                )
-                synced = uploaded + downloaded
+    def stop_pre_launch_sync(self, rom_id: int) -> dict[str, Any]:
+        """Stop every sync before a start of *rom_id*; ``stopped`` says whether one was under way.
 
-                msg = f"Downloaded {synced} save(s)"
-                if errors:
-                    msg += f", {len(errors)} error(s)"
-                return {
-                    "success": len(errors) == 0,
-                    "message": msg,
-                    "synced": synced,
-                    "uploaded": uploaded,
-                    "downloaded": downloaded,
-                    "errors": errors,
-                    "conflicts": list(conflicts),
-                }
-        except SaveSyncTimeoutError as e:
-            # Device gate held past the bounded wait — the same LOCAL outcome the other three triggers
-            # report, so it carries the identical busy refusal: no reachability reason, no ``offline`` (#1625).
-            # The launch path routes on ``success: False`` alone (→ ``sync_failed``), so Play is not trapped.
-            raise SyncBusy(SAVE_SYNC_BUSY, synced=0) from e
-        except RommSyncDisabledError:
-            # RomM has save sync disabled for this device server-side. Mirror the
-            # LOCAL toggle-off silent skip (a success-shaped result, no ``offline``
-            # and no failure ``reason``) so the launch proceeds and the result
-            # never routes into the offline/launch-gate flow (#1489).
-            return {"success": True, "message": DEVICE_SYNC_DISABLED, "synced": 0}
+        A sweep's or a Sync Saves' sync of *rom_id* is stopped too, since the
+        game is about to start; no sync of another ROM is.
+        """
+        rom_id = int(rom_id)
+        stopped = self._pre_launch_runs.stop(rom_id)
+        others = self._rom_stops.stop(rom_id)
+        self._logger.info(
+            "pre_launch_sync of rom %d: stop asked (one under way: %s; another sync of it: %s)", rom_id, stopped, others
+        )
+        return {"success": True, "stopped": stopped}
 
     async def post_exit_sync(self, rom_id: int) -> dict[str, Any]:
         """Upload changed saves after game exit."""
@@ -808,7 +711,10 @@ class SyncEngine:
             return {"success": True, "message": SAVE_SYNC_DISABLED, "synced": 0}
 
         try:
-            async with self._device_gate.bounded_run(max_wait=POST_EXIT_GATE_TIMEOUT), self.rom_lock(rom_id):
+            async with (
+                self._device_gate.held_by(GateHolder.POST_EXIT, max_wait=POST_EXIT_GATE_TIMEOUT),
+                self.rom_lock(rom_id),
+            ):
                 # Defense in depth: post_exit_sync has no endpoint;
                 # SessionLifecycleService checks the migration before calling it,
                 # and this guard refuses a caller that reaches the engine without
@@ -824,8 +730,8 @@ class SyncEngine:
                     self._logger.info("post_exit_sync skipped: sync_after_exit disabled")
                     return {"success": True, "message": "Post-exit sync disabled", "synced": 0}
 
-                save_answer = await self._loop.run_in_executor(None, live_save_answer, self._rom_info, rom_id)
-                await self.follow_save_directory(rom_id, save_answer)
+                save_answer = await self.read_save_answer(rom_id)
+                await self.follow_save_directory(rom_id, save_answer, while_running=True)
                 try:
                     refuse_unsyncable(save_answer)
                 except Refused as refusal:
@@ -837,7 +743,7 @@ class SyncEngine:
                 except (RommConnectionError, RommTimeoutError) as e:
                     raise self._server_offline("post_exit_sync", e) from e
 
-                device_id = await self.live_device_id()
+                device_id = await self.live_device_id(synced=0)
 
                 uploaded, downloaded, errors, conflicts = await self._run_rom_sync(
                     rom_id, device_id=device_id, save_answer=save_answer
@@ -853,8 +759,8 @@ class SyncEngine:
                     len(conflicts),
                 )
 
-                msg = _summarize_sync_result(
-                    f"Uploaded {synced} save(s)", synced=synced, errors=errors, conflicts=len(conflicts)
+                msg = summarize_sync_result(
+                    f"Synced {synced} save(s)", synced=synced, errors=errors, conflicts=len(conflicts)
                 )
                 return {
                     "success": len(errors) == 0,
@@ -886,36 +792,10 @@ class SyncEngine:
             raise Refused("sync_disabled", SAVE_SYNC_DISABLED, synced=0)
 
         try:
-            async with self._device_gate.bounded_run(max_wait=SYNC_ROM_GATE_TIMEOUT), self.rom_lock(rom_id):
-                # Defense in depth: the use case asked the update rule before
-                # this waited for the gate, and its operation on the prune
-                # conflicts makes a press wait from then on; a caller that
-                # reached the engine some other way is refused here.
-                if self._is_update_in_progress():
-                    raise Refused("blocked_by_update", UPDATE_MESSAGE, synced=0)
-                save_answer = await self._loop.run_in_executor(None, live_save_answer, self._rom_info, rom_id)
-                await self.follow_save_directory(rom_id, save_answer)
-                refuse_unsyncable(save_answer)
-
-                device_id = await self.live_device_id()
-
-                uploaded, downloaded, errors, conflicts = await self._run_rom_sync(
-                    rom_id, device_id=device_id, save_answer=save_answer
-                )
-                synced = uploaded + downloaded
-
-                msg = _summarize_sync_result(
-                    f"Synced {synced} save(s)", synced=synced, errors=errors, conflicts=len(conflicts)
-                )
-                return {
-                    "success": len(errors) == 0,
-                    "message": msg,
-                    "synced": synced,
-                    "uploaded": uploaded,
-                    "downloaded": downloaded,
-                    "errors": errors,
-                    "conflicts": list(conflicts),
-                }
+            with self._rom_stops.track(rom_id) as stop:
+                return await self._sync_rom_saves_tracked(rom_id, stop)
+        except SyncStopped as e:
+            raise game_running(await self._running.name_of(rom_id), synced=0) from e
         except SaveSyncTimeoutError as e:
             # Another save-sync run held the device gate past the bounded wait.
             raise SyncBusy(SAVE_SYNC_BUSY, synced=0) from e
@@ -924,62 +804,54 @@ class SyncEngine:
             # as a policy stop; the game-detail toast renders ``message`` (#1489).
             raise DeviceSyncDisabled(DEVICE_SYNC_DISABLED, synced=0) from e
 
-    def _first_retroarch_rom(self, rom_ids: list[int]) -> int | None:
-        """The first of *rom_ids* that launches with a RetroArch core, or ``None``."""
-        return next((rom_id for rom_id in rom_ids if self.resolve_core(rom_id) is not None), None)
+    async def _sync_rom_saves_tracked(self, rom_id: int, stop: SyncStop) -> dict[str, Any]:
+        """The sync of one ROM's saves the game page asked for, which a start of that game stops."""
+        async with (
+            self._device_gate.held_by(GateHolder.ROM_SYNC, max_wait=SYNC_ROM_GATE_TIMEOUT),
+            self.rom_lock(rom_id),
+        ):
+            # Defense in depth: the use case asked the update rule before
+            # this waited for the gate, and its operation on the prune
+            # conflicts makes a press wait from then on; a caller that
+            # reached the engine some other way is refused here.
+            if self._is_update_in_progress():
+                raise Refused("blocked_by_update", UPDATE_MESSAGE, synced=0)
+            await self._running.refuse_if_running(rom_id, synced=0)
+            save_answer = await self.read_save_answer(rom_id)
+            if stop.stops_here():
+                raise SyncStopped
+            await self.follow_save_directory(rom_id, save_answer)
+            refuse_unsyncable(save_answer)
+
+            device_id = await self.live_device_id(synced=0)
+
+            uploaded, downloaded, errors, conflicts = await self._run_rom_sync(
+                rom_id, device_id=device_id, save_answer=save_answer, stop=stop
+            )
+            synced = uploaded + downloaded
+            if stop.stopped_the_sync():
+                self._logger.info("sync_rom_saves of rom %d stopped by its start: synced=%d", rom_id, synced)
+                raise game_running(
+                    await self._running.name_of(rom_id), synced=synced, uploaded=uploaded, downloaded=downloaded
+                )
+
+            msg = summarize_sync_result(
+                f"Synced {synced} save(s)", synced=synced, errors=errors, conflicts=len(conflicts)
+            )
+            return {
+                "success": len(errors) == 0,
+                "message": msg,
+                "synced": synced,
+                "uploaded": uploaded,
+                "downloaded": downloaded,
+                "errors": errors,
+                "conflicts": list(conflicts),
+            }
 
     def _installed_rom_ids(self) -> list[int]:
         """Read the installed-ROM ids from the rom_installs aggregate (WS3)."""
         with self._uow_factory() as uow:
             return sorted(install.rom_id for install in uow.rom_installs.iter_all())
-
-    async def _bulk_pre_negotiate(self, device_id: LiveDeviceId) -> int | None:
-        """Open one whole-device transport-only negotiate session for the bulk sweep.
-
-        Builds the full ``ClientSaveState`` inventory (every confirmed non-legacy
-        ROM with local saves) and POSTs ``negotiate`` once, keeping only the
-        ``session_id`` — the planned ``operations`` are discarded because detection
-        is the local ``compute_sync_action`` matrix (ADR-0017). Returns the
-        ``session_id``, or ``None`` on an empty inventory (nothing to negotiate) or
-        any negotiate failure. When ``None``, each confirmed non-legacy ROM opens
-        its own per-ROM session inside ``_run_rom_sync`` — the sweep degrades,
-        never aborts. The sync verdicts are unaffected either way; only the
-        session envelope (one shared vs. per-ROM) differs. The one exception is
-        the server-side sync-disabled 400 (:class:`RommSyncDisabledError`), which
-        is re-raised so the whole sweep aborts with a visible policy reason (#1489).
-
-        The POST names the inventory's distinct ROM ids, in first-seen order, as
-        its ``rom_ids`` scope. Over :data:`NEGOTIATE_ROM_IDS_CAP` of them it goes
-        out unscoped and says so in the debug log: splitting it is no way out,
-        because each negotiate cancels this device's prior sessions, the earlier
-        parts included.
-        """
-        full_inventory = await self._loop.run_in_executor(None, self._build_inventory, None)
-        if not full_inventory:
-            return None
-        rom_ids: list[int] | None = list(dict.fromkeys(save["rom_id"] for save in full_inventory))
-        if len(rom_ids) > NEGOTIATE_ROM_IDS_CAP:
-            self._log_debug(
-                f"sync_all_saves: the inventory names {len(rom_ids)} ROMs, over negotiate's cap of "
-                f"{NEGOTIATE_ROM_IDS_CAP}; negotiating without a rom_ids scope"
-            )
-            rom_ids = None
-        try:
-            response = await self._loop.run_in_executor(
-                None,
-                lambda: self._retry.with_retry(
-                    lambda: self._romm_api.negotiate_sync(device_id, full_inventory, rom_ids=rom_ids)
-                ),
-            )
-            # Read the key INSIDE the guard: a 200 body missing session_id must
-            # degrade like a failure (session_id None → per-ROM sessions), not
-            # abort the whole sweep.
-            return response["session_id"]
-        except RommSyncDisabledError:
-            raise
-        except Exception as e:
-            self._logger.warning("sync_all_saves: negotiate session open failed (%s) — per-ROM sessions", e)
-            return None
 
     async def sync_all_saves(self) -> dict[str, Any] | SaveSweepIncomplete:
         """Manual full sync of all ROMs with shortcuts (both directions)."""
@@ -991,11 +863,11 @@ class SyncEngine:
         try:
             # Device gate sits OUTSIDE the per-ROM locks — it wraps the whole
             # sweep; each ROM still takes its own rom_lock inside the loop.
-            async with self._device_gate.bounded_run(max_wait=SYNC_ALL_GATE_TIMEOUT):
+            async with self._device_gate.held_by(GateHolder.SYNC_ALL, max_wait=SYNC_ALL_GATE_TIMEOUT):
                 # Defense in depth, as in sync_rom_saves.
                 if self._is_update_in_progress():
                     raise Refused("blocked_by_update", UPDATE_MESSAGE, synced=0, conflicts=0)
-                device_id = await self.live_device_id()
+                device_id = await self.live_device_id(synced=0, conflicts=0)
 
                 # One whole-device transport-only negotiate session wraps the
                 # sweep (ADR-0017); when it can't open, each confirmed non-legacy
@@ -1006,9 +878,11 @@ class SyncEngine:
                 # files (#1457). The per-ROM scope inside _run_rom_sync nests under
                 # this one (reentrant), so the memo spans the entire run.
                 with self._save_file_store.hash_memo_scope():
-                    session_id = await self._bulk_pre_negotiate(device_id)
+                    session_id = await self._negotiate.open_device_session(device_id)
                     session_counts = [0, 0]
-                    content_dir_tally = ContentDirTally()
+                    sweep_tally = SweepTally()
+                    running_skips = RunningSkips()
+                    gone = GoneRoms()
 
                     total_synced = 0
                     total_errors: list[str] = []
@@ -1022,15 +896,25 @@ class SyncEngine:
                     try:
                         for rom_id_int in rom_ids:
                             rom_count += 1
-                            async with self.rom_lock(rom_id_int):
-                                uploaded, downloaded, errors, conflicts = await self._run_rom_sync(
-                                    rom_id_int,
-                                    device_id=device_id,
-                                    require_confirmed=True,
-                                    session_id=session_id,
-                                    session_counts=session_counts if session_id is not None else None,
-                                    content_dir_tally=content_dir_tally,
-                                )
+                            sync = functools.partial(
+                                self._run_rom_sync,
+                                rom_id_int,
+                                device_id=device_id,
+                                require_confirmed=True,
+                                session_id=session_id,
+                                session_counts=session_counts if session_id is not None else None,
+                                sweep_tally=sweep_tally,
+                                running_skips=running_skips,
+                            )
+                            uploaded, downloaded, errors, conflicts = await sweep_rom(
+                                rom_id_int,
+                                stops=self._rom_stops,
+                                lock=self.rom_lock(rom_id_int),
+                                sync=sync,
+                                running=self._running,
+                                running_skips=running_skips,
+                                gone=gone,
+                            )
                             total_synced += uploaded + downloaded
                             total_errors.extend(errors)
                             all_conflicts.extend(conflicts)
@@ -1041,7 +925,9 @@ class SyncEngine:
                         # far (#1489). The finally still closes any bulk session.
                         return SaveSweepIncomplete(
                             reason="device_sync_disabled",
-                            message=f"{DEVICE_SYNC_DISABLED} — stopped after syncing {total_synced} save(s)",
+                            message=running_skips.annotate(
+                                gone.annotate(f"{DEVICE_SYNC_DISABLED} — stopped after syncing {total_synced} save(s)")
+                            ),
                             synced=total_synced,
                             conflicts=len(all_conflicts),
                             conflicts_list=list(all_conflicts),
@@ -1050,36 +936,27 @@ class SyncEngine:
                         )
                     finally:
                         if session_id is not None:
-                            await self._close_negotiate_session(session_id, session_counts[0], session_counts[1])
+                            await self._negotiate.close_session(session_id, session_counts[0], session_counts[1])
 
-                if not content_dir_tally.answered:
-                    # No ROM had a confirmed slot, so the sweep read none. One
-                    # RetroArch game's reading still says whether saves are
-                    # written beside the content, instead of a bare "Synced 0";
-                    # a standalone emulator's answer would say nothing about it.
-                    probe = await self._loop.run_in_executor(None, self._first_retroarch_rom, rom_ids)
-                    if probe is not None:
-                        content_dir_tally.count(
-                            await self._loop.run_in_executor(None, live_save_answer, self._rom_info, probe)
-                        )
-                content_dir_tally.refuse_if_all_beside_content(roms_checked=rom_count)
+                sweep_tally.refuse_if_all_beside_content(roms_checked=rom_count)
                 conflicts_count = len(all_conflicts)
-                msg = content_dir_tally.annotate(
-                    _summarize_sync_result(
-                        f"Synced {total_synced} save(s) across {rom_count} ROM(s)",
+                msg = sweep_tally.annotate(
+                    summarize_sync_result(
+                        f"Synced {total_synced} save(s) across {sweep_tally.compared} ROM(s)",
                         synced=total_synced,
                         errors=total_errors,
                         conflicts=conflicts_count,
                     )
                 )
                 return {
-                    "success": len(total_errors) == 0,
-                    "message": msg,
+                    "success": len(total_errors) == 0 and not sweep_tally.failed,
+                    "message": running_skips.annotate(gone.annotate(msg)),
                     "synced": total_synced,
                     "conflicts": conflicts_count,
                     "conflicts_list": list(all_conflicts),
                     "roms_checked": rom_count,
                     "errors": total_errors,
+                    "skipped_running": running_skips.as_list(),
                 }
         except SaveSyncTimeoutError as e:
             # Another save-sync run held the device gate past the bounded wait.
@@ -1096,6 +973,8 @@ class SyncEngine:
         filename: str,
         server_save_id: int,
         action: str,
+        *,
+        before_start: bool = False,
     ) -> dict[str, Any]:
         """Resolve a pending sync conflict (true two-sided divergence).
 
@@ -1116,23 +995,23 @@ class SyncEngine:
           (POST overwrite=true). When the local content already matches the
           server's content hash we adopt it silently without re-uploading.
         - ``"use_server"`` — download the current server save, replacing local.
+
+        Refused with ``game_running`` while the game runs, unless
+        *before_start*: the launch check resolves a conflict its sync before a
+        start found, before the game starts — while Steam may still list a
+        start it cancelled for that check.
         """
         rom_id_int = int(rom_id)
         async with self.rom_lock(rom_id_int):
+            if not before_start:
+                await self._running.refuse_if_running(rom_id_int)
             # The emulator writes this game's save beside its content — both
             # keep_local (POST after reading the local file) and use_server
             # (download into the save directory) act on a directory the sync
             # leaves alone. Refuse before the orchestrator does any server fetch
             # or file write.
             save_answer = await self.read_save_answer(rom_id_int)
-            await self.follow_save_directory(rom_id_int, save_answer)
-            if self.content_dir_blocked(rom_id_int, save_answer, "resolve_sync_conflict"):
+            await self.follow_save_directory(rom_id_int, save_answer, while_running=before_start)
+            if self._content_dir_blocked(rom_id_int, save_answer, "resolve_sync_conflict"):
                 raise SavefilesInContentDir(SAVE_SYNC_IN_CONTENT_DIR)
-            return await self._rollback.resolve(
-                rom_id_int,
-                filename,
-                server_save_id,
-                action,
-                loop=self._loop,
-                save_answer=save_answer,
-            )
+            return await self._rollback.resolve(rom_id_int, filename, server_save_id, action, save_answer=save_answer)

@@ -10,7 +10,9 @@ elsewhere, or what the library currently offers.
 
 A row's Delete and the platform-wide Delete share the ONE removal below, and
 differ only in which names they select: a second copy of the loop is what the
-register's BIOS-delete rule warns about, since the copies would drift silently.
+register's BIOS-delete rule warns about
+(``docs/architecture/invariants/firmware-files.md``), since the copies would
+drift silently.
 
 A Delete is never refused because a place cannot be reached. A link under a
 root the resolver only assumed — or under none it could judge — stays where it
@@ -36,6 +38,7 @@ from domain.emulator_sources import RETRODECK
 from domain.retrodeck_folders import NO_BIOS_ROOT, FolderRefused
 from lib.partial_failure import PartialFailure
 from lib.path_safety import is_inside_folder
+from services.firmware.older_records import platform_records
 
 if TYPE_CHECKING:
     import asyncio
@@ -44,7 +47,13 @@ if TYPE_CHECKING:
     from domain.bios_file import BiosFile
     from services.firmware.listing import FirmwareListing
     from services.firmware.store import FirmwareStore
-    from services.protocols import FirmwareFileStore, RetroDeckFolders, UnitOfWorkFactory
+    from services.protocols import (
+        DebugLogger,
+        FirmwareFileStore,
+        ListingRefiler,
+        RetroDeckFolders,
+        UnitOfWorkFactory,
+    )
 
 
 KEPT_SETTINGS_UNREADABLE = "settings_unreadable"
@@ -82,7 +91,9 @@ class PlatformBiosDeleterConfig:
     that removes store files and their links, the file store an older download
     is removed through, RetroDECK's folders, whose BIOS folder bounds the
     removal of an older download, the Unit-of-Work factory the older records
-    are read and pruned through, and runtime infrastructure.
+    are read and pruned through, the refiling whose last listing says which
+    slugs are no platform's own folder, and runtime infrastructure (the debug
+    logger included).
     """
 
     listing: FirmwareListing
@@ -90,8 +101,10 @@ class PlatformBiosDeleterConfig:
     firmware_file_store: FirmwareFileStore
     retrodeck_folders: RetroDeckFolders
     uow_factory: UnitOfWorkFactory
+    refiling: ListingRefiler
     loop: asyncio.AbstractEventLoop
     logger: logging.Logger
+    log_debug: DebugLogger
 
 
 @dataclass(frozen=True)
@@ -110,13 +123,20 @@ class PlatformBiosDeleter:
         self._files = config.firmware_file_store
         self._retrodeck_folders = config.retrodeck_folders
         self._uow_factory = config.uow_factory
+        self._refiling = config.refiling
         self._loop = config.loop
         self._logger = config.logger
+        self._log_debug = config.log_debug
 
     def _delete_io(
-        self, platform_slug: str, names: frozenset[str] | None
+        self, platform_slug: str, platform_folder: str, names: frozenset[str] | None
     ) -> tuple[int, list[dict[str, str | None]], list[str]]:
-        """Remove *platform_slug*'s store files and older downloads named in *names* — every one for ``None``.
+        """Remove a platform's store files and older downloads named in *names* — every one for ``None``.
+
+        The store files are the ones kept in the platform's folder in RomM,
+        *platform_folder*; the older downloads are the ones its page offers
+        (:func:`~domain.firmware_platforms.records_of_platform`), recorded under
+        its ``fs_slug`` or, shared, under its slug *platform_slug*.
 
         The one removal, deliberately: both buttons reach it, and they differ
         only in which names they select. Runs in an executor: the store's files
@@ -129,21 +149,23 @@ class PlatformBiosDeleter:
         Answers what was removed, what stays and why, and what could not be
         removed.
         """
-        outcome = self._store.do_remove(platform_slug, names)
+        outcome = self._store.do_remove(platform_folder, names)
         deleted, kept, errors = outcome.deleted, list(outcome.kept), list(outcome.errors)
         bound = self._retrodeck_folders.bios_folder()
         pruned: list[tuple[str, str]] = []
-        for record in self._older_downloads(platform_slug):
+        for record in platform_records(
+            self._uow_factory, self._refiling, self._log_debug, platform_folder, platform_slug
+        ):
             if names is not None and record.file_name not in names:
                 continue
             removed, drop = self._settle_older(record, bound, kept, errors)
             deleted += removed
             if drop:
-                pruned.append((record.platform_slug, record.file_name))
+                pruned.append((record.platform_folder, record.file_name))
         if pruned:
             with self._uow_factory() as uow:
-                for slug, file_name in pruned:
-                    uow.bios_files.delete(slug, file_name)
+                for key, file_name in pruned:
+                    uow.bios_files.delete(key, file_name)
         return deleted, kept, errors
 
     def _settle_older(
@@ -172,19 +194,16 @@ class PlatformBiosDeleter:
             return False, False
         return True, True
 
-    def _older_downloads(self, platform_slug: str) -> list[BiosFile]:
-        """The download records of files Tender wrote into a source's folder before the store, for *platform_slug*."""
-        with self._uow_factory() as uow:
-            return list(uow.bios_files.iter_by_platform(platform_slug))
-
-    async def delete_bios_file(self, platform_slug, file_name) -> dict[str, Any] | FirmwareDeletionIncomplete:
+    async def delete_bios_file(
+        self, platform_slug, platform_folder, file_name
+    ) -> dict[str, Any] | FirmwareDeletionIncomplete:
         """Delete one BIOS file of Tender's — the store file, or an older download — by its name in RomM.
 
         A name Tender holds nothing under removes nothing and says so; a caller
         cannot widen this into a presence-based delete by passing another name.
         """
         deleted, kept, errors = await self._loop.run_in_executor(
-            None, self._delete_io, platform_slug, frozenset({file_name})
+            None, self._delete_io, platform_slug, platform_folder, frozenset({file_name})
         )
         self._listing.invalidate()
         if errors:
@@ -199,9 +218,11 @@ class PlatformBiosDeleter:
             message = f"Nothing to delete for {file_name}"
         return {"success": True, "deleted_count": deleted, "message": message, "kept": kept}
 
-    async def delete_platform_bios(self, platform_slug) -> dict[str, Any] | FirmwareDeletionIncomplete:
+    async def delete_platform_bios(self, platform_slug, platform_folder) -> dict[str, Any] | FirmwareDeletionIncomplete:
         """Delete every BIOS file of Tender's for a platform, and every link of Tender's to them."""
-        deleted, kept, errors = await self._loop.run_in_executor(None, self._delete_io, platform_slug, None)
+        deleted, kept, errors = await self._loop.run_in_executor(
+            None, self._delete_io, platform_slug, platform_folder, None
+        )
         self._listing.invalidate()
         if errors:
             return FirmwareDeletionIncomplete(

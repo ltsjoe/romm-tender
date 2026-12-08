@@ -5,7 +5,7 @@ pinned by the provenance below, excluded from our own linters and gates, and red
 each copy keeps its upstream licence (inside the package directory, or beside it as `<package>.LICENSE` where the copy
 is pinned against upstream's own file manifest). That, and not any one import mechanism, is what puts something here;
 keeping the copies under one root is what lets a single set of exclusions cover them all. See the `_vendor/` rules in
-[`CLAUDE.md`](../../CLAUDE.md).
+[`.claude/rules/vendored-assets.md`](../../.claude/rules/vendored-assets.md).
 
 Everything here today is a third-party runtime dependency, imported as `from _vendor import <package>` — the zstd
 backport alone by its dotted name through `importlib` ([backports](#backports)) — and only adapters import `_vendor.*`.
@@ -52,8 +52,8 @@ The [emu-atlas](https://github.com/danielcopper/emu-atlas) resolver — the conf
 extracted from this plugin.
 
 - **Upstream:** <https://github.com/danielcopper/emu-atlas>
-- **Version:** 0.26.0 — tag `v0.26.0`, from the release's `emu_atlas-0.26.0-py3-none-any.whl`
-  (`sha256:2245cfc8935635ba5f50751832a5d86b0c4f59eac2b900ba038ee9241f857a52`)
+- **Version:** 0.36.0 — tag `v0.36.0`, from the release's `emu_atlas-0.36.0-py3-none-any.whl`, whose digest is
+  upstream's own manifest's, [`atlas.SHA256SUMS`](atlas.SHA256SUMS)
 - **License:** MIT — see [`atlas.LICENSE`](atlas.LICENSE)
 - **Local patches:** none. Upstream made the package relocatable in
   [emu-atlas#327](https://github.com/danielcopper/emu-atlas/issues/327) — no absolute self-imports, no `files("atlas")`
@@ -66,12 +66,10 @@ verbatim as `atlas.SHA256SUMS`. That keeps `atlas/` exactly equal to the manifes
 exceptions. The equality half is not optional: `sha256sum -c --ignore-missing` exits 0 after a vendored file is deleted,
 so a plain checksum sweep would pass a half-copied tree.
 
-`_vendor.atlas` is consumed by three adapters: `adapters/atlas_firmware.py` (the firmware seams behind
-`services.protocols.FirmwareResolver` and `FirmwareFolderVerdictFn`), `adapters/atlas_catalogue.py` (the emulator
-catalogue behind `CoreInfoProvider`, `SystemSupportedExtensionsFn`, `SystemM3uSupportFn` and `SystemKnownFn`), and
-`adapters/atlas_saves.py` (where one ROM's save lives and what it consists of, behind `SaveLocationReader`).
-`tests/test_vendored_atlas.py` additionally imports it and asserts the pinned version, so the copy is proven to resolve
-and not merely to hash correctly even if all three adapters ever stop importing it.
+`_vendor.atlas` is imported by the reading modules `scripts/check_resolver_reading.py` names (`READING_MODULES`), the
+adapters that put each kind of question to it, and by `adapters/atlas_zstd.py`, which hands it the zstd codec
+(`IMPORT_GRANTS`). `tests/test_vendored_atlas.py` additionally imports it and asserts the pinned version, so the copy is
+proven to resolve and not merely to hash correctly even if every adapter ever stops importing it.
 
 ### How to update atlas
 
@@ -91,7 +89,10 @@ and not merely to hash correctly even if all three adapters ever stop importing 
    `/tmp/atlas/u/emu_atlas-<version>.dist-info/licenses/LICENSE` to `backend/_vendor/atlas.LICENSE` and
    `/tmp/atlas/SHA256SUMS` to `backend/_vendor/atlas.SHA256SUMS`.
 4. Bump the **Version** bullet above and the pinned version in `tests/test_vendored_atlas.py`.
-5. Re-run the gate: `python scripts/check_vendored_trees.py`.
+5. Re-copy the resolver's recorded machines from the same release, as
+   [`tests/adapters/atlas_vectors/README.md`](../../tests/adapters/atlas_vectors/README.md) describes:
+   `tests/services/test_firmware_vectors.py` fails while they are another release's.
+6. Re-run the gate: `python scripts/check_vendored_trees.py`.
 
 The gate runs in `mise run lint` and in CI (`.github/workflows/ci.yml`), so both a tampered copy and a dropped one fail
 the pipeline.
@@ -279,11 +280,12 @@ apply to a path handed over explicitly. That is how a formatter reaches a vendor
   puts every future vendored package back in the same position, silently. It also stops the hook formatting and linting
   `./scripts`, which the same `extend-exclude` already asked for and CI already did; the hook was the last thing
   checking those files.
-- **Markdown — still open, and nothing needs it yet.** `deno fmt` (`deno.json` includes `**/*.md`), `markdownlint-cli2`
-  (the `lint:md` mise task) and `scripts/check_markdown_links.py` (which walks `git ls-files '*.md'`) all reach tracked
-  markdown under `_vendor/`, and the hook reformats staged `.md` too. The emu-atlas wheel ships no markdown, so there is
-  nothing to exclude today — but the next vendored package may, and reformatted prose breaks byte-identity exactly like
-  reformatted code.
+- **Markdown.** `deno fmt` (`deno.json` includes `**/*.md`), `markdownlint-cli2` (the `lint:md` mise task and its CI
+  job) and the hook, which reformats staged `.md` through `deno fmt`, would all reach tracked markdown under `_vendor/`,
+  and reformatted prose breaks byte-identity exactly like reformatted code. The emu-atlas wheel ships one such file
+  (`atlas/data/SOURCES.md`), so `backend/_vendor/atlas/` is excluded in `deno.json`, in `lint:md` and in the CI job; a
+  package vendored later with markdown of its own joins it there. This README beside the trees stays checked.
+  `scripts/check_markdown_links.py` still reads the tree's markdown, which links nowhere local.
 
 **The trap is not limited to vendored trees.** Any directory a _different_ formatter owns is exposed the same way, and
 there it costs a whole tree rather than one file: the markdown formatter is configured for `**/*.md`, but handed `src/`

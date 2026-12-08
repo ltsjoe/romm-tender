@@ -22,6 +22,7 @@ from adapters.adoption_move import AdoptionMoveAdapter
 from adapters.asyncio_sleeper import AsyncioSleeper
 from adapters.atlas_catalogue import AtlasCatalogueAdapter
 from adapters.atlas_firmware import AtlasFirmwareAdapter, AtlasFirmwareIdentifier, AtlasPlatformFirmwareAdapter
+from adapters.atlas_launch import AtlasLaunchAdapter
 from adapters.atlas_platforms import AtlasPlatformSystemsAdapter
 from adapters.atlas_saves import AtlasSaveLocationAdapter, describe_core_probe_interpreter
 from adapters.atlas_zstd import register_zstd_codec
@@ -30,9 +31,7 @@ from adapters.database_rename import DatabaseRenameAdapter
 from adapters.debug_logger import SettingsAwareDebugLogger
 from adapters.download_file import DownloadFileAdapter
 from adapters.emulator_sources import EmulatorSourcesAdapter
-from adapters.es_find_rules import EsFindRulesAdapter
 from adapters.firmware_file import FirmwareFileAdapter
-from adapters.game_process import GameProcessAdapter
 from adapters.gavel_native import GavelNativeAdapter
 from adapters.github_releases import GithubReleaseAdapter
 from adapters.hostname import HostnameAdapter
@@ -56,10 +55,13 @@ from adapters.retrodeck_folders import RetroDeckFoldersAdapter
 from adapters.rom_files import RomFileAdapter
 from adapters.romm.http import RommHttpAdapter
 from adapters.romm.romm_api import RommApiAdapter
+from adapters.running_steam import RunningSteamAdapter
 from adapters.save_file import SaveFileAdapter
 from adapters.sgdb_artwork_cache import SgdbArtworkCacheAdapter
 from adapters.sqlite_migrations import MIGRATIONS_DIR, apply_migrations
+from adapters.start_handover import StartHandoverAdapter
 from adapters.steam_config import SteamConfigAdapter
+from adapters.steam_process_tree import SteamProcessTreeAdapter
 from adapters.steam_recovery import SteamRecoveryAdapter
 from adapters.steamgriddb import SteamGridDbAdapter
 from adapters.system_clock import SystemClock
@@ -69,6 +71,7 @@ from adapters.transient_unit import SystemdRunAdapter
 from adapters.update_attempt import UpdateAttemptFileAdapter
 from adapters.update_failure import UpdateFailureFileAdapter
 from adapters.update_staging import UpdateStagingAdapter
+from adapters.x11_focus import X11FocusAdapter
 from domain.identity import PACKAGE_NAME, VERSION
 from domain.state_migrations import migrate_settings
 from domain.update_install import UPDATE_DIR_NAME
@@ -97,6 +100,7 @@ if TYPE_CHECKING:
         FirmwareIdentityProvider,
         FirmwarePlatformResolver,
         FirmwareResolver,
+        FocusedWindowReader,
         GameProcessControl,
         HostnameReader,
         IconDownscaleFn,
@@ -118,15 +122,18 @@ if TYPE_CHECKING:
         RetroDeckFolders,
         RomFileStore,
         RommApi,
-        SandboxLauncherFn,
+        RunningSteamReader,
         SaveFileStore,
         SaveLocationReader,
         SettingsPersister,
         SgdbArtworkCache,
         Sleeper,
         SourcePlatformSystems,
+        StartCommandReader,
+        StartHandover,
         SteamConfigStore,
         SteamInterfaceReader,
+        SteamLaunchReader,
         SteamRecoveryStore,
         SystemKnownFn,
         SystemM3uSupportFn,
@@ -204,6 +211,9 @@ class AdapterBundle:
     journal: JournalEntriesFn
     downscale_icon: IconDownscaleFn
     tender_logo: TenderLogoFn
+    start_commands: StartCommandReader
+    # ``None`` where the session has no runtime directory to hand a start over in (#2708 D4).
+    start_handover: StartHandover | None
 
 
 @dataclass(frozen=True)
@@ -245,7 +255,6 @@ class CallbackBundle:
     retrodeck_folders: RetroDeckFolders
     platform_core_reader: PlatformCoreReader
     m3u_support: SystemM3uSupportFn
-    sandbox_launcher: SandboxLauncherFn
     system_known: SystemKnownFn
     system_extensions: SystemSupportedExtensionsFn
     list_rom_dir_files: DirectoryFileListerFn
@@ -273,16 +282,30 @@ class RuntimeAdaptersBundle:
 
 
 @dataclass(frozen=True)
+class FocusWatchAdapters:
+    """The readers only the focus watcher uses: the running Steam, the X display, and a process's Steam launch.
+
+    ``steam_launch`` is the same object as ``AdapterBundle.game_process``,
+    offered under the question the watcher asks of it.
+    """
+
+    running_steam: RunningSteamReader
+    focused_window: FocusedWindowReader
+    steam_launch: SteamLaunchReader
+
+
+@dataclass(frozen=True)
 class BootstrapResult:
     """Typed return shape for :func:`bootstrap`.
 
     The four bundles carry every Protocol-typed seam and live state dict that
-    services need; :attr:`directories` is the set this run was handed, passed
-    back so every consumer reads the same seven fields rather than composing any
-    of them again; :attr:`launcher` is this start's :class:`ShortcutLauncher`;
-    and :attr:`user_agent` is ``<package name>/<version>``, composed once and
-    used both as the outgoing User-Agent and as the identity the host answers
-    under.
+    services need, and :attr:`focus_watch` the focus watcher's readers, which
+    reach it only where the entry point switches it on; :attr:`directories` is
+    the set this run was handed, passed back so every consumer reads the same
+    seven fields rather than composing any of them again; :attr:`launcher` is
+    this start's :class:`ShortcutLauncher`; and :attr:`user_agent` is
+    ``<package name>/<version>``, composed once and used both as the outgoing
+    User-Agent and as the identity the host answers under.
     """
 
     adapters: AdapterBundle
@@ -292,6 +315,7 @@ class BootstrapResult:
     directories: AppDirectories
     launcher: ShortcutLauncher
     user_agent: str
+    focus_watch: FocusWatchAdapters
 
 
 def bootstrap(
@@ -336,20 +360,7 @@ def bootstrap(
     # and every later seam (uuid_gen/sleeper neighbours, runtime bundle).
     clock = SystemClock()
 
-    # The launcher is installed outside every directory this program owns: a
-    # shortcut's ``exe`` names it, and that is the one thing about a shortcut
-    # this program cannot repair from inside. The bin root is XDG's place for a
-    # user's own executables, and a place the uninstaller never removes — so a
-    # shortcut goes on working after the program that wrote it is gone. It is
-    # written on every start rather than once, so the launcher a shortcut runs
-    # is always the one this release ships — installed once, it would freeze at
-    # whatever version the day of the move happened to bring.
-    #
-    # The path a new shortcut is built against follows the INSTALL, not the
-    # intent: the bin root only where this start actually got the launcher into
-    # it, and the copy the release ships otherwise. A start whose write failed is
-    # the second case, and pointing a shortcut at a home the write never reached
-    # would name a file that is not there.
+    # Why the bin root, and why every start: docs/architecture/backend-architecture.md, "The launcher's home".
     installed_launcher = launcher_in_bin_dir(directories.bin_dir)
     launcher_at_home = LauncherInstallAdapter(
         source=launcher_path(directories.code_dir),
@@ -386,20 +397,14 @@ def bootstrap(
         logger.exception("SQLite schema migration failed; the backend cannot start")
         raise
 
-    # The runtime Unit-of-Work factory: each call opens a fresh sync sqlite3
-    # connection on db_path (ADR-0004). Wired here but not yet threaded into any
-    # service config — the service cutover (#784) consumes it.
     uow_factory: UnitOfWorkFactory = functools.partial(SqliteUnitOfWork, db_path)
-
-    es_find_rules = EsFindRulesAdapter(logger=logger, user_home=user_home)
 
     persistence = PersistenceAdapter(directories.config_dir, logger, clock=clock)
     settings = migrate_settings(persistence.load_settings())
     # If load_settings quarantined a corrupt file this boot, fold the reset into
     # the settings dict as a persistent marker. Set AFTER migration and BEFORE
     # the save so it lands in the fresh settings.json and survives a backend
-    # restart — the frontend surfaces it as a banner (QAM + game detail) until the
-    # next successful sign-in clears it (ConnectionService pops it on persist).
+    # restart.
     if persistence.corrupt_reset is not None:
         settings["_settings_reset_notice"] = {"backed_up_to": persistence.corrupt_reset["backed_up_to"]}
     persistence.save_settings(settings)
@@ -459,7 +464,7 @@ def bootstrap(
     update_staging = UpdateStagingAdapter(directory=os.path.join(directories.cache_dir, UPDATE_DIR_NAME))
     transient_units = SystemdRunAdapter()
     journal = JournalctlAdapter(log_debug=debug_logger)
-    game_process = GameProcessAdapter()
+    game_process = SteamProcessTreeAdapter()
     # The compiled gavel core owns both save-sync decisions — the per-file sync
     # action and the upload-409 resolution. Loaded eagerly so a missing /
     # wrong-architecture artifact is fatal here (like the SQLite migration gate
@@ -482,11 +487,8 @@ def bootstrap(
     firmware_resolver = AtlasFirmwareAdapter(sources=emulator_sources, log_debug=debug_logger)
     platform_firmware_resolver = AtlasPlatformFirmwareAdapter(sources=emulator_sources, log_debug=debug_logger)
     firmware_identifier = AtlasFirmwareIdentifier(sources=emulator_sources, log_debug=debug_logger)
-    emulator_catalogue = AtlasCatalogueAdapter(
-        sources=emulator_sources,
-        emulator_installed=es_find_rules.command_emulator_installed,
-        log_debug=debug_logger,
-    )
+    emulator_catalogue = AtlasCatalogueAdapter(sources=emulator_sources, log_debug=debug_logger)
+    start_commands = AtlasLaunchAdapter(sources=emulator_sources, log_debug=debug_logger)
     save_locations = AtlasSaveLocationAdapter(sources=emulator_sources, log_debug=debug_logger)
     source_platform_systems = AtlasPlatformSystemsAdapter(sources=emulator_sources, log_debug=debug_logger)
 
@@ -531,6 +533,10 @@ def bootstrap(
         journal=journal,
         downscale_icon=icon_images.downscale,
         tender_logo=icon_images.tender_logo,
+        start_commands=start_commands,
+        start_handover=(
+            StartHandoverAdapter(folder=directories.handover_dir) if directories.handover_dir is not None else None
+        ),
     )
     stores = StateBundle(
         settings=settings,
@@ -539,7 +545,6 @@ def bootstrap(
         retrodeck_folders=retrodeck_folders,
         platform_core_reader=platform_core_reader,
         m3u_support=emulator_catalogue.system_supports_m3u,
-        sandbox_launcher=es_find_rules.resolve_sandbox_launcher,
         system_known=emulator_catalogue.is_known_system,
         system_extensions=emulator_catalogue.get_supported_extensions,
         list_rom_dir_files=download_file_store.list_files,
@@ -562,4 +567,9 @@ def bootstrap(
         directories=directories,
         launcher=launcher,
         user_agent=user_agent,
+        focus_watch=FocusWatchAdapters(
+            running_steam=RunningSteamAdapter(user_home=user_home),
+            focused_window=X11FocusAdapter(),
+            steam_launch=game_process,
+        ),
     )
